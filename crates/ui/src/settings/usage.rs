@@ -11,6 +11,7 @@
 //! purpose: measured tokens are not provider billing, and a missing provider
 //! meter is "not reported", never zero.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -26,6 +27,7 @@ use komet_proto::{
 };
 use komet_rpc::methods;
 
+use crate::motion;
 use crate::popover::Loadable;
 use crate::settings::providers::{PROVIDERS, harness_display_name, supports_in_app_login};
 use crate::settings::widgets;
@@ -153,6 +155,39 @@ pub struct UsagePage {
     /// Period the Komet-measured block sums (M6 filter). UI-only: the report
     /// already carries 24 h / 7 d / 30 d, so switching costs no RPC.
     period: Period,
+    /// Quota bars glide from their last drawn value to each new sample.
+    bars: HashMap<String, AnimatedBar>,
+    /// Last frame this page painted — the live ticker stops once it is hidden.
+    last_render: Option<Instant>,
+    ticker: Option<Task<()>>,
+}
+
+const BAR_ANIM: Duration = Duration::from_millis(900);
+/// While visible, re-render this often so countdowns and the pace marker move.
+const LIVE_TICK: Duration = Duration::from_secs(20);
+/// A run that just ended re-probes quotas, but never more often than this.
+const TURN_REFRESH_COOLDOWN: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone, Copy)]
+struct AnimatedBar {
+    from: f32,
+    to: f32,
+    started_at: Instant,
+}
+
+impl AnimatedBar {
+    fn value_at(&self, now: Instant, reduced_motion: bool) -> (f32, bool) {
+        let elapsed = now.saturating_duration_since(self.started_at);
+        if reduced_motion || (self.from - self.to).abs() < 0.001 || elapsed >= BAR_ANIM {
+            return (self.to, false);
+        }
+        let t = motion::EASE_OUT_EXPO.eval(elapsed.as_secs_f32() / BAR_ANIM.as_secs_f32());
+        (motion::lerp(self.from, self.to, t), true)
+    }
+}
+
+fn bar_key(harness: HarnessId, label: &str) -> String {
+    format!("{}|{label}", harness.as_str())
 }
 
 impl EventEmitter<UsageEvent> for UsagePage {}
@@ -170,6 +205,9 @@ impl UsagePage {
             last_load: None,
             error: None,
             period: Period::Day,
+            bars: HashMap::new(),
+            last_render: None,
+            ticker: None,
         };
         cx.observe(&page.state, |page, state, cx| {
             if page.report.ready().is_none() && state.read(cx).engine().is_some() {
@@ -190,6 +228,82 @@ impl UsagePage {
         {
             self.load("cached", cx);
         }
+    }
+
+    /// A run just finished: quotas likely moved, so re-probe — only while the
+    /// page is on screen (hidden pages never probe).
+    pub fn refresh_after_turn(&mut self, cx: &mut Context<Self>) {
+        let visible = self
+            .last_render
+            .is_some_and(|at| at.elapsed() < LIVE_TICK * 3);
+        let cooled = self
+            .last_load
+            .is_none_or(|at| at.elapsed() >= TURN_REFRESH_COOLDOWN);
+        if visible && cooled {
+            self.load("fresh", cx);
+        }
+    }
+
+    /// Keep the page moving while it is shown: reset countdowns, the even-burn
+    /// marker and pace phrases are all functions of `now`.
+    fn ensure_ticker(&mut self, cx: &mut Context<Self>) {
+        if self.ticker.is_some() {
+            return;
+        }
+        self.ticker = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(LIVE_TICK).await;
+                let keep = this
+                    .update(cx, |page, cx| {
+                        let shown = page
+                            .last_render
+                            .is_some_and(|at| at.elapsed() < LIVE_TICK * 3);
+                        if shown {
+                            cx.notify();
+                        } else {
+                            page.ticker = None;
+                        }
+                        shown
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Retarget every quota bar at the new sample, starting from what is on
+    /// screen now (first paint grows from empty).
+    fn retarget_bars(&mut self) {
+        let Some(report) = self.report.ready() else {
+            return;
+        };
+        let now = Instant::now();
+        let mut next = HashMap::new();
+        for agent in &report.agents {
+            let Some(account) = agent.account.as_ref() else {
+                continue;
+            };
+            for window in &account.usage_windows {
+                let key = bar_key(agent.harness, &window.label);
+                let to = window.used_fraction.clamp(0.0, 1.0);
+                let from = self
+                    .bars
+                    .get(&key)
+                    .map(|bar| bar.value_at(now, false).0)
+                    .unwrap_or(0.0);
+                next.insert(
+                    key,
+                    AnimatedBar {
+                        from,
+                        to,
+                        started_at: now,
+                    },
+                );
+            }
+        }
+        self.bars = next;
     }
 
     /// `mode`: `"cached"` (display open) or `"fresh"` (manual Refresh).
@@ -276,6 +390,7 @@ impl UsagePage {
                 Loadable::Error(message)
             }
         };
+        self.retarget_bars();
     }
 
     fn set_selected(&mut self, selected: Vec<HarnessId>, cx: &mut Context<Self>) {
@@ -384,6 +499,7 @@ impl UsagePage {
     fn agent_card(
         &self,
         harness: HarnessId,
+        live: Option<AnyElement>,
         theme: &Theme,
         now: DateTime<Utc>,
         cx: &mut Context<Self>,
@@ -423,7 +539,7 @@ impl UsagePage {
             );
         }
         for window in windows {
-            body = body.child(self.quota_row(window, previous, theme, now, cx));
+            body = body.child(self.quota_row(harness, window, previous, theme, now, cx));
         }
 
         if let Some(report) = report {
@@ -443,7 +559,30 @@ impl UsagePage {
                     .flex_col()
                     .min_w_0()
                     .flex_1()
-                    .child(widgets::row_title(theme, harness_display_name(harness)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(widgets::row_title(theme, harness_display_name(harness)))
+                            // A run is in flight on this agent: its quota is
+                            // moving right now.
+                            .when_some(live, |el, spinner| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .text_size(px(11.0))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.busy.opacity(0.85))
+                                        .child(spinner)
+                                        .child("Live"),
+                                )
+                            }),
+                    )
                     .child(widgets::meta_line(
                         theme,
                         vec![
@@ -497,13 +636,20 @@ impl UsagePage {
 
     fn quota_row(
         &self,
+        harness: HarnessId,
         window: &AgentUsageWindow,
         previous: Option<&UsageQuotaPoint>,
         theme: &Theme,
         now: DateTime<Utc>,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let fraction = window.used_fraction.clamp(0.0, 1.0);
+        // The drawn fill glides toward `fraction`; tone and text use the target.
+        let drawn = self
+            .bars
+            .get(&bar_key(harness, &window.label))
+            .map(|bar| bar.value_at(Instant::now(), motion::reduced_motion(cx)).0)
+            .unwrap_or(fraction);
         let pace = pace(window, now);
         let fill = if fraction >= 0.9 {
             theme.danger
@@ -527,20 +673,13 @@ impl UsagePage {
         if !gauge {
             meta.push(SharedString::from("No quota denominator").into_any_element());
         }
-        if let Some(pace) = pace {
-            let delta = (pace.delta * 100.0).round() as i64;
-            meta.push(
-                SharedString::from(match delta {
-                    d if d > 1 => format!("+{d} pts ahead of pace"),
-                    d if d < -1 => format!("{d} pts behind pace"),
-                    _ => "On pace".to_string(),
-                })
-                .into_any_element(),
-            );
+        // At the limit, pace adds nothing: only the outlook ("Limit reached").
+        if let Some(pace) = pace.as_ref().filter(|_| fraction < 1.0) {
+            meta.push(SharedString::from(pace_phrase(pace)).into_any_element());
         }
-        if let Some(hours) = time_to_exhaustion(window, previous_sample_for(window, previous), now)
-        {
-            meta.push(SharedString::from(eta_phrase(hours)).into_any_element());
+        let sampled = time_to_exhaustion(window, previous_sample_for(window, previous), now);
+        if let Some(outlook) = outlook_phrase(window, pace.as_ref(), sampled) {
+            meta.push(SharedString::from(outlook).into_any_element());
         }
         let track = gauge.then(|| {
             let mut track = div()
@@ -553,7 +692,7 @@ impl UsagePage {
                 .child(
                     div()
                         .h_full()
-                        .w(relative(fraction.max(0.01)))
+                        .w(relative(drawn.max(0.01)))
                         .rounded_full()
                         .bg(fill),
                 );
@@ -837,9 +976,20 @@ impl UsagePage {
 }
 
 impl Render for UsagePage {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx).clone();
         let now = Utc::now();
+        self.last_render = Some(Instant::now());
+        self.ensure_ticker(cx);
+        let instant = Instant::now();
+        let reduced = motion::reduced_motion(cx);
+        if self
+            .bars
+            .values()
+            .any(|bar| bar.value_at(instant, reduced).1)
+        {
+            motion::pulse_lease(cx.entity_id(), window, cx);
+        }
         let mut page = widgets::page_column()
             .id("usage-page")
             .child(
@@ -899,8 +1049,18 @@ impl Render for UsagePage {
                 )),
             ));
         }
+        let working = self.state.read(cx).working_harnesses(now);
         for harness in self.selected.clone() {
-            page = page.child(self.agent_card(harness, &theme, now, cx));
+            let live = working.contains(&harness).then(|| {
+                crate::loaders::dot_ring_spinner(
+                    10.0,
+                    theme.busy.opacity(0.85),
+                    cx.entity_id(),
+                    window,
+                    cx,
+                )
+            });
+            page = page.child(self.agent_card(harness, live, &theme, now, cx));
         }
         if self.loading && self.report.ready().is_none() {
             page = page.child(
@@ -923,13 +1083,21 @@ impl Render for UsagePage {
 // Pure helpers
 // ---------------------------------------------------------------------------
 
-/// Provider quota consumed versus the fraction of the window already elapsed.
+/// Provider quota consumed versus the fraction of the window already elapsed
+/// (CodexBar's `UsagePace`: an even burn across the window is "on pace").
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Pace {
     pub elapsed_fraction: f32,
     /// Positive = ahead of pace (burning faster than the window).
     pub delta: f32,
+    /// Seconds until the quota runs out at the window-average burn rate;
+    /// `None` when it lasts until the reset (or nothing was used yet).
+    pub eta_seconds: Option<i64>,
+    pub lasts_to_reset: bool,
 }
+
+/// Within this many points of the even-burn line the window reads "On pace".
+const PACE_TOLERANCE: f32 = 0.02;
 
 /// `None` when the provider gave no window duration or reset time, after the
 /// reset, or when the two disagree enough to be clock skew.
@@ -943,11 +1111,90 @@ pub fn pace(window: &AgentUsageWindow, now: DateTime<Utc>) -> Option<Pace> {
     if remaining < 0.0 || remaining > seconds {
         return None;
     }
-    let elapsed_fraction = (seconds - remaining) / seconds;
+    let elapsed = seconds - remaining;
+    let used = window.used_fraction.clamp(0.0, 1.0);
+    // Usage at the very start of a window says nothing about the rate.
+    if elapsed <= 0.0 && used > 0.0 {
+        return None;
+    }
+    let elapsed_fraction = elapsed / seconds;
+    let (eta_seconds, lasts_to_reset) = if used >= 1.0 {
+        (Some(0), false)
+    } else if used <= 0.0 || elapsed <= 0.0 {
+        (None, true)
+    } else {
+        let to_empty = (1.0 - used) / (used / elapsed);
+        if to_empty >= remaining {
+            (None, true)
+        } else {
+            (Some(to_empty as i64), false)
+        }
+    };
     Some(Pace {
         elapsed_fraction,
-        delta: window.used_fraction - elapsed_fraction,
+        delta: used - elapsed_fraction,
+        eta_seconds,
+        lasts_to_reset,
     })
+}
+
+/// "On pace" / "12% in deficit" / "8% in reserve" (CodexBar wording).
+pub fn pace_phrase(pace: &Pace) -> String {
+    if pace.delta.abs() <= PACE_TOLERANCE {
+        return "On pace".to_string();
+    }
+    let points = (pace.delta.abs() * 100.0).round() as i64;
+    if pace.delta > 0.0 {
+        format!("{points}% in deficit")
+    } else {
+        format!("{points}% in reserve")
+    }
+}
+
+/// Where the window is heading: limit reached, projected run-out, or safe.
+/// A recent sample-to-sample rate (`sampled_hours`) beats the window average.
+pub fn outlook_phrase(
+    window: &AgentUsageWindow,
+    pace: Option<&Pace>,
+    sampled_hours: Option<f64>,
+) -> Option<String> {
+    if window.display_value.is_none() && window.used_fraction >= 1.0 {
+        return Some("Limit reached".to_string());
+    }
+    if let Some(hours) = sampled_hours {
+        return Some(format!(
+            "Runs out in {}",
+            duration_phrase((hours * 3600.0) as i64)
+        ));
+    }
+    let pace = pace?;
+    match pace.eta_seconds {
+        Some(seconds) if seconds <= 60 => Some("Runs out now".to_string()),
+        Some(seconds) => Some(format!("Runs out in {}", duration_phrase(seconds))),
+        None if pace.lasts_to_reset => Some("Lasts until reset".to_string()),
+        None => None,
+    }
+}
+
+/// Two-unit duration: "1d 4h", "3h 12m", "8m".
+pub fn duration_phrase(seconds: i64) -> String {
+    let minutes = (seconds.max(0) + 59) / 60;
+    let (days, hours, mins) = (minutes / 1440, (minutes / 60) % 24, minutes % 60);
+    if days > 0 {
+        if hours > 0 {
+            format!("{days}d {hours}h")
+        } else {
+            format!("{days}d")
+        }
+    } else if hours > 0 {
+        if mins > 0 {
+            format!("{hours}h {mins}m")
+        } else {
+            format!("{hours}h")
+        }
+    } else {
+        format!("{}m", mins.max(1))
+    }
 }
 
 /// Previous `(at, used_fraction)` for the same window label.
@@ -1091,7 +1338,7 @@ fn updated_phrase(at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> String {
 fn reset_phrase(resets_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> String {
     match resets_at {
         Some(at) if at <= now => "Reset pending".to_string(),
-        Some(at) => format!("Resets in {}", span_phrase((at - now).num_seconds())),
+        Some(at) => format!("Resets in {}", duration_phrase((at - now).num_seconds())),
         None => "No reset reported".to_string(),
     }
 }
@@ -1100,16 +1347,6 @@ fn window_phrase(seconds: Option<u32>) -> String {
     match seconds {
         Some(seconds) if seconds > 0 => format!("{} window", span_phrase(i64::from(seconds))),
         _ => "Window length not reported".to_string(),
-    }
-}
-
-fn eta_phrase(hours: f64) -> String {
-    if hours >= 48.0 {
-        format!("≈ {:.0} days to exhaustion", hours / 24.0)
-    } else if hours >= 1.0 {
-        format!("≈ {hours:.0} h to exhaustion")
-    } else {
-        format!("≈ {:.0} min to exhaustion", (hours * 60.0).max(1.0))
     }
 }
 
@@ -1403,6 +1640,43 @@ mod tests {
     fn pace_on_an_exact_window_is_zero() {
         let on_pace = pace(&window(0.5, Some(3_600), Some(1_800)), Utc::now()).unwrap();
         assert!(on_pace.delta.abs() < 0.01);
+        assert_eq!(pace_phrase(&on_pace), "On pace");
+    }
+
+    #[test]
+    fn pace_speaks_in_deficit_and_reserve_and_projects_run_out() {
+        let now = Utc::now();
+        // Half the window gone, 70% used → 20% in deficit, empties before reset.
+        let hot = window(0.7, Some(18_000), Some(9_000));
+        let ahead = pace(&hot, now).unwrap();
+        assert_eq!(pace_phrase(&ahead), "20% in deficit");
+        assert!(!ahead.lasts_to_reset);
+        // 30% left at 0.7/9000s ≈ 3857 s → "Runs out in 1h 5m".
+        assert_eq!(
+            outlook_phrase(&hot, Some(&ahead), None).as_deref(),
+            Some("Runs out in 1h 5m")
+        );
+
+        let cool = window(0.1, Some(18_000), Some(9_000));
+        let behind = pace(&cool, now).unwrap();
+        assert_eq!(pace_phrase(&behind), "40% in reserve");
+        assert_eq!(
+            outlook_phrase(&cool, Some(&behind), None).as_deref(),
+            Some("Lasts until reset")
+        );
+
+        let full = window(1.0, Some(18_000), Some(9_000));
+        assert_eq!(
+            outlook_phrase(&full, pace(&full, now).as_ref(), None).as_deref(),
+            Some("Limit reached")
+        );
+    }
+
+    #[test]
+    fn duration_phrase_keeps_two_units() {
+        assert_eq!(duration_phrase(23 * 86_400 + 4 * 3_600), "23d 4h");
+        assert_eq!(duration_phrase(2 * 3_600 + 14 * 60), "2h 14m");
+        assert_eq!(duration_phrase(30), "1m");
     }
 
     #[test]
