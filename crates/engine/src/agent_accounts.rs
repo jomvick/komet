@@ -5540,6 +5540,7 @@ impl AgentAccounts {
             // is tried: the port recorded in `language_server.log` survives
             // restarts and is regularly stale, so the process's own listening
             // sockets are the ground truth (see `discover_language_servers`).
+            let mut ls_windows: Vec<AgentUsageWindow> = Vec::new();
             for (port, csrf) in discover_language_servers(&self.inner.config.antigravity_home) {
                 let url = format!(
                     "http://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary"
@@ -5549,15 +5550,40 @@ impl AgentAccounts {
                     .http
                     .post(&url)
                     .header("Content-Type", "application/json");
-                if let Some(csrf) = csrf {
+                if let Some(csrf) = csrf.as_deref() {
                     request = request.header("x-codeium-csrf-token", csrf);
                 }
                 if let Ok(resp) = request.body("{}").send().await
                     && let Ok(body) = resp.json::<serde_json::Value>().await
                 {
-                    let windows = parse_antigravity_quota_response(&body);
+                    let mut windows = parse_antigravity_quota_response(&body);
                     if !windows.is_empty() {
-                        return Some(windows);
+                        if !has_all_antigravity_groups(&windows) {
+                            let flat_url = format!(
+                                "http://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/RetrieveUserQuota"
+                            );
+                            let mut flat_req = self
+                                .inner
+                                .http
+                                .post(&flat_url)
+                                .header("Content-Type", "application/json");
+                            if let Some(csrf) = csrf.as_deref() {
+                                flat_req = flat_req.header("x-codeium-csrf-token", csrf);
+                            }
+                            if let Ok(flat_resp) = flat_req.body("{}").send().await
+                                && let Ok(flat_body) = flat_resp.json::<serde_json::Value>().await
+                            {
+                                merge_missing_windows(
+                                    &mut windows,
+                                    parse_antigravity_flat_quota(&flat_body),
+                                );
+                            }
+                        }
+                        if has_all_antigravity_groups(&windows) {
+                            return Some(windows);
+                        }
+                        ls_windows = windows;
+                        break;
                     }
                 }
             }
@@ -5565,8 +5591,30 @@ impl AgentAccounts {
             let (Some(raw), _) = self.read_antigravity_keyring().await else {
                 // On macOS/Windows the active credentials are read from the
                 // provider's auth file, not the Linux Secret Service keyring.
+                if !ls_windows.is_empty() {
+                    return Some(ls_windows);
+                }
                 return self.antigravity_slot_usage(ENDPOINT, slot).await;
             };
+            // If language_server gave us a partial summary (e.g. Claude/GPT
+            // without Gemini), fill the missing group from Cloud Code PA.
+            if !ls_windows.is_empty() {
+                let token = if antigravity_access_expired(&raw) {
+                    self.refresh_antigravity_live(slot, &raw).await
+                } else {
+                    antigravity_access_token(&raw)
+                };
+                if let Some(token) = token {
+                    self.antigravity_fill_missing_groups(
+                        ENDPOINT,
+                        &token,
+                        &serde_json::json!({ "project": "aicode-consumers" }),
+                        &mut ls_windows,
+                    )
+                    .await;
+                }
+                return Some(ls_windows);
+            }
             // An access token we already know is past its `expiry` would only
             // earn a 401: refresh straight away (that path also keeps the
             // keyring in sync so `agy` keeps working).
@@ -5688,11 +5736,7 @@ impl AgentAccounts {
         body: &serde_json::Value,
         windows: &mut Vec<AgentUsageWindow>,
     ) {
-        const GROUPS: [&str; 2] = ["Gemini", "Claude/GPT"];
-        if GROUPS
-            .iter()
-            .all(|label| windows.iter().any(|window| window.label == *label))
-        {
+        if has_all_antigravity_groups(windows) {
             return;
         }
         let flat = endpoint.replace("retrieveUserQuotaSummary", "retrieveUserQuota");
@@ -5713,11 +5757,7 @@ impl AgentAccounts {
         let Ok(body) = response.json::<serde_json::Value>().await else {
             return;
         };
-        for window in parse_antigravity_flat_quota(&body) {
-            if !windows.iter().any(|known| known.label == window.label) {
-                windows.push(window);
-            }
-        }
+        merge_missing_windows(windows, parse_antigravity_flat_quota(&body));
     }
 
     async fn query_antigravity_pa_once(
@@ -7503,6 +7543,23 @@ fn scan_google_url(output: &str) -> Option<String> {
     None
 }
 
+fn has_all_antigravity_groups(windows: &[AgentUsageWindow]) -> bool {
+    ["Gemini", "Claude/GPT"]
+        .iter()
+        .all(|label| windows.iter().any(|window| window.label == *label))
+}
+
+fn merge_missing_windows(
+    windows: &mut Vec<AgentUsageWindow>,
+    extra: impl IntoIterator<Item = AgentUsageWindow>,
+) {
+    for window in extra {
+        if !windows.iter().any(|known| known.label == window.label) {
+            windows.push(window);
+        }
+    }
+}
+
 /// Parse Connect-RPC or REST quota summary responses into [`AgentUsageWindow`]s.
 fn parse_antigravity_quota_response(body: &serde_json::Value) -> Vec<AgentUsageWindow> {
     let mut windows = Vec::new();
@@ -7523,19 +7580,33 @@ fn parse_antigravity_quota_response(body: &serde_json::Value) -> Vec<AgentUsageW
                 "Quota"
             };
             if let Some(buckets) = group.get("buckets").and_then(|b| b.as_array()) {
+                let mut tightest: Option<AgentUsageWindow> = None;
                 for bucket in buckets {
                     if let Some(used) = bucket_used_fraction(bucket) {
                         let resets_at = parse_when(bucket.get("resetTime"))
                             .or_else(|| parse_when(bucket.get("reset_time")));
-                        windows.push(AgentUsageWindow {
-                            label: short_label.to_string(),
-                            used_fraction: used,
-                            resets_at,
-                            display_value: None,
-                            window_seconds: bucket_window_seconds(bucket),
-                        });
-                        break;
+                        let window_seconds = bucket_window_seconds(bucket);
+                        match &mut tightest {
+                            Some(current) if used > current.used_fraction => {
+                                current.used_fraction = used;
+                                current.resets_at = resets_at.or(current.resets_at);
+                                current.window_seconds = window_seconds.or(current.window_seconds);
+                            }
+                            Some(_) => {}
+                            None => {
+                                tightest = Some(AgentUsageWindow {
+                                    label: short_label.to_string(),
+                                    used_fraction: used,
+                                    resets_at,
+                                    display_value: None,
+                                    window_seconds,
+                                });
+                            }
+                        }
                     }
+                }
+                if let Some(window) = tightest {
+                    windows.push(window);
                 }
             }
         }
@@ -7651,6 +7722,15 @@ fn bucket_used_fraction(bucket: &serde_json::Value) -> Option<f32> {
             let used = if used > 1.0 { used / 100.0 } else { used };
             return Some(used.clamp(0.0, 1.0) as f32);
         }
+    }
+    // Proto3 JSON omits default zero scalar fields (`remainingFraction: 0.0`).
+    // An active bucket carrying a `resetTime` with no fraction field is
+    // exhausted (0% remaining -> 100% used).
+    if parse_when(bucket.get("resetTime"))
+        .or_else(|| parse_when(bucket.get("reset_time")))
+        .is_some()
+    {
+        return Some(1.0);
     }
     None
 }
@@ -9271,6 +9351,45 @@ mod tests {
         assert_eq!(windows[1].label, "Gemini");
         assert!((windows[1].used_fraction - 0.7).abs() < 0.01);
         assert!(windows[1].resets_at.is_some());
+    }
+
+    #[test]
+    fn parse_antigravity_treats_omitted_fraction_with_reset_time_as_exhausted() {
+        // Proto3 JSON omits `remainingFraction: 0.0`. When an exhausted model
+        // bucket carries `resetTime` without `remainingFraction`, it must not
+        // be skipped in favor of an unused sibling model in the same family.
+        let flat = serde_json::json!({
+            "buckets": [
+                { "resetTime": "2026-12-08T13:24:00Z", "tokenType": "WTUS", "modelId": "gemini-4-hydrogen-high" },
+                { "resetTime": "2026-12-08T13:24:00Z", "tokenType": "WTUS", "modelId": "gemini-2.5-flash", "remainingFraction": 1 }
+            ]
+        });
+        let windows = parse_antigravity_flat_quota(&flat);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].label, "Gemini");
+        assert!((windows[0].used_fraction - 1.0).abs() < 0.01);
+        assert!(windows[0].resets_at.is_some());
+
+        // Same for grouped summary responses: pick the tightest bucket even
+        // when an earlier bucket in the group has remaining quota.
+        let summary = serde_json::json!({
+            "response": {
+                "groups": [
+                    {
+                        "displayName": "Gemini Models",
+                        "buckets": [
+                            { "bucketId": "gemini-flash", "window": "weekly", "remainingFraction": 1.0 },
+                            { "bucketId": "gemini-pro", "window": "weekly", "resetTime": "2026-12-08T13:24:00Z" }
+                        ]
+                    }
+                ]
+            }
+        });
+        let grouped = parse_antigravity_quota_response(&summary);
+        assert_eq!(grouped.len(), 1);
+        assert_eq!(grouped[0].label, "Gemini");
+        assert!((grouped[0].used_fraction - 1.0).abs() < 0.01);
+        assert_eq!(grouped[0].window_seconds, Some(604_800));
     }
 
     // ── antigravity language_server discovery (Linux /proc contract) ───────

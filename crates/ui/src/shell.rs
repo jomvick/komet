@@ -115,6 +115,8 @@ pub use overlays::*;
 mod sidebar;
 pub use sidebar::*;
 
+mod usage_rings;
+
 mod content;
 pub use content::*;
 
@@ -270,6 +272,8 @@ pub struct Shell {
     /// Absent = collapsed (the default on first launch); persisted in
     /// `UiSettings::expanded_spaces` and pruned with the spaces.
     pub(super) expanded_spaces: std::collections::HashSet<String>,
+    /// Space/filter keys whose session list has been expanded past the 5-row cap.
+    pub(super) show_all_sessions: std::collections::HashSet<String>,
     /// Lazy panes: no entity (and no RPC) until first opened.
     terminal: Option<Entity<TerminalPanel>>,
     /// Embedded terminal host for right-pane Terminal surfaces — a SEPARATE
@@ -420,6 +424,7 @@ pub struct Shell {
     /// Last seen session status per chat — the chime trigger compares against
     /// it (a row's FIRST appearance never chimes, so boot stays silent).
     sound_prev: std::collections::HashMap<String, komet_proto::SessionStatus>,
+    sidebar_usage: usage_rings::SidebarUsageState,
     user_menu: popover::Popup<()>,
     /// Inline sidebar error strip (mutation failures); click dismisses.
     sidebar_notice: Option<SharedString>,
@@ -647,6 +652,7 @@ impl Shell {
                     if live {
                         cx.notify();
                     }
+                    shell.sync_sidebar_usage(false, cx);
                 });
                 if alive.is_err() {
                     break;
@@ -847,6 +853,7 @@ impl Shell {
             workspace_boot_applied: false,
             space_filter_pending: false,
             sound_prev: std::collections::HashMap::new(),
+            sidebar_usage: usage_rings::SidebarUsageState::default(),
             user_menu: popover::Popup::default(),
             sidebar_notice: None,
             update_flow: UpdateFlow::Idle,
@@ -869,6 +876,7 @@ impl Shell {
             boot,
             data_dir,
             expanded_spaces: settings.expanded_spaces.clone(),
+            show_all_sessions: std::collections::HashSet::new(),
             settings,
             panels: SessionPanels::default(),
             active_chat: String::new(),
@@ -987,6 +995,7 @@ impl Shell {
         // keeps tracking silently so the ghost edge never fires later. The
         // question chime is NOT gated: an instant AwaitingInput ack should
         // still ring.
+        let mut any_turn_done = false;
         {
             let now = Utc::now();
             type Ping = (String, komet_proto::SessionStatus, bool, Option<String>);
@@ -1024,6 +1033,9 @@ impl Shell {
                     && let Some(sound) = crate::sound::sound_for_transition(prev, status)
                     && !(send_pending && sound == crate::sound::Sound::Done)
                 {
+                    if sound == crate::sound::Sound::Done {
+                        any_turn_done = true;
+                    }
                     if self.settings.sound_enabled {
                         crate::sound::play(sound);
                     }
@@ -1063,6 +1075,7 @@ impl Shell {
                 self.select_workspace(&target, cx);
             }
         }
+        self.sync_sidebar_usage(any_turn_done, cx);
         // Boot: restore the last selected space once the first spaces frame
         // lands (a still-existing row wins over the auto-selected first one;
         // the boot-auto-selected chat's own space wins over both — selecting a

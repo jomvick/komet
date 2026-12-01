@@ -2465,6 +2465,30 @@ async fn run_with_model_missing_from_live_catalog_is_rejected_with_rescan() {
         "readable rescan rejection, got: {message}"
     );
 
+    // The rejected prompt is still in the doc (the composer's optimistic echo
+    // dedupes against it by id) and says why it never ran.
+    let rejected = entries(&core)
+        .into_iter()
+        .find(|e| e.id == "m-stale-1")
+        .expect("rejected prompt written under its message id");
+    assert_eq!(rejected.role, MessageRole::User);
+    assert!(
+        rejected.parts.iter().any(|p| matches!(
+            p,
+            MessagePart::Text { text, .. } if text == "stale model send"
+        )),
+        "prompt text kept: {:?}",
+        rejected.parts
+    );
+    assert!(
+        rejected.parts.iter().any(|p| matches!(
+            p,
+            MessagePart::Error { message, .. } if message.contains("gone-1")
+        )),
+        "rejection reason attached: {:?}",
+        rejected.parts
+    );
+
     // The offered id dispatches normally (Applied, then the scripted run
     // completes in the doc).
     let mut offered = run_request("offered model send");

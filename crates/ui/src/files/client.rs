@@ -25,8 +25,7 @@ impl FilesRequestContext {
     pub fn for_chat(state: &AppState, chat_id: &str) -> Option<Self> {
         let chat = state.chats.iter().find(|chat| chat.id == chat_id)?;
         let cwd = chat.cwd.clone()?;
-        let target_device_id = (state.local_device_id.as_deref() != Some(&chat.device_id))
-            .then(|| chat.device_id.clone());
+        let target_device_id = state.rpc_target_for_device(&chat.device_id);
         Some(Self {
             target: WorkspaceTarget {
                 chat_id: Some(chat.id.clone()),
@@ -40,8 +39,7 @@ impl FilesRequestContext {
     }
 
     pub fn for_space(state: &AppState, space: &komet_proto::Space) -> Self {
-        let target_device_id = (state.local_device_id.as_deref() != Some(&space.device_id))
-            .then(|| space.device_id.clone());
+        let target_device_id = state.rpc_target_for_device(&space.device_id);
         Self {
             target: WorkspaceTarget {
                 chat_id: None,

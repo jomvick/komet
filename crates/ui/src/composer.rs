@@ -6394,8 +6394,8 @@ impl Composer {
         // for a new chat that's the target device (None when it's local).
         let host_device_id = if is_new {
             target_device_id
-                .clone()
-                .filter(|id| local_device_id.as_deref() != Some(id.as_str()))
+                .as_deref()
+                .and_then(|id| self.state.read(cx).rpc_target_for_device(id))
         } else {
             side_chat
                 .as_ref()
@@ -6404,9 +6404,12 @@ impl Composer {
         };
         let space_id = space.as_ref().map(|s| s.id.clone());
         let space_path = space.as_ref().map(|s| s.path.clone());
-        let space_remote = space
-            .as_ref()
-            .is_some_and(|s| local_device_id.as_deref() != Some(s.device_id.as_str()));
+        let space_remote = space.as_ref().is_some_and(|s| {
+            self.state
+                .read(cx)
+                .rpc_target_for_device(&s.device_id)
+                .is_some()
+        });
         // Snapshot-and-clear NOW (use-attachments.ts takeAttachments): the
         // strip empties the instant you hit send; a failure hands the files
         // back into the chat's stash. A replayed text has no files of its own,

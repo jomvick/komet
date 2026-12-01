@@ -894,7 +894,7 @@ pub fn flatten_rows(
     (rows, ranges)
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Clone, Copy)]
 struct FileFold {
     collapsed: bool,
     /// Bumped per toggle — keys the height tween + chevron transition.
@@ -906,6 +906,18 @@ struct FileFold {
     /// virtualized list a row scrolling back into view is a remount (the
     /// transcript's tool groups had the same flash; user report).
     toggled_at: Option<std::time::Instant>,
+}
+
+impl Default for FileFold {
+    fn default() -> Self {
+        Self {
+            collapsed: true,
+            epoch: 0,
+            from: 0.0,
+            to: 0.0,
+            toggled_at: None,
+        }
+    }
 }
 
 /// Tween arming window after a fold toggle (COLLAPSE's 180ms plus margin).
@@ -1106,8 +1118,8 @@ impl Changes {
     /// and the pane sits on "Preparing diff…" forever (user report).
     fn desired_target(&self, cx: &App) -> Option<String> {
         let state = self.state.read(cx);
-        let device = state.selected_chat_row()?.device_id.clone();
-        (state.local_device_id.as_deref() != Some(device.as_str())).then_some(device)
+        let device = &state.selected_chat_row()?.device_id;
+        state.rpc_target_for_device(device)
     }
 
     /// Start the `WatchCheckoutDiffs` subscription (idempotent per target).
@@ -1616,7 +1628,7 @@ impl Changes {
                 };
                 changes.folds.clear();
                 changes.highlights.clear();
-                let (rows, ranges) = flatten_rows(&files, |_| false);
+                let (rows, ranges) = flatten_rows(&files, |_| true);
                 // The uniform hint keeps offsets for never-rendered rows
                 // sane (most rows ARE lines); real heights land as rows
                 // render.
@@ -1755,11 +1767,10 @@ impl Changes {
             return false;
         };
         !parsed.files.is_empty()
-            && parsed.files.iter().all(|file| {
-                self.folds
-                    .get(&file.path)
-                    .is_some_and(|fold| fold.collapsed)
-            })
+            && parsed
+                .files
+                .iter()
+                .all(|file| self.folds.get(&file.path).is_none_or(|fold| fold.collapsed))
     }
 
     /// Collapse every file section, or expand them all when everything is
@@ -3583,6 +3594,11 @@ rename to new_name.rs
         truncate_file_lines(&mut file, 3);
         assert_eq!(file.hunks.len(), 1);
         assert_eq!(file.hunks[0].lines.len(), 3);
+    }
+
+    #[test]
+    fn file_fold_starts_collapsed_by_default() {
+        assert!(FileFold::default().collapsed);
     }
 
     #[test]

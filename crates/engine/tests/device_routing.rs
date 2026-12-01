@@ -538,6 +538,7 @@ async fn harness_calls_inside_an_environment_need_a_target_and_reach_the_device(
         methods::GET_HARNESS_CLI_STATUS,
         methods::MANAGE_HARNESS_CLI,
         methods::SET_HARNESS_ENABLED,
+        methods::LIST_FOLDERS,
     ] {
         let err = env
             .call(method, serde_json::json!({}))
@@ -586,6 +587,18 @@ async fn harness_calls_inside_an_environment_need_a_target_and_reach_the_device(
         remote.to_string().contains("Instant"),
         "the harness list must come from B: {remote}"
     );
+
+    let folders = env
+        .call(
+            methods::LIST_FOLDERS,
+            serde_json::json!({
+                "targetDeviceId": "device-b",
+                "path": dirs.path().join("b").to_string_lossy(),
+            }),
+        )
+        .await
+        .expect("targeted ListFolders forwards through the environment relay");
+    assert!(folders["entries"].as_array().is_some());
 
     core_a.shutdown().await;
     core_b.shutdown().await;

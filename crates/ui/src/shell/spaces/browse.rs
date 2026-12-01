@@ -60,20 +60,25 @@ impl Shell {
             cx.notify();
             return;
         };
-        let (path, generation) = {
+        let (path, generation, target) = {
             let Some(browser) = self.remote_folder_browser.as_mut() else {
                 return;
             };
             browser.loading = true;
             browser.error = None;
             browser.generation += 1;
-            (browser.path.clone(), browser.generation)
+            (
+                browser.path.clone(),
+                browser.generation,
+                browser.device.id.clone(),
+            )
         };
         let client = engine.client_arc();
         cx.spawn(async move |this, cx| {
-            // This client is already scoped to the selected workspace's own
-            // machine, so no device relay is needed for its filesystem.
-            let mut params = serde_json::json!({});
+            // `env_service` runs on this controller machine, so `ListFolders`
+            // must carry `targetDeviceId` to forward over the relay to the
+            // paired device instead of listing local folders.
+            let mut params = serde_json::json!({ "targetDeviceId": target });
             if let (Some(path), Some(map)) = (path, params.as_object_mut()) {
                 map.insert("path".into(), path.into());
             }

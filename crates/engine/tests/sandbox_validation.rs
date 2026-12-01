@@ -151,8 +151,20 @@ async fn validation_rejects_writable_root_outside_cwd_before_spawn() {
         resolution.contains("writable root") && resolution.contains("/etc"),
         "unexpected resolution: {resolution}"
     );
-    // Fail-fast: nothing was spawned, so no user or assistant entry exists.
-    assert!(entries(&core).is_empty(), "no entries expected");
+    // Fail-fast: nothing was spawned, but the prompt stays in the doc with the
+    // reason attached (the composer's optimistic echo dedupes against it).
+    let written = entries(&core);
+    assert_eq!(written.len(), 1, "no run: {written:?}");
+    assert_eq!(written[0].id, "msg-cmd-bad-root");
+    assert_eq!(written[0].role, MessageRole::User);
+    assert!(
+        written[0].parts.iter().any(|p| matches!(
+            p,
+            komet_doc::MessagePart::Error { message, .. } if message.contains("writable root")
+        )),
+        "rejection reason attached: {:?}",
+        written[0].parts
+    );
 }
 
 #[tokio::test]

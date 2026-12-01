@@ -35,7 +35,7 @@ fn compact_ratio(stats: &ContextUsageStats) -> f32 {
         .unwrap_or(0.75)
 }
 
-fn paint_circle(cx: f32, cy: f32, radius: f32, segments: u32) -> PathBuilder {
+pub(crate) fn paint_circle(cx: f32, cy: f32, radius: f32, segments: u32) -> PathBuilder {
     let mut path = PathBuilder::fill();
     path.move_to(point(px(cx + radius), px(cy)));
     for i in 1..=segments {
@@ -49,7 +49,13 @@ fn paint_circle(cx: f32, cy: f32, radius: f32, segments: u32) -> PathBuilder {
     path
 }
 
-fn paint_ring_track(cx: f32, cy: f32, radius: f32, stroke: f32, segments: u32) -> PathBuilder {
+pub(crate) fn paint_ring_track(
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    stroke: f32,
+    segments: u32,
+) -> PathBuilder {
     let mut path = PathBuilder::stroke(px(stroke));
     path.move_to(point(px(cx + radius), px(cy)));
     for i in 1..=segments {
@@ -63,7 +69,7 @@ fn paint_ring_track(cx: f32, cy: f32, radius: f32, stroke: f32, segments: u32) -
     path
 }
 
-fn paint_arc(
+pub(crate) fn paint_arc(
     cx: f32,
     cy: f32,
     radius: f32,

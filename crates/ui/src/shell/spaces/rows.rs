@@ -2,6 +2,10 @@
 
 use super::*;
 
+/// Maximum number of active sessions shown per group/list before folding the
+/// remainder behind a "Show N more" row.
+const MAX_VISIBLE_SESSIONS: usize = 5;
+
 impl Shell {
     /// The sidebar's Project tree header, project filter, and new-session
     /// control. Sits outside the scroll region so the filter dropdown never clips.
@@ -739,7 +743,17 @@ impl Shell {
             }
         };
         let selected = self.state.read(cx).selected_chat.clone();
-        rows.into_iter()
+        let total = rows.len();
+        let flat_key = filter.unwrap_or_else(|| "__flat__".to_string());
+        let expanded = self.show_all_sessions.contains(&flat_key);
+        let visible_limit = if expanded {
+            total
+        } else {
+            MAX_VISIBLE_SESSIONS
+        };
+        let mut out: Vec<(String, f32, AnyElement)> = rows
+            .into_iter()
+            .take(visible_limit)
             .map(|row| {
                 let time_ago: SharedString =
                     format_time_ago(row.chat.last_message_at.unwrap_or(row.chat.created_at), now)
@@ -770,7 +784,63 @@ impl Shell {
                 );
                 (format!("c:{}", row.chat.id), height, element)
             })
-            .collect()
+            .collect();
+        if total > MAX_VISIBLE_SESSIONS {
+            let hidden = total - MAX_VISIBLE_SESSIONS;
+            out.push((
+                format!("more:{flat_key}"),
+                26.0,
+                self.render_show_more_sessions_row(flat_key, hidden, expanded, false, theme, cx),
+            ));
+        }
+        out
+    }
+
+    fn render_show_more_sessions_row(
+        &self,
+        key: String,
+        hidden_count: usize,
+        expanded: bool,
+        indented: bool,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let label = if expanded {
+            SharedString::from("Show less")
+        } else {
+            SharedString::from(format!("Show {hidden_count} more"))
+        };
+        let glyph = if expanded {
+            icons::ARROW_UP
+        } else {
+            icons::ALT_ARROW_DOWN
+        };
+        div()
+            .id(SharedString::from(format!("sessions-more-{key}")))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(if indented {
+                Theme::SPACE_SM + 6.0
+            } else {
+                Theme::SPACE_SM
+            }))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .text_size(px(12.0))
+            .text_color(theme.text_muted)
+            .cursor_pointer()
+            .hover(|s| s.bg(theme.glass_hover()).text_color(theme.text))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !this.show_all_sessions.remove(&key) {
+                    this.show_all_sessions.insert(key.clone());
+                }
+                cx.notify();
+            }))
+            .child(icon(glyph).size(px(12.0)).text_color(theme.text_muted))
+            .child(label)
+            .into_any_element()
     }
 
     /// Builds one collapsible folder header for the "All projects" grouped
@@ -1154,8 +1224,16 @@ impl Shell {
                             .into_any_element(),
                     );
                 } else {
+                    let group_id = group.id.clone();
+                    let total = group.sessions.len();
+                    let expanded = self.show_all_sessions.contains(&group_id);
+                    let visible = if expanded {
+                        total
+                    } else {
+                        MAX_VISIBLE_SESSIONS
+                    };
                     let mut rows_div = div().flex().flex_col().gap(px(2.0)).pb(px(4.0));
-                    for (status, chat, folder, branch) in group.sessions {
+                    for (status, chat, folder, branch) in group.sessions.into_iter().take(visible) {
                         let element = self.render_grouped_session_row(
                             status,
                             chat,
@@ -1168,6 +1246,16 @@ impl Shell {
                             cx,
                         );
                         rows_div = rows_div.child(element);
+                    }
+                    if total > MAX_VISIBLE_SESSIONS {
+                        rows_div = rows_div.child(self.render_show_more_sessions_row(
+                            group_id,
+                            total - MAX_VISIBLE_SESSIONS,
+                            expanded,
+                            true,
+                            theme,
+                            cx,
+                        ));
                     }
                     elements.push(rows_div.into_any_element());
                 }
@@ -1214,8 +1302,15 @@ impl Shell {
                     );
                 }
             } else {
+                let total = projectless.len();
+                let expanded = self.show_all_sessions.contains(&orphan_id);
+                let visible = if expanded {
+                    total
+                } else {
+                    MAX_VISIBLE_SESSIONS
+                };
                 let mut rows_div = div().flex().flex_col().gap(px(2.0)).pb(px(4.0));
-                for (status, chat, folder, branch) in projectless {
+                for (status, chat, folder, branch) in projectless.into_iter().take(visible) {
                     let element = self.render_grouped_session_row(
                         status,
                         chat,
@@ -1228,6 +1323,16 @@ impl Shell {
                         cx,
                     );
                     rows_div = rows_div.child(element);
+                }
+                if total > MAX_VISIBLE_SESSIONS {
+                    rows_div = rows_div.child(self.render_show_more_sessions_row(
+                        orphan_id,
+                        total - MAX_VISIBLE_SESSIONS,
+                        expanded,
+                        true,
+                        theme,
+                        cx,
+                    ));
                 }
                 elements.push(rows_div.into_any_element());
             }

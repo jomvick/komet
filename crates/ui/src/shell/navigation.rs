@@ -511,6 +511,7 @@ impl Shell {
                             this.settings.usage_agents =
                                 selected.iter().map(|h| h.as_str().to_string()).collect();
                             this.schedule_save(cx);
+                            this.sync_sidebar_usage(false, cx);
                             cx.notify();
                         },
                     ));

@@ -529,8 +529,7 @@ impl GitHistory {
         let state = self.state.read(cx);
         let chat = state.selected_chat_row()?;
         let cwd = chat.cwd.clone()?;
-        let target = (state.local_device_id.as_deref() != Some(chat.device_id.as_str()))
-            .then(|| chat.device_id.clone());
+        let target = state.rpc_target_for_device(&chat.device_id);
         let key = format!("{}|{cwd}", target.as_deref().unwrap_or("local"));
         Some((key, cwd, target))
     }

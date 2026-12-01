@@ -1159,7 +1159,7 @@ impl Pickers {
         let Some(engine) = self.engine(cx) else {
             return;
         };
-        let local = self.state.read(cx).local_device_id.clone();
+        let target = self.state.read(cx).rpc_target_for_device(&space.device_id);
         // Stale-while-revalidate: a forced refresh of an already-loaded space
         // keeps the current rows on screen while the reload runs — a send that
         // just minted a worktree (or a terminal-side branch) appears on the
@@ -1174,11 +1174,8 @@ impl Pickers {
                 "repoPath".into(),
                 serde_json::Value::String(space.path.clone()),
             );
-            if local.as_deref() != Some(space.device_id.as_str()) {
-                params.insert(
-                    "targetDeviceId".into(),
-                    serde_json::Value::String(space.device_id.clone()),
-                );
+            if let Some(target) = target {
+                params.insert("targetDeviceId".into(), serde_json::Value::String(target));
             }
             let result = engine
                 .client()
@@ -1283,7 +1280,7 @@ impl Pickers {
         let Some(engine) = self.engine(cx) else {
             return;
         };
-        let local = self.state.read(cx).local_device_id.clone();
+        let target = self.state.read(cx).rpc_target_for_device(&space.device_id);
         self.switch_error = None;
         self.switching = Some(row.name.clone());
         let ref_name = row.name.clone();
@@ -1297,11 +1294,8 @@ impl Pickers {
                 "refName".into(),
                 serde_json::Value::String(ref_name.clone()),
             );
-            if local.as_deref() != Some(space.device_id.as_str()) {
-                params.insert(
-                    "targetDeviceId".into(),
-                    serde_json::Value::String(space.device_id.clone()),
-                );
+            if let Some(target) = target {
+                params.insert("targetDeviceId".into(), serde_json::Value::String(target));
             }
             let result = engine
                 .client()

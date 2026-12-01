@@ -2329,6 +2329,9 @@ impl DocHost {
                         Ok(outcome) => outcome,
                         Err(err) => (SessionCommandStatus::Rejected, Some(err.to_string())),
                     };
+                    if status == SessionCommandStatus::Rejected {
+                        self.record_rejection(handle, &entry, resolution.as_deref());
+                    }
                     self.resolve_command(handle, &entry.id, status, resolution.as_deref());
                 }
             }
@@ -2353,6 +2356,44 @@ impl DocHost {
                 error = %err,
                 "command outcome write failed"
             );
+        }
+    }
+
+    /// A rejected run/steer/edit still leaves its users's prompt in the doc: the
+    /// composer's optimistic echo is dropped once an entry with the same id
+    /// arrives, so writing it here replaces the phantom bubble with the real
+    /// entry, and the error part says why it never ran.
+    fn record_rejection(
+        &self,
+        handle: &ChatDocHandle,
+        entry: &SessionCommandEntry,
+        reason: Option<&str>,
+    ) {
+        let (message_id, prompt) = match &entry.payload {
+            SessionCommandPayload::Run {
+                request,
+                message_id,
+            } => (message_id.as_str(), request.prompt.as_str()),
+            SessionCommandPayload::Steer { prompt, message_id } => {
+                let Some(message_id) = message_id.as_deref() else {
+                    return;
+                };
+                (message_id, prompt.as_str())
+            }
+            SessionCommandPayload::Edit {
+                new_message_id,
+                request,
+                ..
+            } => (new_message_id.as_str(), request.prompt.as_str()),
+            _ => return, // Interrupt/RespondInput/Permit carry no prompt
+        };
+        let reason = reason.unwrap_or("command rejected");
+        if let Err(err) = handle.write_user_message(message_id, prompt, entry.issued_at) {
+            tracing::warn!(chat = %handle.chat_id, error = %err, "rejected prompt write failed");
+        }
+        let part_id = format!("{message_id}-rejected");
+        if let Err(err) = handle.doc.append_error_part(message_id, &part_id, reason) {
+            tracing::warn!(chat = %handle.chat_id, error = %err, "rejection note append failed");
         }
     }
 

@@ -811,8 +811,8 @@ impl TerminalPanel {
     /// "Session working directory is unavailable" (user report).
     fn chat_target(&self, chat: &str, cx: &App) -> Option<String> {
         let state = self.state.read(cx);
-        let device = state.chats.iter().find(|c| c.id == chat)?.device_id.clone();
-        (state.local_device_id.as_deref() != Some(device.as_str())).then_some(device)
+        let device = &state.chats.iter().find(|c| c.id == chat)?.device_id;
+        state.rpc_target_for_device(device)
     }
 
     /// Tab-map key: the selected chat, or `space-canvas:{id}` on the
@@ -832,8 +832,7 @@ impl TerminalPanel {
         }
         let state = self.state.read(cx);
         let space = state.selected_space_row()?;
-        (state.local_device_id.as_deref() != Some(space.device_id.as_str()))
-            .then(|| space.device_id.clone())
+        state.rpc_target_for_device(&space.device_id)
     }
 
     fn open_identity(&self, key: &str, cx: &App) -> (Option<String>, Option<String>) {

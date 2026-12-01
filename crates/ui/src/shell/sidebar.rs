@@ -837,6 +837,7 @@ impl Shell {
 
         // Keep the project selector at the top and move the local workspace row
         // down to the footer, as in the requested sidebar layout.
+        let usage_rings = self.render_sidebar_usage_rings(theme, cx);
         let device_row = self.render_workspace_switcher(theme, cx);
         let filter_row = self.render_spaces_filter(theme, cx);
 
@@ -913,6 +914,7 @@ impl Shell {
                         .child(notice),
                 )
             })
+            .child(usage_rings)
             .child(
                 div()
                     .px(px(Theme::SPACE_SM))

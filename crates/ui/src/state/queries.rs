@@ -87,6 +87,33 @@ impl AppState {
         self.effective_device_id()
     }
 
+    /// Return `Some(device_id)` when a `forwardable` RPC sent through
+    /// `engine()` (or `workspace_rpc_client(env_id)`) must carry
+    /// `targetDeviceId` to reach `device_id`.
+    ///
+    /// On the local workspace the active engine runs on `home_device_id`
+    /// (falling back to `local_device_id` in unit tests that only seed that
+    /// field). Inside a paired workspace `env_service` STILL runs inside THIS
+    /// machine's process (`home_device_id`), NOT on the paired device
+    /// (`local_device_id`), so calls targeting the paired device must include
+    /// `targetDeviceId` to forward over the relay.
+    pub fn rpc_target_for_workspace_device(&self, env_id: &str, device_id: &str) -> Option<String> {
+        let engine_device = if env_id == komet_engine::environments::LOCAL_ENV_ID {
+            self.home_device_id
+                .as_deref()
+                .or(self.local_device_id.as_deref())
+        } else {
+            self.home_device_id.as_deref()
+        };
+        (engine_device != Some(device_id)).then(|| device_id.to_string())
+    }
+
+    /// Convenience wrapper of [`Self::rpc_target_for_workspace_device`] for
+    /// [`Self::active_workspace`].
+    pub fn rpc_target_for_device(&self, device_id: &str) -> Option<String> {
+        self.rpc_target_for_workspace_device(&self.active_workspace, device_id)
+    }
+
     /// Pick the composer's target device. Keeps the project pick consistent:
     /// a project on another device can't survive the switch — fall back to
     /// the first project on the new device, else "no project".

@@ -1804,3 +1804,43 @@ fn chat_location_joins_project_and_branch() {
     c.branch = None;
     assert_eq!(chat_location(&c), None);
 }
+
+#[test]
+fn rpc_target_for_device_relays_for_paired_workspaces_even_for_their_own_device() {
+    let mut state = AppState::new();
+    state.home_device_id = Some("fedora".into());
+    state.local_device_id = Some("fedora".into());
+
+    // Local workspace: own device needs no relay; another synced device does.
+    assert_eq!(state.rpc_target_for_device("fedora"), None);
+    assert_eq!(
+        state.rpc_target_for_device("macbook").as_deref(),
+        Some("macbook")
+    );
+
+    // Paired workspace: `local_device_id` follows the VPS, yet `env_service`
+    // still executes on `home_device_id` ("fedora"), so calls targeting the
+    // VPS MUST carry `targetDeviceId` to forward over the relay.
+    state.active_workspace = "env-vps".into();
+    state.local_device_id = Some("vps".into());
+    assert_eq!(state.rpc_target_for_device("vps").as_deref(), Some("vps"));
+    assert_eq!(state.rpc_target_for_device("fedora"), None);
+
+    // Even before `home_device_id` lands, a paired workspace must still target
+    // its remote device rather than falling back to `local_device_id`.
+    state.home_device_id = None;
+    assert_eq!(state.rpc_target_for_device("vps").as_deref(), Some("vps"));
+
+    // Explicit-workspace variant (used by cross-workspace import).
+    state.home_device_id = Some("fedora".into());
+    assert_eq!(
+        state.rpc_target_for_workspace_device(LOCAL_ENV_ID, "fedora"),
+        None
+    );
+    assert_eq!(
+        state
+            .rpc_target_for_workspace_device("env-vps", "vps")
+            .as_deref(),
+        Some("vps")
+    );
+}

@@ -54,7 +54,7 @@ impl Shell {
         let device = chat
             .map(|chat| chat.device_id.as_str())
             .unwrap_or(space.device_id.as_str());
-        let target = (state.local_device_id.as_deref() != Some(device)).then(|| device.to_string());
+        let target = state.rpc_target_for_device(device);
         Some((repo_path, target))
     }
 

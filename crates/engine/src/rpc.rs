@@ -1956,6 +1956,10 @@ impl RpcService for EngineRpc {
             methods::FORGET_MEMORY_PROJECT,
             methods::FORGET_ALL_MEMORY,
             methods::IMPORT_MEMORY_HISTORY,
+            // Folder browsing targets a specific device's disk: without a
+            // target inside an environment it would list the controller's own
+            // home directory.
+            methods::LIST_FOLDERS,
         ];
         if self.environment.is_some()
             && ENV_TARGETED.contains(&method)

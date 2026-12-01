@@ -917,18 +917,19 @@ pub fn prompt_clipboard_text(display: &str, source: &str) -> String {
     }
 }
 
-/// Markdown source of an assistant turn: text parts joined, tools and chips
-/// skipped. Empty / whitespace-only parts drop out.
+/// Markdown source of an assistant turn's final answer: the last non-empty
+/// text part. Earlier text blocks are progress narration around tool calls,
+/// not the answer — joining them made Copy paste the whole journal.
 pub fn assistant_output_text(entry: &SessionMessageEntry) -> String {
     entry
         .parts
         .iter()
-        .filter_map(|p| match p {
-            MessagePart::Text { text, .. } if !text.trim().is_empty() => Some(text.as_str()),
+        .rev()
+        .find_map(|p| match p {
+            MessagePart::Text { text, .. } if !text.trim().is_empty() => Some(text.clone()),
             _ => None,
         })
-        .collect::<Vec<_>>()
-        .join("\n\n")
+        .unwrap_or_default()
 }
 
 fn prompt_icon_button(
@@ -1084,6 +1085,56 @@ fn tool_fingerprint(tools: &[ToolItem], auto_open: bool) -> u64 {
 /// `parse` maps `(part_key, text)` to a block tree — the entity supplies
 /// incremental parsers for live parts and a cache for complete ones; tests pass
 /// a plain `parse_full`.
+/// Error chip row for `part` (one line; the typed fields feed the version so a
+/// late kind/detail re-renders). `None` for non-error parts.
+fn error_row(
+    entry: &SessionMessageEntry,
+    entry_id: SharedString,
+    part: &MessagePart,
+) -> Option<Row> {
+    let MessagePart::Error {
+        id: part_id,
+        message,
+        kind,
+        detail,
+        retryable,
+        cause,
+        exit_code,
+    } = part
+    else {
+        return None;
+    };
+    // Version covers the typed fields: a kind/detail arriving late (re-fold)
+    // re-renders the chip.
+    let mut version = message.len() as u64;
+    version = version.wrapping_mul(31).wrapping_add(*retryable as u64);
+    if let Some(detail) = detail {
+        version = version.wrapping_mul(31).wrapping_add(detail.len() as u64);
+    }
+    if let Some(cause) = cause {
+        version = version.wrapping_mul(31).wrapping_add(*cause as u64 + 1);
+    }
+    if let Some(code) = exit_code {
+        version = version.wrapping_mul(31).wrapping_add(*code as u64);
+    }
+    Some(Row {
+        id: format!("{}#{}", entry.id, part_id).into(),
+        version,
+        turn_start: false,
+        kind: RowKind::ErrorChip {
+            // Harness-generated; the chip is one line.
+            message: single_line(message).into(),
+            kind: *kind,
+            detail: detail.clone(),
+            retryable: *retryable,
+            cause: *cause,
+            exit_code: *exit_code,
+        },
+        entry_id,
+        timestamp: None,
+    })
+}
+
 pub fn rows_for_entry(
     entry: &SessionMessageEntry,
     pending: bool,
@@ -1143,7 +1194,7 @@ pub fn rows_for_entry(
         } else {
             (raw.len() as u64) << 1 | pending as u64
         };
-        return vec![Row {
+        let mut rows = vec![Row {
             id: entry.id.clone().into(),
             version,
             turn_start: true,
@@ -1155,11 +1206,19 @@ pub fn rows_for_entry(
                 pending,
                 switch,
             },
-            entry_id,
+            entry_id: entry_id.clone(),
             // User rows always carry the strip (chat-view.tsx: whenever
             // `createdAt` exists — the optimistic echo included).
             timestamp: Some(entry.created_at),
         }];
+        // A run rejected before it spawned keeps its prompt here; the reason
+        // rides the same entry as an error part (doc_host::record_rejection).
+        for part in &entry.parts {
+            if let Some(row) = error_row(entry, entry_id.clone(), part) {
+                rows.push(row);
+            }
+        }
+        return rows;
     }
 
     // Assistant/system: split parts into block rows, grouping consecutive tools.
@@ -1355,44 +1414,13 @@ pub fn rows_for_entry(
                             timestamp: None,
                         });
                     }
-                    MessagePart::Error {
-                        id: part_id,
-                        message,
-                        kind,
-                        detail,
-                        retryable,
-                        cause,
-                        exit_code,
-                    } => {
-                        // Version covers the typed fields: a kind/detail
-                        // arriving late (re-fold) re-renders the chip.
-                        let mut version = message.len() as u64;
-                        version = version.wrapping_mul(31).wrapping_add(*retryable as u64);
-                        if let Some(detail) = detail {
-                            version = version.wrapping_mul(31).wrapping_add(detail.len() as u64);
+                    MessagePart::Error { .. } => {
+                        // A rejection note can also hang off a USER entry (a run
+                        // the engine refused before it spawned), so the chip is
+                        // built by the shared helper both branches call.
+                        if let Some(row) = error_row(entry, entry_id.clone(), other) {
+                            rows.push(row);
                         }
-                        if let Some(cause) = cause {
-                            version = version.wrapping_mul(31).wrapping_add(*cause as u64 + 1);
-                        }
-                        if let Some(code) = exit_code {
-                            version = version.wrapping_mul(31).wrapping_add(*code as u64);
-                        }
-                        rows.push(Row {
-                            id: format!("{}#{}", entry.id, part_id).into(),
-                            version,
-                            turn_start: false,
-                            kind: RowKind::ErrorChip {
-                                // Harness-generated; the chip is one line.
-                                message: single_line(message).into(),
-                                kind: *kind,
-                                detail: detail.clone(),
-                                retryable: *retryable,
-                                cause: *cause,
-                                exit_code: *exit_code,
-                            },
-                            entry_id: entry_id.clone(),
-                            timestamp: None,
-                        });
                     }
                     MessagePart::Compaction {
                         id: part_id,
@@ -3986,14 +4014,12 @@ impl Transcript {
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             return;
         };
-        let target = self
-            .state
-            .read(cx)
-            .selected_chat_row()
-            .map(|chat| chat.device_id.clone())
-            .filter(|device_id| {
-                self.state.read(cx).local_device_id.as_deref() != Some(device_id.as_str())
-            });
+        let target = {
+            let state = self.state.read(cx);
+            state
+                .selected_chat_row()
+                .and_then(|chat| state.rpc_target_for_device(&chat.device_id))
+        };
         let fetch_key = key.clone();
         let task = cx.spawn(async move |this, cx| {
             let mut payload = serde_json::json!({ "chatId": chat_id, "partId": part_id });
@@ -4069,14 +4095,12 @@ impl Transcript {
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             return;
         };
-        let target = self
-            .state
-            .read(cx)
-            .selected_chat_row()
-            .map(|chat| chat.device_id.clone())
-            .filter(|device_id| {
-                self.state.read(cx).local_device_id.as_deref() != Some(device_id.as_str())
-            });
+        let target = {
+            let state = self.state.read(cx);
+            state
+                .selected_chat_row()
+                .and_then(|chat| state.rpc_target_for_device(&chat.device_id))
+        };
         let fetch_key = key.clone();
         let task = cx.spawn(async move |this, cx| {
             let mut payload =
@@ -4170,14 +4194,12 @@ impl Transcript {
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             return;
         };
-        let target = self
-            .state
-            .read(cx)
-            .selected_chat_row()
-            .map(|chat| chat.device_id.clone())
-            .filter(|device_id| {
-                self.state.read(cx).local_device_id.as_deref() != Some(device_id.as_str())
-            });
+        let target = {
+            let state = self.state.read(cx);
+            state
+                .selected_chat_row()
+                .and_then(|chat| state.rpc_target_for_device(&chat.device_id))
+        };
         self.reasoning_task = None;
         self.reasoning_chat = Some(chat_id.clone());
         self.reasoning_text.clear();
@@ -4252,13 +4274,10 @@ impl Transcript {
     /// `targetDeviceId` every live watch sends so the host answers from its own
     /// journal. `None` for a local chat (and for a new-chat canvas).
     fn remote_host(&self, cx: &App) -> Option<String> {
-        self.state
-            .read(cx)
+        let state = self.state.read(cx);
+        state
             .selected_chat_row()
-            .map(|chat| chat.device_id.clone())
-            .filter(|device_id| {
-                self.state.read(cx).local_device_id.as_deref() != Some(device_id.as_str())
-            })
+            .and_then(|chat| state.rpc_target_for_device(&chat.device_id))
     }
 
     /// The agent's own shell commands, for the read-only "Shell agent" panel:
@@ -4547,10 +4566,9 @@ impl Transcript {
             store_error(&device_id, &path);
             return;
         };
-        let local = self.state.read(cx).local_device_id.clone();
-        // Relay-forward only for a genuinely remote owner; the local device's
+        // Relay-forward only for a genuinely remote owner; the local engine's
         // files are served directly.
-        let target = (local.as_deref() != Some(device_id.as_str())).then(|| device_id.clone());
+        let target = self.state.read(cx).rpc_target_for_device(&device_id);
         let key = (device_id.clone(), path.clone());
         let task = cx.spawn(async move |this, cx| {
             match read_attachment_image(&engine, cx.background_executor(), target.as_deref(), &path)
@@ -8624,18 +8642,18 @@ mod tests {
     }
 
     #[test]
-    fn assistant_output_joins_text_and_skips_tools() {
+    fn assistant_output_copies_only_the_final_text_block() {
         let entry = assistant(
             "a1",
             MessageStatus::Complete,
             vec![
-                text_part("t0", "first"),
+                text_part("t0", "J'attends le test..."),
                 tool_part("tool", "ls"),
-                text_part("t1", "second"),
+                text_part("t1", "Voici la réponse."),
                 text_part("t2", "   "),
             ],
         );
-        assert_eq!(assistant_output_text(&entry), "first\n\nsecond");
+        assert_eq!(assistant_output_text(&entry), "Voici la réponse.");
         assert_eq!(
             assistant_output_text(&assistant(
                 "a2",

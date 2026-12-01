@@ -246,11 +246,10 @@ impl Shell {
             dialog.done = None;
         }
         cx.notify();
-        let target_device = {
-            let state = self.state.read(cx);
-            (state.workspace_device_for(&source_env).as_deref() != Some(device.as_str()))
-                .then_some(device.clone())
-        };
+        let target_device = self
+            .state
+            .read(cx)
+            .rpc_target_for_workspace_device(&source_env, &device);
         cx.spawn(async move |this, cx| {
             let result = client
                 .call(
@@ -397,10 +396,8 @@ impl Shell {
         let (source_target, dest_target) = {
             let state = self.state.read(cx);
             (
-                (state.workspace_device_for(&source_env).as_deref() != Some(source_dev.as_str()))
-                    .then_some(source_dev.clone()),
-                (state.workspace_device_for(&dest_env).as_deref() != Some(dest_dev.as_str()))
-                    .then_some(dest_dev.clone()),
+                state.rpc_target_for_workspace_device(&source_env, &source_dev),
+                state.rpc_target_for_workspace_device(&dest_env, &dest_dev),
             )
         };
         let source_path = plan.path.clone();
