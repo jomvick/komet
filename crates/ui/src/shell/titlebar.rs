@@ -85,7 +85,7 @@ impl Shell {
     /// and control cluster overlay its left end.
     pub(super) fn render_title_bar(
         &mut self,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (linux_left_controls, linux_right_controls) =
