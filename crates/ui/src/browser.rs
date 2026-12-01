@@ -3744,8 +3744,16 @@ impl Render for BrowserSurface {
             let h = f32::from(bounds.size.height) as u32;
             if w > 100 && h > 100 {
                 let prev = self.last_viewport.get();
+                // Un changement d'écran (Retina ↔ standard) ne bouge pas la
+                // taille logique : sans ce test, l'image resterait à l'ancienne
+                // résolution, floue.
+                let scale_changed = (window.scale_factor() - self.last_scale.get()).abs() > 0.001;
                 // Trigger on first valid bounds or when size changes by more than 8px
-                if prev == (0, 0) || w.abs_diff(prev.0) > 8 || h.abs_diff(prev.1) > 8 {
+                if prev == (0, 0)
+                    || scale_changed
+                    || w.abs_diff(prev.0) > 8
+                    || h.abs_diff(prev.1) > 8
+                {
                     self.last_viewport.set((w, h));
                     self.last_scale.set(window.scale_factor());
                     self.pending_resize.set(Some((w, h, window.scale_factor())));

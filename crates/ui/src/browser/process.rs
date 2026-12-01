@@ -204,6 +204,11 @@ fn launch_browser(profile_key: &str, no_sandbox: bool) -> Result<(Child, String)
         // gpui does not color-manage the frames we display: have Chrome render
         // plain sRGB so pages match a normal browser on an sRGB display.
         .arg("--force-color-profile=srgb")
+        // Headless Chrome captures the screencast at 1x whatever the emulated
+        // deviceScaleFactor, so frames were half resolution on Retina. 2x lifts
+        // that ceiling; lower window scales are bounded by the screencast's
+        // maxWidth/maxHeight.
+        .arg("--force-device-scale-factor=2")
         .arg("--disable-gpu")
         .arg("--disable-dev-shm-usage")
         .arg("--disable-sync")
