@@ -711,12 +711,12 @@ fn run_session(
                     height,
                     scale,
                 } => {
-                    let dims_changed = last_dims.0 != width || last_dims.1 != height;
+                    let dims_changed = screencast_needs_restart(last_dims, (width, height, scale));
                     last_dims = (width, height, scale);
                     if dims_changed {
                         last_frame_fingerprint = None;
-                        // redémarre le screencast avec les nouvelles dimensions ;
-                        // à dimensions identiques, rien à faire (pas de restart)
+                        // redémarre le screencast avec les nouvelles dimensions
+                        // physiques ; sinon seules les métriques bougent
                         send_screencast_restart(
                             &mut socket,
                             &mut next_id,
@@ -1512,6 +1512,19 @@ fn wait_io(socket_fd: i32, wake_fd: Option<i32>, timeout_ms: i32) -> bool {
     pipe_fired
 }
 
+/// Le screencast est borné en pixels physiques (`maxWidth`/`maxHeight`) :
+/// tout changement de taille physique — y compris un deviceScaleFactor seul
+/// (écran Retina, zoom) — doit le relancer, sinon Chrome réduit l'image.
+fn screencast_needs_restart(prev: (u32, u32, f32), next: (u32, u32, f32)) -> bool {
+    let physical = |(w, h, scale): (u32, u32, f32)| {
+        (
+            ((w as f32) * scale).round() as u32,
+            ((h as f32) * scale).round() as u32,
+        )
+    };
+    prev.0 != next.0 || prev.1 != next.1 || physical(prev) != physical(next)
+}
+
 /// Métriques + redémarrage du screencast aux nouvelles dimensions.
 fn send_screencast_restart(
     socket: &mut WsStream,
@@ -1549,6 +1562,14 @@ fn send_screencast_restart(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_scale_change_alone_restarts_the_screencast() {
+        // fenêtre déplacée sur un écran Retina : même taille CSS, ×2 physique
+        assert!(screencast_needs_restart((800, 600, 1.0), (800, 600, 2.0)));
+        assert!(screencast_needs_restart((800, 600, 1.0), (801, 600, 1.0)));
+        assert!(!screencast_needs_restart((800, 600, 2.0), (800, 600, 2.0)));
+    }
 
     #[test]
     fn superseded_navigation_is_not_a_failure() {
