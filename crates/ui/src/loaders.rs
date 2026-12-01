@@ -238,6 +238,43 @@ pub fn spinning_ring(
         .into_any_element()
 }
 
+/// One full turn of [`dot_ring_spinner`].
+const DOT_RING_SPIN: motion::MotionSpec = motion::MotionSpec::new(1000, motion::EASE);
+const DOT_RING_COUNT: usize = 8;
+
+/// Hoplite-style "working" glyph: a ring of dots whose bright head sweeps
+/// clockwise, leaving a fading tail. Dots sit in a fixed slot, so only
+/// opacity changes per frame. Reduced motion parks the head at 12 o'clock.
+pub fn dot_ring_spinner(
+    diameter: f32,
+    color: gpui::Hsla,
+    view: EntityId,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let phase = motion::pulse_delta(&DOT_RING_SPIN, view, window, cx);
+    let dot = (diameter * 0.2).max(1.5);
+    let radius = (diameter - dot) / 2.0;
+    let mut ring = div().relative().size(px(diameter)).flex_none();
+    for i in 0..DOT_RING_COUNT {
+        let at = i as f32 / DOT_RING_COUNT as f32;
+        // Distance behind the head: 0 at the head, approaching 1 just ahead of it.
+        let behind = (phase - at).rem_euclid(1.0);
+        let alpha = 1.0 - 0.8 * behind;
+        let angle = at * std::f32::consts::TAU;
+        ring = ring.child(
+            div()
+                .absolute()
+                .left(px(radius + radius * angle.sin()))
+                .top(px(radius - radius * angle.cos()))
+                .size(px(dot))
+                .rounded_full()
+                .bg(color.opacity(color.a * alpha)),
+        );
+    }
+    ring.into_any_element()
+}
+
 /// Radial upload-progress ring with the percent centered — overlaid on a
 /// sending echo's attachment thumbnail while its bytes cross the relay.
 /// A faint full track plus a bright arc growing clockwise from 12 o'clock.
