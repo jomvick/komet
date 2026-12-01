@@ -38,6 +38,7 @@ pub mod perf;
 pub mod pickers;
 pub mod popover;
 pub mod rail;
+pub mod render_image;
 pub mod settings;
 pub mod shell;
 pub mod sound;

@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use gpui::RenderImage;
-use image::{Frame, RgbaImage};
+use image::RgbaImage;
 use serde_json::Value;
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message, WebSocket, connect as ws_connect};
@@ -148,6 +148,10 @@ pub enum BrowserCommand {
         scale: f32,
     },
     CaptureScreenshot,
+    /// Apparence Komet → `prefers-color-scheme` de la page.
+    SetColorScheme {
+        dark: bool,
+    },
     ToggleOverlay,
     Evaluate(String),
     /// Réglage du dossier de téléchargements (Settings → Browser) : le
@@ -237,7 +241,22 @@ enum SessionResult {
 }
 
 fn gpui_render_image(image: RgbaImage) -> Arc<RenderImage> {
-    Arc::new(RenderImage::new(vec![Frame::new(image)]))
+    crate::render_image::from_rgba(image)
+}
+
+/// Délai sans nouvelle frame après lequel la page est jugée immobile et
+/// recapturée en PNG : le JPEG du screencast (sous-échantillonnage chroma)
+/// délave les aplats et bave sur le texte coloré.
+const SETTLE_DELAY: Duration = Duration::from_millis(250);
+/// `session_id` des frames PNG de repos : jamais un id de screencast, donc
+/// l'`AckFrame` que l'UI renvoie pour elles est ignoré.
+const SETTLE_FRAME_ID: u64 = u64::MAX;
+
+fn frame_fingerprint(data: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    data.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Suit quelle frame CDP est la frame principale, pour ne jamais confondre URL
@@ -446,6 +465,15 @@ fn run_session(
         .map_err(|e| e.to_string())?;
     next_id += 1;
 
+    // Avant la navigation, pour que la page peigne d'emblée dans le bon thème.
+    socket
+        .send(Message::Text(cdp::set_color_scheme(
+            next_id,
+            crate::theme::current_appearance().is_dark(),
+        )))
+        .map_err(|e| e.to_string())?;
+    next_id += 1;
+
     // La navigation part APRÈS le startScreencast : le screencast capture
     // ainsi la page dès son premier paint. (Naviguer avant = la page finit
     // de peindre avant l'attachement et Chrome n'émet plus aucun frame.)
@@ -487,6 +515,15 @@ fn run_session(
     // `mobile` du dernier Emulation.setDeviceMetricsOverride — piloté par
     // BrowserCommand::SetEmulation (émulation device).
     let mut emulation_mobile = false;
+    // Frame PNG de repos : échéance, requête en vol, et invalidation si une
+    // frame screencast arrive pendant qu'elle est en vol.
+    let mut settle_at: Option<Instant> = None;
+    let mut settle_request_id: Option<u64> = None;
+    let mut settle_stale = false;
+    // Empreinte de la dernière frame affichée : Chrome renvoie une frame
+    // identique quand la capture PNG force un rendu, elle ne doit ni
+    // remplacer le PNG net ni relancer un cycle de capture.
+    let mut last_frame_fingerprint: Option<u64> = None;
 
     loop {
         // parké : attente bloquante, zéro réveil tant que le panneau est caché
@@ -494,6 +531,7 @@ fn run_session(
             match commands.recv() {
                 Ok(BrowserCommand::SetVisible(true)) => {
                     visible = true;
+                    last_frame_fingerprint = None;
                     let (w, h, scale) = last_dims;
                     send_screencast_restart(
                         &mut socket,
@@ -510,6 +548,10 @@ fn run_session(
                     // dossier sans attendre le réveil.
                     *download_dir = PathBuf::from(&path);
                     let _ = socket.send(Message::Text(cdp::set_download_behavior(next_id, &path)));
+                    next_id += 1;
+                }
+                Ok(BrowserCommand::SetColorScheme { dark }) => {
+                    let _ = socket.send(Message::Text(cdp::set_color_scheme(next_id, dark)));
                     next_id += 1;
                 }
                 Ok(BrowserCommand::Shutdown) => {
@@ -672,6 +714,7 @@ fn run_session(
                     let dims_changed = last_dims.0 != width || last_dims.1 != height;
                     last_dims = (width, height, scale);
                     if dims_changed {
+                        last_frame_fingerprint = None;
                         // redémarre le screencast avec les nouvelles dimensions ;
                         // à dimensions identiques, rien à faire (pas de restart)
                         send_screencast_restart(
@@ -726,7 +769,15 @@ fn run_session(
                 }
                 BrowserCommand::SetVisible(false) => {
                     visible = false;
+                    settle_at = None;
+                    settle_stale = true;
                     let _ = socket.send(Message::Text(cdp::stop_screencast(next_id)));
+                    next_id += 1;
+                }
+                BrowserCommand::SetColorScheme { dark } => {
+                    socket
+                        .send(Message::Text(cdp::set_color_scheme(next_id, dark)))
+                        .map_err(|e| e.to_string())?;
                     next_id += 1;
                 }
                 BrowserCommand::SetVisible(true) => {}
@@ -846,12 +897,32 @@ fn run_session(
             }
         }
 
-        // 2. Attendre du travail : socket CDP ou self-pipe de commandes
-        // (le poll bloque — plus de boucle occupée à 4 ms)
+        // 2. Page immobile depuis SETTLE_DELAY → recapture nette en PNG.
+        if settle_request_id.is_none()
+            && let Some(due) = settle_at
+            && Instant::now() >= due
+        {
+            settle_at = None;
+            settle_stale = false;
+            settle_request_id = Some(next_id);
+            socket
+                .send(Message::Text(cdp::capture_screenshot(next_id)))
+                .map_err(|e| e.to_string())?;
+            next_id += 1;
+        }
+
+        // 3. Attendre du travail : socket CDP ou self-pipe de commandes
+        // (le poll bloque — plus de boucle occupée à 4 ms — sauf échéance
+        // de la frame de repos)
         #[cfg(target_os = "linux")]
         match raw_socket_fd(&socket) {
             Some(fd) => {
-                if wait_io(fd, wake_read) {
+                let timeout_ms = settle_at.map_or(-1, |due| {
+                    due.saturating_duration_since(Instant::now())
+                        .as_millis()
+                        .min(i32::MAX as u128) as i32
+                });
+                if wait_io(fd, wake_read, timeout_ms) {
                     continue; // commande en attente → re-drain au prochain tour
                 }
             }
@@ -876,6 +947,21 @@ fn run_session(
                         "Page.screencastFrame" => {
                             if let Some(params) = val.get("params") {
                                 let session_id = params.get("sessionId").and_then(Value::as_u64);
+                                let data = params.get("data").and_then(Value::as_str);
+                                let fingerprint = data.map(frame_fingerprint);
+                                if fingerprint.is_some() && fingerprint == last_frame_fingerprint {
+                                    // contenu inchangé : rien à afficher
+                                    if let Some(session_id) = session_id {
+                                        let _ = socket.send(Message::Text(
+                                            cdp::screencast_frame_ack(next_id, session_id),
+                                        ));
+                                        next_id += 1;
+                                    }
+                                    continue;
+                                }
+                                last_frame_fingerprint = fingerprint;
+                                settle_at = Some(Instant::now() + SETTLE_DELAY);
+                                settle_stale = true;
                                 if let Some(session_id) = session_id {
                                     // backpressure : l'UI acquitte en consommant
                                     // (AckFrame). Une nouvelle frame avant l'ack →
@@ -889,8 +975,7 @@ fn run_session(
                                     }
                                 }
 
-                                if let Some(base64_data) =
-                                    params.get("data").and_then(Value::as_str)
+                                if let Some(base64_data) = data
                                     && let Ok(bytes) = STANDARD.decode(base64_data)
                                     && let Ok(dyn_image) = image::load_from_memory_with_format(
                                         &bytes,
@@ -1236,7 +1321,30 @@ fn run_session(
                             }
                         }
                     }
-                    if screenshot_request_id == Some(resp_id) {
+                    if settle_request_id == Some(resp_id) {
+                        settle_request_id = None;
+                        // une frame screencast plus récente a déjà été affichée
+                        if !settle_stale
+                            && let Some(base64_data) = val
+                                .get("result")
+                                .and_then(|r| r.get("data"))
+                                .and_then(Value::as_str)
+                            && let Ok(bytes) = STANDARD.decode(base64_data)
+                            && let Ok(dyn_image) =
+                                image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+                        {
+                            push_event_lossy(
+                                events,
+                                wake,
+                                BrowserEvent::Page {
+                                    image: gpui_render_image(dyn_image.into_rgba8()),
+                                    title: page_title.clone(),
+                                    url: current_url.clone(),
+                                    session_id: SETTLE_FRAME_ID,
+                                },
+                            );
+                        }
+                    } else if screenshot_request_id == Some(resp_id) {
                         screenshot_request_id = None;
                         if let Some(base64_data) = val
                             .get("result")
@@ -1370,8 +1478,9 @@ fn raw_socket_fd(socket: &WsStream) -> Option<i32> {
 /// Bloque jusqu'à activité sur le socket CDP ou le self-pipe de commandes.
 /// Renvoie true si le pipe a réveillé (des commandes attendent). Zéro réveil
 /// à vide : le thread dort dans poll(2), pas dans une boucle à 4 ms.
+/// `timeout_ms` = -1 attend indéfiniment.
 #[cfg(target_os = "linux")]
-fn wait_io(socket_fd: i32, wake_fd: Option<i32>) -> bool {
+fn wait_io(socket_fd: i32, wake_fd: Option<i32>, timeout_ms: i32) -> bool {
     let mut fds = [
         libc::pollfd {
             fd: socket_fd,
@@ -1386,7 +1495,7 @@ fn wait_io(socket_fd: i32, wake_fd: Option<i32>) -> bool {
     ];
     let count = if wake_fd.is_some() { 2 } else { 1 };
     loop {
-        let ready = unsafe { libc::poll(fds.as_mut_ptr(), count, -1) };
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), count, timeout_ms) };
         if ready < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
             continue;
         }
