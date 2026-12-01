@@ -251,6 +251,25 @@ const SETTLE_DELAY: Duration = Duration::from_millis(250);
 /// `session_id` des frames PNG de repos : jamais un id de screencast, donc
 /// l'`AckFrame` que l'UI renvoie pour elles est ignoré.
 const SETTLE_FRAME_ID: u64 = u64::MAX;
+/// `Page.captureScreenshot` makes headless Chrome briefly render at its real
+/// window size (≠ the emulated viewport once the device scale is forced),
+/// then back. Those echo frames would flicker on screen and, differing from
+/// the last frame, re-arm the settle capture forever.
+const SETTLE_ECHO_WINDOW: Duration = Duration::from_millis(300);
+
+/// Whether a screencast frame was rendered at the viewport we asked for
+/// (`metadata.deviceWidth/Height`, CSS px). Missing metadata counts as a match.
+fn frame_matches_viewport(params: &Value, viewport: (u32, u32, f32)) -> bool {
+    let Some(meta) = params.get("metadata") else {
+        return true;
+    };
+    let close = |key: &str, want: u32| {
+        meta.get(key)
+            .and_then(Value::as_f64)
+            .is_none_or(|got| (got - f64::from(want)).abs() <= 1.0)
+    };
+    close("deviceWidth", viewport.0) && close("deviceHeight", viewport.1)
+}
 
 fn frame_fingerprint(data: &str) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -419,6 +438,11 @@ fn run_session(
         .map_err(|e| e.to_string())?;
     next_id += 1;
 
+    socket
+        .send(Message::Text(cdp::inspector_enable(next_id)))
+        .map_err(|e| e.to_string())?;
+    next_id += 1;
+
     // Réseau + téléchargements : avant la première navigation, pour ne rien
     // rater. setDownloadBehavior s'applique au navigateur entier ; le dossier
     // existe (resolve_download_dir), sinon Chrome refuse le comportement.
@@ -520,6 +544,7 @@ fn run_session(
     let mut settle_at: Option<Instant> = None;
     let mut settle_request_id: Option<u64> = None;
     let mut settle_stale = false;
+    let mut settle_echo_until: Option<Instant> = None;
     // Empreinte de la dernière frame affichée : Chrome renvoie une frame
     // identique quand la capture PNG force un rendu, elle ne doit ni
     // remplacer le PNG net ni relancer un cycle de capture.
@@ -944,13 +969,31 @@ fn run_session(
                 // Check method
                 if let Some(method) = val.get("method").and_then(Value::as_str) {
                     match method {
+                        "Inspector.targetCrashed" => {
+                            // Sans ça la surface reste figée sur la dernière
+                            // image, sans erreur ni Réessayer. Le Retry crée
+                            // une cible neuve et recharge `current_url`.
+                            let _ =
+                                socket.send(Message::Text(cdp::close_target(next_id, &target_id)));
+                            return Err("La page a planté (processus de rendu arrêté). \
+                                 Clique Réessayer pour la recharger."
+                                .to_owned());
+                        }
                         "Page.screencastFrame" => {
                             if let Some(params) = val.get("params") {
                                 let session_id = params.get("sessionId").and_then(Value::as_u64);
                                 let data = params.get("data").and_then(Value::as_str);
                                 let fingerprint = data.map(frame_fingerprint);
-                                if fingerprint.is_some() && fingerprint == last_frame_fingerprint {
-                                    // contenu inchangé : rien à afficher
+                                let around_capture = settle_request_id.is_some()
+                                    || settle_echo_until.is_some_and(|t| Instant::now() < t);
+                                let unchanged =
+                                    fingerprint.is_some() && fingerprint == last_frame_fingerprint;
+                                if unchanged
+                                    || (around_capture
+                                        && !frame_matches_viewport(params, last_dims))
+                                {
+                                    // contenu inchangé, ou frame parasite de la
+                                    // capture PNG : rien à afficher
                                     if let Some(session_id) = session_id {
                                         let _ = socket.send(Message::Text(
                                             cdp::screencast_frame_ack(next_id, session_id),
@@ -1323,6 +1366,7 @@ fn run_session(
                     }
                     if settle_request_id == Some(resp_id) {
                         settle_request_id = None;
+                        settle_echo_until = Some(Instant::now() + SETTLE_ECHO_WINDOW);
                         // une frame screencast plus récente a déjà été affichée
                         if !settle_stale
                             && let Some(base64_data) = val
@@ -1450,7 +1494,10 @@ fn run_session(
                 thread::sleep(Duration::from_millis(4));
             }
             Err(e) => {
-                return Err(format!("CDP connection error: {e}"));
+                return Err(format!(
+                    "Le navigateur s'est arrêté de façon inattendue ({e}). \
+                     Clique Réessayer pour le relancer."
+                ));
             }
             _ => {}
         }
@@ -1587,5 +1634,15 @@ mod tests {
                 .expect("a real navigation error is reported");
         assert!(message.contains("http://localhost:3000/"));
         assert!(message.contains("lance ton serveur"));
+    }
+
+    #[test]
+    fn capture_echo_frames_at_the_window_size_are_rejected() {
+        let frame = |w: f64, h: f64| serde_json::json!({ "metadata": { "deviceWidth": w, "deviceHeight": h } });
+        let viewport = (1280, 800, 2.0);
+        assert!(frame_matches_viewport(&frame(1280.0, 800.0), viewport));
+        assert!(frame_matches_viewport(&frame(1280.5, 799.6), viewport));
+        assert!(!frame_matches_viewport(&frame(640.0, 400.0), viewport));
+        assert!(frame_matches_viewport(&serde_json::json!({}), viewport));
     }
 }
