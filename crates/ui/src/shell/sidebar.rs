@@ -701,10 +701,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (sync_status, workspace_scope) = {
-            let state = self.state.read(cx);
-            (state.sync_status.clone(), state.workspace_scope)
-        };
+        let workspace_scope = self.state.read(cx).workspace_scope;
 
         // When "All projects" (filter = None) → grouped by project folder.
         // When a specific project is selected → flat list with FLIP resort.
@@ -771,67 +768,50 @@ impl Shell {
         // t3code's archived accordion, below the active list.
         let archived_section = self.render_archived_section(theme, cx);
 
-        let (user_line, trigger_subline, menu_identity): (
-            SharedString,
-            Option<SharedString>,
-            SharedString,
-        ) = match workspace_scope {
+        // In Development mode (or before the engine attaches at startup, when
+        // scope is still None) show a plain Settings button instead of the
+        // profile card — there is no real account to display, and falling back
+        // to "Synced workspace" flashes the wrong label on cold boot.
+        let bottom_bar: AnyElement = match workspace_scope {
+            Some(WorkspaceScope::Development) | None => {
+                let open = matches!(self.route, Route::Settings(_));
+                popover::menu_row(theme, open, "sidebar-settings-btn", cx.entity_id())
+                    .id("sidebar-settings-btn")
+                    .px(px(Theme::SPACE_SM))
+                    .py(px(Theme::SPACE_SM))
+                    .rounded(px(8.0))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_settings(SettingsSection::General, cx);
+                    }))
+                    .child(
+                        icon(icons::SETTINGS_MINIMALISTIC)
+                            .size(px(16.0))
+                            .text_color(if open { theme.text } else { theme.text_muted }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(if open { theme.text } else { theme.text_muted })
+                            .child(SharedString::from("Settings")),
+                    )
+                    .into_any_element()
+            }
             Some(WorkspaceScope::Local) => {
                 let line = if matches!(self.sync_flow, SyncFlow::RestartPending { .. }) {
                     "Sync ready after restart"
                 } else {
                     "Local only"
                 };
-                (line.into(), None, "Stored on this device".into())
+                self.render_user_menu(line.into(), None, "Stored on this device".into(), theme, cx)
             }
-            Some(WorkspaceScope::Development) => (
-                "Development".into(),
-                Some(
-                    if sync_status
-                        .as_ref()
-                        .is_some_and(|status| status.token_configured)
-                    {
-                        "Self-hosted sync enabled".into()
-                    } else {
-                        "Local development runtime".into()
-                    },
-                ),
-                "Stored on this device".into(),
-            ),
-            Some(WorkspaceScope::Synced) | None => (
+            Some(WorkspaceScope::Synced) => self.render_user_menu(
                 "Synced workspace".into(),
                 Some("Self-hosted sync".into()),
                 "Stored in the configured workspace".into(),
+                theme,
+                cx,
             ),
-        };
-        // In Development mode show a plain Settings button instead of the
-        // profile card — there is no real account to display in that scope.
-        let is_dev = matches!(workspace_scope, Some(WorkspaceScope::Development));
-        let bottom_bar: AnyElement = if is_dev {
-            let open = matches!(self.route, Route::Settings(_));
-            popover::menu_row(theme, open, "sidebar-settings-btn", cx.entity_id())
-                .id("sidebar-settings-btn")
-                .px(px(Theme::SPACE_SM))
-                .py(px(Theme::SPACE_SM))
-                .rounded(px(8.0))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.open_settings(SettingsSection::General, cx);
-                }))
-                .child(
-                    icon(icons::SETTINGS_MINIMALISTIC)
-                        .size(px(16.0))
-                        .text_color(if open { theme.text } else { theme.text_muted }),
-                )
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(if open { theme.text } else { theme.text_muted })
-                        .child(SharedString::from("Settings")),
-                )
-                .into_any_element()
-        } else {
-            self.render_user_menu(user_line.clone(), trigger_subline, menu_identity, theme, cx)
         };
         let user_menu = bottom_bar;
 
