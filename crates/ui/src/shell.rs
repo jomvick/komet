@@ -1076,6 +1076,9 @@ impl Shell {
             }
         }
         self.sync_sidebar_usage(any_turn_done, cx);
+        if any_turn_done && let Some(page) = self.usage_page.clone() {
+            page.update(cx, |page, cx| page.refresh_after_turn(cx));
+        }
         // Boot: restore the last selected space once the first spaces frame
         // lands (a still-existing row wins over the auto-selected first one;
         // the boot-auto-selected chat's own space wins over both — selecting a

@@ -200,7 +200,7 @@ impl Shell {
         archived: bool,
         pinned: bool,
         theme: &Theme,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         // Activity, not position (t3code Sidebar): status is a small colored
@@ -260,10 +260,17 @@ impl Shell {
         } else {
             match status_label {
                 Some(label) => {
-                    // Glyph slot: Done wears the check; every other status a
-                    // dot in its color (the Working spinner lives at the
-                    // row's bottom-right, not up here).
-                    let glyph: AnyElement = if status == komet_proto::ChatIndicator::Completed {
+                    // Glyph slot: Working spins a dot ring (Hoplite-style),
+                    // Done wears the check, every other status a dot.
+                    let glyph: AnyElement = if status == komet_proto::ChatIndicator::Working {
+                        crate::loaders::dot_ring_spinner(
+                            10.0,
+                            status_color,
+                            cx.entity_id(),
+                            window,
+                            cx,
+                        )
+                    } else if status == komet_proto::ChatIndicator::Completed {
                         icon(icons::CHECK)
                             .size(px(11.0))
                             .flex_none()

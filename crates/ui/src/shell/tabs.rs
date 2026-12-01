@@ -133,7 +133,7 @@ impl Shell {
     /// animated left inset, the toggle-changes button on git projects).
     pub(super) fn render_session_title_bar(
         &mut self,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (linux_left_controls, linux_right_controls) =
@@ -141,13 +141,13 @@ impl Shell {
         let theme = Theme::of(cx).clone();
         // The canvas titles as NOTHING (user request — a "New session"
         // header over the empty canvas was noise); the bar keeps its height,
-        // drag region, and buttons. A session appends its target as a muted
-        // "project @ device" tag right of the title (the composer footer no
-        // longer carries it).
-        let (title, target, harness, on_canvas): (
+        // drag region, and buttons. A session reads as a breadcrumb
+        // (Hoplite-style): muted "project /", status glyph, then the title.
+        let (title, target, harness, status, on_canvas): (
             SharedString,
             Option<SharedString>,
             Option<komet_proto::HarnessId>,
+            Option<komet_proto::ChatIndicator>,
             bool,
         ) = {
             let state = self.state.read(cx);
@@ -159,19 +159,26 @@ impl Shell {
                         .and_then(|id| state.space_row(id))
                         .map(|s| s.display_name().to_string())
                         .unwrap_or_else(|| "~".to_string());
-                    let device = state
-                        .device_name(&chat.device_id)
-                        .unwrap_or("Unknown device");
+                    // Opening a session marks it seen (Completed → Idle), so
+                    // an Idle chat that already ran a turn still reads as done.
+                    let status = match state.display_status_for(chat, Utc::now()) {
+                        komet_proto::ChatIndicator::Idle if chat.last_message_at.is_some() => {
+                            Some(komet_proto::ChatIndicator::Completed)
+                        }
+                        komet_proto::ChatIndicator::Idle => None,
+                        other => Some(other),
+                    };
                     (
                         SharedString::from(transcript::single_line(
                             &chat.title.clone().unwrap_or_else(|| "New session".into()),
                         )),
-                        Some(SharedString::from(format!("{folder} @ {device}"))),
+                        Some(SharedString::from(folder)),
                         chat.config.as_ref().map(|c| c.harness),
+                        status,
                         false,
                     )
                 }
-                None => (SharedString::from(""), None, None, true),
+                None => (SharedString::from(""), None, None, None, true),
             }
         };
 
@@ -187,6 +194,51 @@ impl Shell {
         // cluster as it collapses.
         let content_left = (sidebar_now + Theme::SPACE_LG)
             .max(self.title_bar_content_start(linux_left_controls) + plus_inset);
+
+        // Same glyph language as the sidebar rows: spinning dot ring while
+        // working, a ringed check once done; no status falls back to the
+        // harness mark.
+        let title_glyph: AnyElement = match status {
+            Some(komet_proto::ChatIndicator::Working) => crate::loaders::dot_ring_spinner(
+                12.0,
+                theme.busy.opacity(0.85),
+                cx.entity_id(),
+                window,
+                cx,
+            ),
+            Some(komet_proto::ChatIndicator::Completed) => div()
+                .size(px(12.0))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .border_1()
+                .border_color(theme.success.opacity(0.8))
+                .child(icon(icons::CHECK).size(px(8.0)).text_color(theme.success))
+                .into_any_element(),
+            Some(other) => div()
+                .size(px(12.0))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .size(px(6.0))
+                        .rounded_full()
+                        .bg(super::spaces::status_dot_color(other, &theme)),
+                )
+                .into_any_element(),
+            None => match harness.map(crate::pickers::harness_brand_icon) {
+                Some((path, tint)) => icon(path)
+                    .size(px(14.0))
+                    .flex_none()
+                    .text_color(tint.unwrap_or(theme.text_muted))
+                    .into_any_element(),
+                None => div().into_any_element(),
+            },
+        };
 
         // Trailing titlebar section. With the changes pane open this is the
         // PANE'S HEADER — a strip exactly as wide as the pane carrying its
@@ -342,17 +394,23 @@ impl Shell {
                         .flex_row()
                         .items_center()
                         .gap(px(6.0))
-                        .when_some(
-                            harness.map(crate::pickers::harness_brand_icon),
-                            |el, (path, tint)| {
-                                el.child(
-                                    icon(path)
-                                        .size(px(14.0))
-                                        .flex_none()
-                                        .text_color(tint.unwrap_or(theme.text_muted)),
-                                )
-                            },
-                        )
+                        .when_some(target, |el, target| {
+                            el.child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_muted.opacity(0.6))
+                                    .child(target),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_muted.opacity(0.35))
+                                    .child("/"),
+                            )
+                        })
+                        .child(title_glyph)
                         .child(
                             div()
                                 .min_w_0()
@@ -365,16 +423,7 @@ impl Shell {
                                     theme.text.opacity(0.85)
                                 })
                                 .child(title),
-                        )
-                        .when_some(target, |el, target| {
-                            el.child(
-                                div()
-                                    .flex_none()
-                                    .text_size(px(12.0))
-                                    .text_color(theme.text_muted.opacity(0.5))
-                                    .child(target),
-                            )
-                        }),
+                        ),
                 )
             })
             .child(div().flex_1())
