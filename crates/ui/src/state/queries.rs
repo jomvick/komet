@@ -224,6 +224,18 @@ impl AppState {
         display_status(chat, self.session_for(&chat.id), now)
     }
 
+    /// Harnesses with a run in flight right now — drives the live usage motion
+    /// (sidebar ring orbit, Usage page "Live" badge).
+    pub fn working_harnesses(
+        &self,
+        now: DateTime<Utc>,
+    ) -> std::collections::HashSet<komet_proto::HarnessId> {
+        self.visible_chats()
+            .filter(|c| self.display_status_for(c, now) == ChatIndicator::Working)
+            .filter_map(|c| c.config.as_ref().map(|config| config.harness))
+            .collect()
+    }
+
     /// The sidebar's Sessions list: every non-archived chat of a LIVE space,
     /// on any device — idle included — in pure recency order (status drives
     /// the dot, never the position; see [`sort_active`]).

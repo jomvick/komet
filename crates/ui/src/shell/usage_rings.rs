@@ -23,6 +23,7 @@ use crate::icons::icon;
 use crate::motion;
 use crate::pickers::harness_brand_icon;
 use crate::settings::providers::harness_display_name;
+use crate::settings::usage;
 use crate::state::GatePhase;
 use crate::theme::Theme;
 
@@ -37,6 +38,11 @@ const NO_QUOTA_STROKE: f32 = 1.5;
 const ARC_SEGMENTS: u32 = 96;
 const AUTO_REFRESH_AFTER: Duration = Duration::from_secs(120);
 const DONE_REFRESH_COOLDOWN: Duration = Duration::from_secs(15);
+/// One lap of the live-run comet around a ring.
+const ORBIT_PERIOD_SECS: f32 = 1.6;
+/// Tail of the comet as a fraction of the circle, drawn in fading slices.
+const ORBIT_TAIL: f32 = 0.28;
+const ORBIT_SLICES: u32 = 7;
 const TOOLTIP_DELAY: Duration = Duration::from_millis(350);
 const RING_ANIM_DURATION: Duration = Duration::from_millis(550);
 
@@ -307,9 +313,11 @@ impl Shell {
         }
         let now = Utc::now();
         let gap = if harnesses.len() > 6 { 4.0 } else { 6.0 };
+        let working = self.state.read(cx).working_harnesses(now);
         let mut items = Vec::with_capacity(harnesses.len());
         for harness in harnesses {
-            items.push(self.render_agent_usage_ring(harness, now, theme, cx));
+            let live = working.contains(&harness);
+            items.push(self.render_agent_usage_ring(harness, live, now, theme, cx));
         }
         div()
             .px(px(Theme::SPACE_SM))
@@ -331,6 +339,7 @@ impl Shell {
     fn render_agent_usage_ring(
         &self,
         harness: HarnessId,
+        live: bool,
         now: DateTime<Utc>,
         theme: &Theme,
         cx: &mut Context<Self>,
@@ -389,6 +398,12 @@ impl Shell {
                 if still_animating {
                     motion::pulse_lease(shell_id, window, cx);
                 }
+                // A run is in flight on this agent: a comet orbits the ring so
+                // the quota reads as "being spent right now".
+                let orbit = (live && !reduced).then(|| {
+                    motion::pulse_lease(shell_id, window, cx);
+                    (motion::pulse_time(cx) / ORBIT_PERIOD_SECS).fract()
+                });
                 let theme = Theme::of(cx);
 
                 let center_x =
@@ -464,11 +479,19 @@ impl Shell {
                         }
                     }
                 }
+                if let Some(phase) = orbit {
+                    let radius = if resolved.len() >= 2 {
+                        OUTER_RADIUS
+                    } else {
+                        SINGLE_RADIUS
+                    };
+                    paint_live_orbit(window, center_x, center_y, radius, phase, theme.busy);
+                }
             },
         )
         .size(px(RING_SIZE));
 
-        let tooltip_data = build_tooltip_data(harness, report, &windows, now);
+        let tooltip_data = build_tooltip_data(harness, report, &windows, live, now);
 
         div()
             .id(hover_key.clone())
@@ -502,6 +525,29 @@ impl Shell {
                     .child(icon(mark).size(px(icon_size)).text_color(icon_color)),
             )
             .into_any_element()
+    }
+}
+
+/// Live-run comet: a bright head at `phase` (0 = 12 o'clock, clockwise) with
+/// a tail fading out behind it, drawn over the ring.
+fn paint_live_orbit(
+    window: &mut Window,
+    center_x: f32,
+    center_y: f32,
+    radius: f32,
+    phase: f32,
+    color: Hsla,
+) {
+    let tau = std::f32::consts::TAU;
+    let head = -std::f32::consts::FRAC_PI_2 + phase * tau;
+    let slice = ORBIT_TAIL * tau / ORBIT_SLICES as f32;
+    for i in 0..ORBIT_SLICES {
+        let end = head - slice * i as f32;
+        let start = end - slice;
+        let alpha = 0.95 * (1.0 - i as f32 / ORBIT_SLICES as f32);
+        if let Ok(built) = paint_arc(center_x, center_y, radius, start, end, 2.4, 6).build() {
+            window.paint_path(built, color.opacity(alpha));
+        }
     }
 }
 
@@ -553,6 +599,8 @@ struct TooltipWindowRow {
     label: SharedString,
     value: SharedString,
     tone: RingTone,
+    /// Pace + outlook, e.g. "12% in deficit · Runs out in 3h 10m".
+    detail: Option<SharedString>,
 }
 
 #[derive(Clone)]
@@ -560,18 +608,21 @@ struct UsageTooltipData {
     title: SharedString,
     rows: Vec<TooltipWindowRow>,
     status: Option<SharedString>,
+    live: bool,
 }
 
 fn build_tooltip_data(
     harness: HarnessId,
     report: Option<&AgentUsageReport>,
     windows: &[AgentUsageWindow],
+    live: bool,
     now: DateTime<Utc>,
 ) -> UsageTooltipData {
     let title: SharedString = match harness {
         HarnessId::Antigravity => "Antigravity (agy)".into(),
         other => harness_display_name(other).into(),
     };
+    let previous = report.and_then(|r| r.previous_quota.as_ref());
     let rows: Vec<TooltipWindowRow> = windows
         .iter()
         .map(|window| {
@@ -579,10 +630,27 @@ fn build_tooltip_data(
             let reset = format_reset_countdown(window.resets_at, now)
                 .map(|r| format!(" · {r}"))
                 .unwrap_or_default();
+            let pace = usage::pace(window, now);
+            let sampled = usage::time_to_exhaustion(
+                window,
+                usage::previous_sample_for(window, previous),
+                now,
+            );
+            let detail = [
+                pace.as_ref()
+                    .filter(|_| window.used_fraction < 1.0)
+                    .map(usage::pace_phrase),
+                usage::outlook_phrase(window, pace.as_ref(), sampled),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · ");
             TooltipWindowRow {
                 label: SharedString::from(window.label.clone()),
                 value: SharedString::from(format!("{pct_left}% left{reset}")),
                 tone: ring_tone(window.used_fraction),
+                detail: (!detail.is_empty()).then(|| SharedString::from(detail)),
             }
         })
         .collect();
@@ -600,6 +668,7 @@ fn build_tooltip_data(
         title,
         rows,
         status,
+        live,
     }
 }
 
@@ -677,6 +746,23 @@ impl Render for UsageRingTooltip {
                             .text_color(theme.text)
                             .child(row.value.clone()),
                     ),
+            );
+            if let Some(detail) = &row.detail {
+                card = card.child(
+                    div()
+                        .pl(px(12.0))
+                        .text_size(px(10.5))
+                        .text_color(theme.text_muted)
+                        .child(detail.clone()),
+                );
+            }
+        }
+        if self.data.live {
+            card = card.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(theme.busy)
+                    .child("Running now — quota is moving"),
             );
         }
         if let Some(status) = &self.data.status {

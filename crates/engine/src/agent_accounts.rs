@@ -6797,6 +6797,17 @@ fn parse_codex_auth(auth: serde_json::Value) -> Option<Detected> {
     })
 }
 
+/// Name a quota window by its actual length (CodexBar: session / weekly /
+/// monthly). Codex free plans report a 30-day window that used to read "Week".
+fn quota_window_label(span_seconds: i64) -> &'static str {
+    match span_seconds {
+        s if s <= 6 * 3_600 => "Session",
+        s if s <= 36 * 3_600 => "Day",
+        s if s <= 8 * 86_400 => "Week",
+        _ => "Month",
+    }
+}
+
 /// ChatGPT `/wham/usage` → the meters the Accounts page draws.
 fn parse_codex_usage_response(body: &serde_json::Value) -> Vec<AgentUsageWindow> {
     let Some(rl) = body.get("rate_limit") else {
@@ -6812,8 +6823,8 @@ fn parse_codex_usage_response(body: &serde_json::Value) -> Vec<AgentUsageWindow>
                 .and_then(|v| v.as_i64())
                 .unwrap_or(0);
             windows.push(AgentUsageWindow {
-                label: if span > 86_400 { "Week" } else { "Session" }.to_string(),
-                used_fraction: (used / 100.0) as f32,
+                label: quota_window_label(span).to_string(),
+                used_fraction: (used / 100.0).clamp(0.0, 1.0) as f32,
                 resets_at: parse_when(w.get("reset_at")),
                 display_value: None,
                 window_seconds: (span > 0).then_some(span as u32),
@@ -9703,6 +9714,19 @@ mod tests {
         assert_eq!(windows[0].window_seconds, Some(604_800));
         assert_eq!(windows[1].window_seconds, Some(18_000));
         assert!(parse_codex_usage_response(&serde_json::json!({"other": 1})).is_empty());
+    }
+
+    #[test]
+    fn codex_window_label_follows_its_length() {
+        let json = serde_json::json!({
+            "rate_limit": {
+                "primary_window": { "used_percent": 40.0, "limit_window_seconds": 2_592_000 }
+            }
+        });
+        assert_eq!(parse_codex_usage_response(&json)[0].label, "Month");
+        assert_eq!(quota_window_label(18_000), "Session");
+        assert_eq!(quota_window_label(86_400), "Day");
+        assert_eq!(quota_window_label(604_800), "Week");
     }
 
     #[test]
