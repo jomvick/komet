@@ -2526,6 +2526,10 @@ pub struct Transcript {
     scroll_anim: Option<Task<()>>,
     /// MessageRail width gate (set by the shell from the container width).
     rail_enabled: bool,
+    /// Rail ticks paired with their row index, rebuilt lazily after each
+    /// `sync`: the rail renders every animation frame, the transcript only
+    /// changes on state notifies.
+    pub(crate) rail_pairs: Option<std::rc::Rc<Vec<(crate::rail::RailTick, usize)>>>,
     /// Height of the shell's composer/status/terminal stack overlaying the
     /// transcript's bottom (measured last frame): the last row pads past it
     /// so pinned content rests above the glass chrome it scrolls under.
@@ -2773,6 +2777,7 @@ impl Transcript {
             spring_scheduled: false,
             scroll_anim: None,
             rail_enabled: true,
+            rail_pairs: None,
             bottom_clearance: 0.0,
             rail_hover: None,
             hovered_entry: None,
@@ -2844,6 +2849,7 @@ impl Transcript {
         self.side_entries.clear();
         self.chat_id = None;
         self.rows.clear();
+        self.rail_pairs = None;
         self.list.reset(0);
         self.stop_reasoning();
         self.stop_activity();
@@ -2864,6 +2870,7 @@ impl Transcript {
         self.side_entries = echoes;
         self.chat_id = Some(chat_id.clone());
         self.rows.clear();
+        self.rail_pairs = None;
         self.row_cache.clear();
         self.live_parsers.clear();
         self.tree_cache.clear();
@@ -3649,6 +3656,7 @@ impl Transcript {
 
     /// Rebuild rows from app state; splice minimal ranges into the list.
     fn sync(&mut self, cx: &mut Context<Self>) {
+        self.rail_pairs = None;
         // Rows are built from a borrow of the state: this runs on every
         // AppState notify, and cloning the whole transcript here cost
         // O(transcript bytes) each time.

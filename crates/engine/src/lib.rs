@@ -288,20 +288,26 @@ impl EngineCore {
         const BOOT_WARM_GRACE: std::time::Duration = crate::registry::BOOT_MODEL_GRACE;
         {
             let reg = registry.clone();
-            let ids: Vec<HarnessId> = reg
-                .descriptors()
-                .into_iter()
-                .filter(|d| {
-                    d.installed && d.id != HarnessId::Mock && crate::registry::descriptor_enabled(d)
-                })
-                .map(|d| d.id)
-                .collect();
+            // `descriptors()` probes every CLI (login-shell PATH capture, which
+            // can block for seconds on a cold shell, plus filesystem stats):
+            // resolve the ids after the grace, off the boot path.
+            let warm = async move {
+                tokio::time::sleep(BOOT_WARM_GRACE).await;
+                let ids: Vec<HarnessId> = reg
+                    .descriptors()
+                    .into_iter()
+                    .filter(|d| {
+                        d.installed
+                            && d.id != HarnessId::Mock
+                            && crate::registry::descriptor_enabled(d)
+                    })
+                    .map(|d| d.id)
+                    .collect();
+                reg.warm_models_cache(ids).await;
+            };
             match tokio::runtime::Handle::try_current() {
                 Ok(handle) => {
-                    std::mem::drop(handle.spawn(async move {
-                        tokio::time::sleep(BOOT_WARM_GRACE).await;
-                        reg.warm_models_cache(ids).await;
-                    }));
+                    std::mem::drop(handle.spawn(warm));
                 }
                 Err(_) => {
                     // No ambient runtime (tests, one-shot tools): an isolated
@@ -313,10 +319,7 @@ impl EngineCore {
                                 .enable_all()
                                 .build()
                             {
-                                rt.block_on(async move {
-                                    tokio::time::sleep(BOOT_WARM_GRACE).await;
-                                    reg.warm_models_cache(ids).await;
-                                });
+                                rt.block_on(warm);
                             }
                         });
                 }
