@@ -4458,45 +4458,30 @@ impl AgentAccounts {
                 ),
             });
         }
-        let token_result = match self.gh_cli_path() {
-            Some(gh) => Some(
-                tokio::process::Command::new(gh)
-                    .no_console()
-                    .args(["auth", "token", "--hostname", "github.com"])
-                    .env("GH_CONFIG_DIR", &config_dir)
-                    .env_remove("GH_TOKEN")
-                    .env_remove("GITHUB_TOKEN")
-                    .env_remove("GH_ENTERPRISE_TOKEN")
-                    .stdin(std::process::Stdio::null())
-                    .output()
-                    .await,
-            ),
-            None => None,
-        };
-        if let Some(Ok(result)) = token_result
-            && result.status.success()
-        {
-            let token = String::from_utf8_lossy(&result.stdout).trim().to_string();
-            if !token.is_empty() {
-                let user = self.fetch_github_user(&token).await;
-                if let Some(username) = user
-                    .as_ref()
-                    .and_then(|u| u.get("login"))
-                    .and_then(|v| v.as_str())
-                    .filter(|login| !login.is_empty())
-                {
-                    self.store_github_slot(username, &token, user.as_ref())?;
-                    self.abandon_github_flow(login_id);
-                    return Ok(AgentLoginPoll {
-                        status: AgentLoginStatus::Done,
-                        message: None,
-                    });
-                }
+        // Read the token ONLY from this flow's throwaway hosts.yml (written by
+        // `--insecure-storage`). `gh auth token` must not be used here: with no
+        // token in GH_CONFIG_DIR it falls back to the OS keyring's global
+        // `gh:github.com` entry — the user's existing `gh` login — so the first
+        // poll "completed" with the OLD account before the code was entered.
+        if let Some((_, token)) = read_gh_hosts_login(&config_dir) {
+            let user = self.fetch_github_user(&token).await;
+            if let Some(username) = user
+                .as_ref()
+                .and_then(|u| u.get("login"))
+                .and_then(|v| v.as_str())
+                .filter(|login| !login.is_empty())
+            {
+                self.store_github_slot(username, &token, user.as_ref())?;
+                self.abandon_github_flow(login_id);
                 return Ok(AgentLoginPoll {
-                    status: AgentLoginStatus::Pending,
-                    message: Some("GitHub authorized; retrieving account details…".into()),
+                    status: AgentLoginStatus::Done,
+                    message: None,
                 });
             }
+            return Ok(AgentLoginPoll {
+                status: AgentLoginStatus::Pending,
+                message: Some("GitHub authorized; retrieving account details…".into()),
+            });
         }
 
         let exited = *lock(&exit);
