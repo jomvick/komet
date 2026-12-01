@@ -442,22 +442,30 @@ impl Transcript {
         if !self.rail_enabled() {
             return gpui::Empty.into_any_element();
         }
-        let (entries, echoes) = {
-            let state = self.state_entity().read(cx);
-            (state.transcript.clone(), state.pending_echoes().to_vec())
+        let pairs = match &self.rail_pairs {
+            Some(pairs) => pairs.clone(),
+            None => {
+                let mut row_ix: std::collections::HashMap<&str, usize> =
+                    std::collections::HashMap::with_capacity(self.rows().len());
+                for (ix, r) in self.rows().iter().enumerate() {
+                    row_ix.entry(r.id.as_ref()).or_insert(ix);
+                }
+                let state = self.state_entity().read(cx);
+                let ticks = rail_ticks(&state.transcript, state.pending_echoes());
+                // Map each tick to its transcript row (user rows share the entry id).
+                // First row wins, matching the previous `position` lookup.
+                let pairs: Vec<(RailTick, usize)> = ticks
+                    .into_iter()
+                    .filter_map(|tick| {
+                        let row = *row_ix.get(tick.message_id.as_str())?;
+                        Some((tick, row))
+                    })
+                    .collect();
+                let pairs = std::rc::Rc::new(pairs);
+                self.rail_pairs = Some(pairs.clone());
+                pairs
+            }
         };
-        let ticks = rail_ticks(&entries, &echoes);
-        // Map each tick to its transcript row (user rows share the entry id).
-        let pairs: Vec<(RailTick, usize)> = ticks
-            .into_iter()
-            .filter_map(|tick| {
-                let row = self
-                    .rows()
-                    .iter()
-                    .position(|r| r.id.as_ref() == tick.message_id.as_str())?;
-                Some((tick, row))
-            })
-            .collect();
         // A minimap of one exchange is noise, not navigation — the original
         // rail hides below two marks (message-rail.tsx `marks.length < 2`).
         if pairs.len() < 2 {
@@ -516,7 +524,7 @@ impl Transcript {
                 // the first prompt of the range otherwise.
                 let rep = active.filter(|&a| a >= start && a < end).unwrap_or(start);
                 let (tick, row) = &pairs[rep];
-                let (tick, row) = (tick.clone(), *row);
+                let row = *row;
                 let bucket_len = end - start;
                 let is_active = active_bucket == Some(ix);
                 let is_hovered = hover == Some(ix);
@@ -528,12 +536,12 @@ impl Transcript {
                 } else {
                     crate::theme::ink(0.16)
                 };
-                let prompt = truncate_preview(&tick.prompt, PREVIEW_PROMPT_CHARS);
-                let reply = tick
-                    .reply
-                    .as_deref()
-                    .map(|r| truncate_preview(r, PREVIEW_REPLY_CHARS));
                 let card: Option<AnyElement> = is_hovered.then(|| {
+                    let prompt = truncate_preview(&tick.prompt, PREVIEW_PROMPT_CHARS);
+                    let reply = tick
+                        .reply
+                        .as_deref()
+                        .map(|r| truncate_preview(r, PREVIEW_REPLY_CHARS));
                     let card = popover::popover_card(&theme)
                         .w(px(280.0))
                         .p(px(Theme::SPACE_SM))

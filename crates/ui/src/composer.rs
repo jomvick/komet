@@ -5885,8 +5885,8 @@ impl Composer {
             _ => {
                 if let Some(wizard) = self.wizard.as_ref() {
                     // Release when explicitly resolved.
-                    let transcript = self.state.read(cx).transcript.clone();
-                    let released = input_request_resolved(&transcript, &wizard.request_id)
+                    let transcript = &self.state.read(cx).transcript;
+                    let released = input_request_resolved(transcript, &wizard.request_id)
                         || (!transcript.is_empty()
                             && !self.answered_requests.contains(&wizard.request_id));
                     if released {
@@ -5900,11 +5900,14 @@ impl Composer {
         }
         // Permission panel latch: clear optimistic hide when doc confirms resolution
         {
-            let transcript = self.state.read(cx).transcript.clone();
+            // Borrowed, not cloned: this runs on every AppState notify
+            // (each streaming frame). Only `self` fields are mutated below.
+            let state = self.state.clone();
+            let transcript = &state.read(cx).transcript;
             let mut to_remove = Vec::new();
             for rid in self.answered_requests.iter() {
-                if permission_request_resolved(&transcript, rid)
-                    || input_request_resolved(&transcript, rid)
+                if permission_request_resolved(transcript, rid)
+                    || input_request_resolved(transcript, rid)
                 {
                     to_remove.push(rid.clone());
                 }
@@ -5915,7 +5918,7 @@ impl Composer {
             // If a permission was answered but transcript now shows no pending
             // permission yet still not marked resolved (e.g. older doc), allow
             // re-render to fall through to wizard/composer instead of stale gate.
-            if let Some(pending) = pending_permission_request(&transcript) {
+            if let Some(pending) = pending_permission_request(transcript) {
                 let pending_rid = pending.request_id;
                 // A different request means the highlight was chosen for one
                 // that is now gone (auto-denied, resolved elsewhere): reset it
@@ -5938,8 +5941,8 @@ impl Composer {
                 if !transcript.is_empty() {
                     // Keep at most one cycle: if no pending and not resolved, it was superseded — clear
                     for rid in stale {
-                        if !permission_request_resolved(&transcript, &rid)
-                            && pending_permission_request(&transcript).is_none()
+                        if !permission_request_resolved(transcript, &rid)
+                            && pending_permission_request(transcript).is_none()
                         {
                             // superseded permission — clear optimistic gate
                             self.answered_requests.remove(&rid);
@@ -7242,8 +7245,7 @@ impl Composer {
             // un-hide the panel instead of leaving the question unanswerable.
             cx.background_executor().timer(Duration::from_secs(2)).await;
             this.update(cx, |composer, cx| {
-                let transcript = composer.state.read(cx).transcript.clone();
-                let still_pending = pending_input_requests(&transcript)
+                let still_pending = pending_input_requests(&composer.state.read(cx).transcript)
                     .iter()
                     .any(|request| request.request_id == request_id && request.actionable);
                 if still_pending && composer.answered_requests.remove(&request_id) {
@@ -7425,26 +7427,12 @@ impl Composer {
                 "chatId": self.state.read(cx).selected_chat.clone().unwrap_or_default(),
                 "command": serde_json::to_value(&payload).unwrap_or_default()
             });
-            cx.spawn(async move |this, cx| {
+            cx.spawn(async move |_, _| {
                 engine
                     .client()
                     .call(komet_rpc::methods::QUEUE_COMMAND, params)
                     .await
                     .ok();
-                this.update(cx, |composer, cx| {
-                    let transcript = composer.state.read(cx).transcript.clone();
-                    let still_pending = pending_permission_request(&transcript)
-                        .is_some_and(|pending| pending.request_id == request_id);
-                    let resolved = permission_request_resolved(&transcript, &request_id);
-                    if still_pending && !resolved {
-                        // Retry allowed
-                    } else if resolved {
-                        // Keep hidden
-                    }
-                    let _ = still_pending;
-                    let _ = resolved;
-                })
-                .ok();
             })
             .detach();
         }
@@ -7889,11 +7877,15 @@ impl Composer {
                         // Safety net: if doc didn't mark resolved within 2s, retry is needed
                         cx.background_executor().timer(Duration::from_secs(2)).await;
                         this.update(cx, |composer, cx| {
-                            let transcript = composer.state.read(cx).transcript.clone();
-                            let still_pending = pending_permission_request(&transcript)
-                                .is_some_and(|pending| pending.request_id == request_id_for_revert);
-                            let resolved =
-                                permission_request_resolved(&transcript, &request_id_for_revert);
+                            let (still_pending, resolved) = {
+                                let transcript = &composer.state.read(cx).transcript;
+                                (
+                                    pending_permission_request(transcript).is_some_and(|pending| {
+                                        pending.request_id == request_id_for_revert
+                                    }),
+                                    permission_request_resolved(transcript, &request_id_for_revert),
+                                )
+                            };
                             if still_pending && !resolved {
                                 // Host hasn't resolved — allow retry, but keep hidden briefly
                                 // Check again after another second before exposing
@@ -7901,14 +7893,18 @@ impl Composer {
                                 cx.spawn(async move |this, cx| {
                                     cx.background_executor().timer(Duration::from_secs(1)).await;
                                     this.update(cx, |composer, cx| {
-                                        let t = composer.state.read(cx).transcript.clone();
+                                        let (resolved, pending) = {
+                                            let t = &composer.state.read(cx).transcript;
+                                            (
+                                                permission_request_resolved(t, &rid2),
+                                                pending_permission_request(t).is_some_and(
+                                                    |pending| pending.request_id == rid2,
+                                                ),
+                                            )
+                                        };
                                         // Both retry paths unhide the same way:
                                         // the request is still actionable.
-                                        if permission_request_resolved(&t, &rid2)
-                                            || pending_permission_request(&t)
-                                                .is_some_and(|pending| pending.request_id == rid2)
-                                                && composer.run_live(cx)
-                                        {
+                                        if resolved || pending && composer.run_live(cx) {
                                             composer.answered_requests.remove(&rid2);
                                         }
                                         cx.notify();

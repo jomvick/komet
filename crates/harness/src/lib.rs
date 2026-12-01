@@ -264,7 +264,45 @@ pub(crate) fn node_version_manager_bins() -> Vec<std::path::PathBuf> {
 
 /// Resolve an agent CLI through the app PATH, login-shell PATH, and common
 /// per-user install locations used by the harness drivers.
+///
+/// Hits are memoized (keyed on the binary and the process PATH/HOME) and
+/// re-validated with one stat: descriptor and status probes call this for
+/// every harness, and a full search is dozens of stats plus an nvm scan.
+/// Misses are never cached, so a freshly installed CLI is picked up.
 pub fn find_cli_path(binary: &str) -> Option<std::path::PathBuf> {
+    use std::collections::HashMap;
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+    use std::sync::{Mutex, OnceLock};
+
+    type Key = (String, Option<OsString>, Option<OsString>);
+    static CACHE: OnceLock<Mutex<HashMap<Key, PathBuf>>> = OnceLock::new();
+    let key: Key = (
+        binary.to_string(),
+        std::env::var_os("PATH"),
+        std::env::var_os("HOME"),
+    );
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(hit) = cache.lock().ok().and_then(|c| c.get(&key).cloned())
+        && hit.is_file()
+    {
+        return Some(hit);
+    }
+    let found = find_cli_path_uncached(binary);
+    if let Ok(mut c) = cache.lock() {
+        match &found {
+            Some(path) => {
+                c.insert(key, path.clone());
+            }
+            None => {
+                c.remove(&key);
+            }
+        }
+    }
+    found
+}
+
+fn find_cli_path_uncached(binary: &str) -> Option<std::path::PathBuf> {
     use std::path::PathBuf;
 
     let home = crate::platform::home_dir();
