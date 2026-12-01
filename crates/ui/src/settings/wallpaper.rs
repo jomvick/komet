@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{AnyElement, App, Global, Hsla, RenderImage, Task, div, prelude::*, px};
-use image::Frame;
 use sha2::{Digest, Sha256};
 
 use crate::settings::UiSettings;
@@ -489,7 +488,7 @@ pub fn ensure_ascii(target: (u32, u32), accent: [u8; 3], cx: &mut App) {
             state.pending = None;
             match built {
                 Ok(image) => {
-                    state.ascii = Some(Arc::new(RenderImage::new(vec![Frame::new(image)])));
+                    state.ascii = Some(crate::render_image::from_rgba(image));
                     state.ascii_key = Some(key);
                 }
                 Err(error) => {

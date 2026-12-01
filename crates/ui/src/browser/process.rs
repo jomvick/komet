@@ -201,6 +201,9 @@ fn launch_browser(profile_key: &str, no_sandbox: bool) -> Result<(Child, String)
         .arg("--ozone-platform=headless")
         .arg("--remote-debugging-port=0")
         .arg("--hide-scrollbars")
+        // gpui does not color-manage the frames we display: have Chrome render
+        // plain sRGB so pages match a normal browser on an sRGB display.
+        .arg("--force-color-profile=srgb")
         .arg("--disable-gpu")
         .arg("--disable-dev-shm-usage")
         .arg("--disable-sync")

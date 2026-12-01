@@ -409,6 +409,8 @@ pub struct BrowserSurface {
     /// Dernière `window.scale_factor()` vue au render — `push_resize`
     /// (changement de page/zoom) en a besoin hors contexte window.
     last_scale: Cell<f32>,
+    /// Dernier `prefers-color-scheme` envoyé à la page (`true` = sombre).
+    sent_dark: Cell<Option<bool>>,
 }
 
 impl BrowserSurface {
@@ -652,6 +654,7 @@ impl BrowserSurface {
             clear_open: false,
             clear_sel: ClearSelection::DEFAULT,
             last_scale: Cell::new(1.0),
+            sent_dark: Cell::new(None),
         };
 
         // Preset par défaut : UA/touch/mobile partent au thread CDP dès la
@@ -3753,6 +3756,11 @@ impl Render for BrowserSurface {
                     }
                 }
             }
+        }
+
+        let dark = crate::theme::current_appearance().is_dark();
+        if self.sent_dark.replace(Some(dark)) != Some(dark) {
+            self.commands.send(BrowserCommand::SetColorScheme { dark });
         }
 
         let back = self.commands.clone();

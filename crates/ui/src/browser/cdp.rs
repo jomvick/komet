@@ -125,6 +125,21 @@ pub fn capture_screenshot(id: u64) -> String {
     make_request(id, "Page.captureScreenshot", json!({ "format": "png" }))
 }
 
+/// `prefers-color-scheme` seen by pages. Headless Chrome ignores the OS
+/// setting, so the surface forwards Komet's appearance instead.
+pub fn set_color_scheme(id: u64, dark: bool) -> String {
+    make_request(
+        id,
+        "Emulation.setEmulatedMedia",
+        json!({
+            "features": [{
+                "name": "prefers-color-scheme",
+                "value": if dark { "dark" } else { "light" }
+            }]
+        }),
+    )
+}
+
 pub fn set_device_metrics(
     id: u64,
     width: u32,
