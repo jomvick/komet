@@ -250,7 +250,7 @@ fn gpui_render_image(image: RgbaImage) -> Arc<RenderImage> {
 const SETTLE_DELAY: Duration = Duration::from_millis(250);
 /// `session_id` des frames PNG de repos : jamais un id de screencast, donc
 /// l'`AckFrame` que l'UI renvoie pour elles est ignoré.
-const SETTLE_FRAME_ID: u64 = u64::MAX;
+pub(crate) const SETTLE_FRAME_ID: u64 = u64::MAX;
 /// `Page.captureScreenshot` makes headless Chrome briefly render at its real
 /// window size (≠ the emulated viewport once the device scale is forced),
 /// then back. Those echo frames would flicker on screen and, differing from
