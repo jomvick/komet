@@ -1217,6 +1217,9 @@ impl Shell {
         if let Some(import) = self.render_import_overlay(viewport, window, cx) {
             overlays.push(import);
         }
+        if let Some(browser) = self.render_remote_folder_browser(viewport, window, cx) {
+            overlays.push(browser);
+        }
 
         if let Some(chat_id) = self.delete_confirm.clone() {
             if std::mem::take(&mut self.delete_focus_pending) {
