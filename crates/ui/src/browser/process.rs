@@ -330,7 +330,9 @@ pub fn find_browser_executable() -> Option<PathBuf> {
         "chromium-browser",
         "chromium",
         "brave-browser",
+        "brave",
         "microsoft-edge-stable",
+        "microsoft-edge",
         "obscura",
     ];
 
@@ -347,16 +349,23 @@ pub fn find_browser_executable() -> Option<PathBuf> {
 
     #[cfg(target_os = "macos")]
     {
-        let mac_paths = [
-            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-            "/Applications/Chromium.app/Contents/MacOS/Chromium",
-            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        let mac_apps = [
+            "Google Chrome.app/Contents/MacOS/Google Chrome",
+            "Chromium.app/Contents/MacOS/Chromium",
+            "Brave Browser.app/Contents/MacOS/Brave Browser",
+            "Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
         ];
-        for path in mac_paths {
-            let candidate = Path::new(path);
-            if candidate.is_file() {
-                return Some(candidate.to_path_buf());
+        // ~/Applications : installation sans droits administrateur
+        let roots = [
+            Some(PathBuf::from("/Applications")),
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Applications")),
+        ];
+        for root in roots.into_iter().flatten() {
+            for app in mac_apps {
+                let candidate = root.join(app);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
             }
         }
     }
@@ -490,10 +499,13 @@ fn create_page_target(browser_ws: &str) -> Result<String, String> {
     let mut socket =
         socket.ok_or_else(|| format!("Failed to connect to browser WebSocket at {browser_ws}"))?;
 
+    // Fenêtre dédiée : un onglet de plus dans la fenêtre existante passerait
+    // devant, et Chrome headless ne peint plus l'onglet masqué — l'autre
+    // surface du profil ne recevait plus aucune frame.
     let create_cmd = serde_json::json!({
         "id": 1,
         "method": "Target.createTarget",
-        "params": { "url": "about:blank" }
+        "params": { "url": "about:blank", "newWindow": true }
     })
     .to_string();
     socket
