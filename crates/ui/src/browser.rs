@@ -3,6 +3,8 @@ mod clear;
 mod downloads;
 mod element;
 mod history;
+#[cfg(all(test, target_os = "linux"))]
+mod live_tests;
 mod menu;
 mod network;
 mod process;

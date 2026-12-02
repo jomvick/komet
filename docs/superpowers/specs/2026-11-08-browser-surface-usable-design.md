@@ -167,3 +167,11 @@ Le plan de travail consolidé (phases 0–4) est repris dans `docs/PARITY.md` :
 - **Annotations** — *livré.* Les éléments pris par l'utilisateur en mode sélection (« Add to
   chat ») sont aussi mis en file d'annotations ; l'outil `browser_annotations` les draine avec
   une capture fraîche et leur contexte DOM (réponse vide = rien en attente, jamais inventé).
+- **Stabilisation phase 1 (2026-12)** — *livré.* Couleurs fidèles (conversion BGRA pour gpui,
+  `--force-color-profile=srgb`, `prefers-color-scheme` suit l'apparence Komet, PNG sans perte
+  après 250 ms d'immobilité), frames pleine résolution en HiDPI (`--force-device-scale-factor=2`,
+  screencast relancé sur changement d'échelle), conversion rapide en build dev, crash du renderer
+  ou du navigateur signalé avec Réessayer, une fenêtre Chrome par surface d'un profil partagé.
+  Tests de non-régression contre un vrai Chromium :
+  `cargo test -p komet-ui --lib browser::live_tests -- --ignored` (Linux). Non vérifié : rendu
+  dans l'app fenêtrée sur macOS (écrans P3 : léger écart possible, gpui ne gère pas la couleur).
