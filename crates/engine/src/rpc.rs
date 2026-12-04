@@ -145,12 +145,14 @@ fn ext_row_readonly(
                 (!supported).then(|| reason.to_string())
             }
         },
-        // Skills and plugins are inventoried but have no launch-time
-        // mediation yet — a toggle would record a decision nothing applies.
-        _ => Some(
-            "Le contrôle au lancement des skills et plugins n'est pas encore implémenté."
-                .to_string(),
-        ),
+        komet_harness::ext::ExtKind::Skill => match origin {
+            komet_harness::ext::Origin::Komet => None,
+            komet_harness::ext::Origin::External => {
+                Some("Managed in agent CLI config.".to_string())
+            }
+        },
+        // Plugins are inventoried read-only for now.
+        _ => Some("Plugins are managed in agent CLI config.".to_string()),
     }
 }
 
@@ -191,6 +193,50 @@ fn ext_effective_enabled(
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct AutomationIdParams {
+    id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AutomationEnabledParams {
+    id: String,
+    enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveAutomationParams {
+    automation: komet_proto::automation::Automation,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AutomationRunParams {
+    id: String,
+    #[serde(default)]
+    source_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AutomationTargetRunParams {
+    automation_id: String,
+    source_id: String,
+    target: komet_proto::automation::AutomationTarget,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AutomationRunsParams {
+    #[serde(default)]
+    automation_id: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct SetExtEnabledParams {
     kind: komet_harness::ext::ExtKind,
     /// Which inventory the id belongs to — native (`external`) and
@@ -201,6 +247,42 @@ struct SetExtEnabledParams {
     id: String,
     /// `null` clears the overlay entry (back to the agent-native default).
     enabled: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InstallKometSkillParams {
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    source_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoveKometSkillParams {
+    id: String,
+}
+
+fn sanitize_skill_id(raw: &str) -> Result<String, RpcError> {
+    let id = raw.trim();
+    if id.is_empty()
+        || id == "."
+        || id == ".."
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+    {
+        return Err(RpcError::Failed(format!(
+            "Invalid skill id '{raw}': use letters, digits, '-', '_' or '.'"
+        )));
+    }
+    Ok(id.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -677,6 +759,7 @@ pub struct EngineRpc {
     envs: Option<std::sync::Arc<crate::EnvHosts>>,
     /// Project-transfer staging (archives + imports) on this device.
     transfers: Option<std::sync::Arc<crate::project_transfer::TransferStore>>,
+    automations: Option<std::sync::Arc<crate::AutomationService>>,
 }
 
 impl EngineRpc {
@@ -720,6 +803,7 @@ impl EngineRpc {
             environment: None,
             envs: None,
             transfers: None,
+            automations: None,
         }
     }
 
@@ -748,6 +832,159 @@ impl EngineRpc {
         self.mcp_registry = Some(registry);
         self.mcp_secrets = Some(secrets);
         self
+    }
+
+    /// Attach this engine's local automation definitions and run journal.
+    pub fn with_automations(
+        mut self,
+        automations: std::sync::Arc<crate::AutomationService>,
+    ) -> Self {
+        self.automations = Some(automations);
+        self
+    }
+
+    fn automations(&self) -> Result<&crate::AutomationService, RpcError> {
+        if self.environment.is_some() {
+            return Err(RpcError::Failed("local_only: automations".into()));
+        }
+        self.automations
+            .as_deref()
+            .ok_or_else(|| RpcError::Failed("automations unavailable".into()))
+    }
+
+    fn dispatch_automation_target(
+        &self,
+        automation: &komet_proto::automation::Automation,
+        source_id: &str,
+        target: &komet_proto::automation::AutomationTarget,
+    ) -> Result<komet_proto::automation::AutomationRun, RpcError> {
+        use komet_proto::automation::{AutomationRunStatus, AutomationTargetRunStatus};
+
+        let service = self.automations()?;
+        if !automation
+            .targets
+            .iter()
+            .any(|configured| configured == target)
+        {
+            return Err(RpcError::Failed(
+                "target is not configured for this automation".into(),
+            ));
+        }
+        if automation.owner_environment_id != crate::environments::LOCAL_ENV_ID
+            || target.environment_id != crate::environments::LOCAL_ENV_ID
+        {
+            return Err(RpcError::Failed(
+                "automation owner and target must be the local engine; no safe remote route is available".into(),
+            ));
+        }
+        if !automation.enabled {
+            return Err(RpcError::Failed("automation is paused".into()));
+        }
+        let space = self
+            .workspace
+            .space(&target.space_id)
+            .map_err(|error| RpcError::Failed(error.to_string()))?
+            .ok_or_else(|| {
+                RpcError::Failed(format!(
+                    "target project {} no longer exists",
+                    target.space_id
+                ))
+            })?;
+        if space.device_id != self.engine_info.device_id {
+            return Err(RpcError::Failed(
+                "target project is hosted by another device; no safe route is available".into(),
+            ));
+        }
+        let run_id = match service
+            .claim_target(&automation.id, source_id, target)
+            .map_err(|error| RpcError::Failed(error.to_string()))?
+        {
+            crate::TargetClaim::Claimed => service
+                .runs(Some(&automation.id), Some(500))
+                .into_iter()
+                .find(|run| run.source_id == source_id)
+                .map(|run| run.id)
+                .ok_or_else(|| RpcError::Failed("automation run record disappeared".into()))?,
+            crate::TargetClaim::AlreadyClaimed { run_id, .. } => {
+                return service
+                    .run(&run_id)
+                    .ok_or_else(|| RpcError::Failed("automation run record disappeared".into()));
+            }
+        };
+
+        let dispatch = (|| {
+            let chat_id = crate::new_id();
+            let config = komet_proto::ChatConfig {
+                harness: automation.harness,
+                model: automation.model.clone(),
+                reasoning: None,
+                model_options: serde_json::Map::new(),
+                sandbox: komet_proto::SandboxLevel::WorkspaceWrite,
+                mcp_server_ids: Vec::new(),
+            };
+            self.workspace
+                .create_chat(&chat_id, Some(&space.id), None, Some(config), None)
+                .map_err(|error| RpcError::Failed(error.to_string()))?;
+            let request = komet_proto::RunRequest {
+                prompt: automation.instructions.clone(),
+                harness: Some(automation.harness),
+                model: automation.model.clone(),
+                reasoning: None,
+                model_options: serde_json::Map::new(),
+                cwd: space.path.clone(),
+                sandbox: komet_proto::SandboxLevel::WorkspaceWrite,
+                sandbox_options: None,
+                auto_approve: false,
+                resume: None,
+                attachments: Vec::new(),
+                worktree: None,
+                permission_timeout_ms: None,
+                use_mcp: false,
+                mcp: None,
+                mcp_external: Vec::new(),
+            };
+            let message_id = crate::new_id();
+            self.doc_host
+                .queue_command(
+                    &chat_id,
+                    SessionCommandPayload::Run {
+                        request,
+                        message_id,
+                    },
+                )
+                .map_err(|error| RpcError::Failed(error.to_string()))?;
+            service
+                .record_target(
+                    &run_id,
+                    target,
+                    AutomationTargetRunStatus::Running,
+                    Some(chat_id),
+                    None,
+                )
+                .map_err(|error| RpcError::Failed(error.to_string()))?;
+            service
+                .set_run_status(&run_id, AutomationRunStatus::Running, None)
+                .map_err(|error| RpcError::Failed(error.to_string()))?;
+            service
+                .run(&run_id)
+                .ok_or_else(|| RpcError::Failed("automation run record disappeared".into()))
+        })();
+        if let Err(error) = dispatch {
+            let _ = service.record_target(
+                &run_id,
+                target,
+                AutomationTargetRunStatus::Failed,
+                None,
+                Some(error.to_string()),
+            );
+            let _ = service.set_run_status(
+                &run_id,
+                AutomationRunStatus::Failed,
+                Some(chrono::Utc::now()),
+            );
+            return Err(error);
+        }
+        dispatch
     }
 
     /// The attached MCP registry, or an in-memory empty one (dev-mode embeds
@@ -1421,6 +1658,8 @@ fn forwardable(method: &str) -> bool {
             | methods::SET_HARNESS_ENABLED
             | methods::LIST_HARNESS_EXTENSIONS
             | methods::SET_HARNESS_EXTENSION_ENABLED
+            | methods::INSTALL_KOMET_SKILL
+            | methods::REMOVE_KOMET_SKILL
             | methods::LIST_MODELS
             | methods::LIST_COMMANDS
             | methods::QUEUE_COMMAND
@@ -1533,6 +1772,12 @@ fn forwardable(method: &str) -> bool {
             | methods::FORGET_MEMORY_PROJECT
             | methods::FORGET_ALL_MEMORY
             | methods::IMPORT_MEMORY_HISTORY
+            | methods::GET_MEMORY_FACTS
+            | methods::FORGET_MEMORY_FACT
+            | methods::PROMOTE_MEMORY_FACT
+            | methods::EXPORT_MEMORY_OBSIDIAN
+            | methods::GET_MEMORY_PROJECT_GRAPH
+            | methods::GET_MEMORY_ACTIVITY
     )
 }
 
@@ -1549,6 +1794,7 @@ fn is_stream_method(method: &str) -> bool {
             | methods::WATCH_WORKSPACE_FILES
             | methods::UPDATE_STATUS
             | methods::WATCH_MCP_STATUS
+            | methods::WATCH_AUTOMATION_RUNS
     )
 }
 
@@ -1946,6 +2192,8 @@ impl RpcService for EngineRpc {
             // and their config files live on the device that runs them).
             methods::LIST_HARNESS_EXTENSIONS,
             methods::SET_HARNESS_EXTENSION_ENABLED,
+            methods::INSTALL_KOMET_SKILL,
+            methods::REMOVE_KOMET_SKILL,
             // Project memory lives in a device-local SQLite store: inside an
             // environment the caller must name the device that owns it,
             // else the answer would describe the controller's own index.
@@ -1956,6 +2204,12 @@ impl RpcService for EngineRpc {
             methods::FORGET_MEMORY_PROJECT,
             methods::FORGET_ALL_MEMORY,
             methods::IMPORT_MEMORY_HISTORY,
+            methods::GET_MEMORY_FACTS,
+            methods::FORGET_MEMORY_FACT,
+            methods::PROMOTE_MEMORY_FACT,
+            methods::EXPORT_MEMORY_OBSIDIAN,
+            methods::GET_MEMORY_PROJECT_GRAPH,
+            methods::GET_MEMORY_ACTIVITY,
             // Folder browsing targets a specific device's disk: without a
             // target inside an environment it would list the controller's own
             // home directory.
@@ -2129,6 +2383,177 @@ impl RpcService for EngineRpc {
                     None => overlay.clear(p.kind, p.origin, p.harness, &p.id),
                 })
                 .map_err(|e| RpcError::Failed(format!("ext overlay: {e}")))?;
+                RpcReply::value(&serde_json::json!({ "ok": true }))
+            }
+            methods::INSTALL_KOMET_SKILL => {
+                let p: InstallKometSkillParams = parse_params(params)?;
+                let id = sanitize_skill_id(&p.id)?;
+                let home = komet_harness::platform::home_dir()
+                    .ok_or_else(|| RpcError::Failed("Cannot determine home directory".into()))?;
+                let mut body = p.content.unwrap_or_default();
+                if body.trim().is_empty()
+                    && let Some(url) = p
+                        .source_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|u| !u.is_empty())
+                {
+                    if !url.starts_with("https://") && !url.starts_with("http://") {
+                        return Err(RpcError::Failed(
+                            "sourceUrl must start with http:// or https://".into(),
+                        ));
+                    }
+                    let resp = reqwest::get(url)
+                        .await
+                        .map_err(|e| RpcError::Failed(format!("Failed to download skill: {e}")))?;
+                    if !resp.status().is_success() {
+                        return Err(RpcError::Failed(format!(
+                            "Skill download failed with HTTP {}",
+                            resp.status()
+                        )));
+                    }
+                    body = resp
+                        .text()
+                        .await
+                        .map_err(|e| RpcError::Failed(format!("Failed to read skill body: {e}")))?;
+                }
+                let final_md = if body.trim_start().starts_with("---") {
+                    body
+                } else {
+                    let name = p
+                        .name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or(&id);
+                    let desc = p
+                        .description
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|d| !d.is_empty())
+                        .unwrap_or("Installed in Komet");
+                    let content_body = if body.trim().is_empty() {
+                        format!("# {name}\n\n{desc}\n")
+                    } else {
+                        body
+                    };
+                    format!("---\nname: {name}\ndescription: {desc}\n---\n\n{content_body}")
+                };
+                let skill_dir = komet_harness::ext::komet_skills_dir(&home).join(&id);
+                tokio::fs::create_dir_all(&skill_dir)
+                    .await
+                    .map_err(|e| RpcError::Failed(format!("create skill dir: {e}")))?;
+                tokio::fs::write(skill_dir.join("SKILL.md"), final_md)
+                    .await
+                    .map_err(|e| RpcError::Failed(format!("write SKILL.md: {e}")))?;
+                RpcReply::value(&serde_json::json!({ "ok": true, "id": id }))
+            }
+            methods::LIST_AUTOMATIONS => {
+                let automations = self.automations()?.automations();
+                RpcReply::value(&automations)
+            }
+            methods::SAVE_AUTOMATION => {
+                let p: SaveAutomationParams = parse_params(params)?;
+                let automation = self
+                    .automations()?
+                    .upsert(p.automation)
+                    .map_err(|error| RpcError::Failed(error.to_string()))?;
+                RpcReply::value(&automation)
+            }
+            methods::SET_AUTOMATION_ENABLED => {
+                let p: AutomationEnabledParams = parse_params(params)?;
+                let automation = self
+                    .automations()?
+                    .set_enabled(&p.id, p.enabled)
+                    .map_err(|error| RpcError::Failed(error.to_string()))?;
+                RpcReply::value(&automation)
+            }
+            methods::DELETE_AUTOMATION => {
+                let p: AutomationIdParams = parse_params(params)?;
+                self.automations()?
+                    .remove(&p.id)
+                    .map_err(|error| RpcError::Failed(error.to_string()))?;
+                RpcReply::value(&serde_json::json!({ "ok": true }))
+            }
+            methods::RUN_AUTOMATION_NOW => {
+                let p: AutomationRunParams = parse_params(params)?;
+                let source_id = p
+                    .source_id
+                    .unwrap_or_else(|| format!("manual:{}", crate::new_id()));
+                let automation = self
+                    .automations()?
+                    .get(&p.id)
+                    .ok_or_else(|| RpcError::Failed("no such automation".into()))?;
+                if !automation.enabled {
+                    return Err(RpcError::Failed("automation is paused".into()));
+                }
+                let remote_targets = automation
+                    .targets
+                    .iter()
+                    .filter(|target| target.environment_id != automation.owner_environment_id)
+                    .collect::<Vec<_>>();
+                if !remote_targets.is_empty() {
+                    return Err(RpcError::Failed(
+                        "one or more targets are outside the owning engine; no safe route is available".into(),
+                    ));
+                }
+                let _ = self
+                    .automations()?
+                    .request_run(&p.id, &source_id)
+                    .map_err(|error| RpcError::Failed(error.to_string()))?;
+                for target in &automation.targets {
+                    self.dispatch_automation_target(&automation, &source_id, target)?;
+                }
+                let run = self
+                    .automations()?
+                    .runs(Some(&p.id), Some(100))
+                    .into_iter()
+                    .find(|run| run.source_id == source_id)
+                    .ok_or_else(|| RpcError::Failed("automation run record disappeared".into()))?;
+                RpcReply::value(&run)
+            }
+            methods::DISPATCH_AUTOMATION_TARGET => {
+                let p: AutomationTargetRunParams = parse_params(params)?;
+                let automation = self
+                    .automations()?
+                    .get(&p.automation_id)
+                    .ok_or_else(|| RpcError::Failed("no such automation".into()))?;
+                let run = self.dispatch_automation_target(&automation, &p.source_id, &p.target)?;
+                RpcReply::value(&run)
+            }
+            methods::LIST_AUTOMATION_RUNS => {
+                let p: AutomationRunsParams = parse_params(params)?;
+                let runs = self
+                    .automations()?
+                    .runs(p.automation_id.as_deref(), p.limit);
+                RpcReply::value(&runs)
+            }
+            methods::WATCH_AUTOMATION_RUNS => {
+                let rx = self.automations()?.watch_runs();
+                Ok(RpcReply::Stream(watch_stream(rx)))
+            }
+            methods::REMOVE_KOMET_SKILL => {
+                let p: RemoveKometSkillParams = parse_params(params)?;
+                let id = sanitize_skill_id(&p.id)?;
+                let home = komet_harness::platform::home_dir()
+                    .ok_or_else(|| RpcError::Failed("Cannot determine home directory".into()))?;
+                let skill_dir = komet_harness::ext::komet_skills_dir(&home).join(&id);
+                if skill_dir.exists() {
+                    tokio::fs::remove_dir_all(&skill_dir)
+                        .await
+                        .map_err(|e| RpcError::Failed(format!("remove skill dir: {e}")))?;
+                }
+                let _ = komet_harness::ext::update_overlay(|overlay| {
+                    for agent in komet_harness::ext::KOMET_SKILL_AGENTS {
+                        let _ = overlay.clear(
+                            komet_harness::ext::ExtKind::Skill,
+                            komet_harness::ext::Origin::Komet,
+                            *agent,
+                            &id,
+                        );
+                    }
+                    Ok(())
+                });
                 RpcReply::value(&serde_json::json!({ "ok": true }))
             }
             methods::LIST_MODELS => {
@@ -3915,6 +4340,36 @@ mod tests {
         assert!(!forwardable(methods::LOCAL_DEVICE));
         assert!(!forwardable(methods::ENGINE_INFO));
         assert!(!forwardable(methods::ENGINE_READY));
+        for method in [
+            methods::GET_MEMORY_STATUS,
+            methods::SET_MEMORY_ENABLED,
+            methods::SET_MEMORY_PROJECT_ENABLED,
+            methods::SET_MEMORY_PROJECT_EXCLUSIONS,
+            methods::FORGET_MEMORY_PROJECT,
+            methods::FORGET_ALL_MEMORY,
+            methods::IMPORT_MEMORY_HISTORY,
+            methods::GET_MEMORY_FACTS,
+            methods::FORGET_MEMORY_FACT,
+            methods::PROMOTE_MEMORY_FACT,
+            methods::EXPORT_MEMORY_OBSIDIAN,
+            methods::GET_MEMORY_PROJECT_GRAPH,
+            methods::GET_MEMORY_ACTIVITY,
+        ] {
+            assert!(forwardable(method), "{method} is device-local memory state");
+        }
+        for method in [
+            methods::LIST_AUTOMATIONS,
+            methods::SAVE_AUTOMATION,
+            methods::SET_AUTOMATION_ENABLED,
+            methods::DELETE_AUTOMATION,
+            methods::RUN_AUTOMATION_NOW,
+            methods::LIST_AUTOMATION_RUNS,
+            methods::WATCH_AUTOMATION_RUNS,
+            methods::DISPATCH_AUTOMATION_TARGET,
+        ] {
+            assert!(!forwardable(method), "{method} is owner-engine local");
+        }
+        assert!(is_stream_method(methods::WATCH_AUTOMATION_RUNS));
         assert!(forwardable(methods::QUEUE_COMMAND));
         assert!(forwardable(methods::SEARCH_FILES));
         assert!(forwardable(methods::FETCH_ALL));

@@ -415,6 +415,32 @@ const GAP_TICK_INTERVAL: Duration = Duration::from_secs(60);
 /// Retention maintenance cadence (checked on the gap tick).
 const PRUNE_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
+/// Adopt the historic device-global store/config into the first profile that
+/// opens after upgrade. Once moved, later profiles cannot observe the legacy
+/// data. Existing profile-specific state always wins.
+fn prepare_profile_memory(
+    data_dir: &std::path::Path,
+    profile_root: &std::path::Path,
+) -> Result<(), komet_memory::MemoryError> {
+    if data_dir == profile_root {
+        return Ok(());
+    }
+    std::fs::create_dir_all(profile_root)?;
+
+    let legacy_store = data_dir.join("memory");
+    let profile_store = profile_root.join("memory");
+    if !profile_store.exists() && legacy_store.exists() {
+        std::fs::rename(legacy_store, profile_store)?;
+    }
+
+    let legacy_config = komet_memory::MemoryConfig::path(data_dir);
+    let profile_config = komet_memory::MemoryConfig::path(profile_root);
+    if !profile_config.exists() && legacy_config.exists() {
+        std::fs::rename(legacy_config, profile_config)?;
+    }
+    Ok(())
+}
+
 /// Briefing results are cached briefly: a dispatch storm (or a retry loop)
 /// must not re-run four aggregate queries per run launch.
 const BRIEFING_CACHE_TTL: Duration = Duration::from_secs(30);
@@ -457,10 +483,11 @@ pub struct MemoryIndexer {
     /// Global kill switch (Settings → Memory). OFF stops recording,
     /// briefing injection and catch-up; stored data is kept.
     enabled: AtomicBool,
-    /// Device-level config (`<data_dir>/memory-config.json`) — mutated by
-    /// the settings RPCs and re-saved on every change.
+    /// Profile-scoped config (`<profile_root>/memory-config.json`) — mutated
+    /// by the settings RPCs and re-saved on every change.
     config: Mutex<komet_memory::MemoryConfig>,
     data_dir: PathBuf,
+    config_dir: PathBuf,
     /// The directory the store was opened at (`<data_dir>/memory`).
     store_dir: PathBuf,
     /// Set by "Index history": the next catch-up pass also replays journals
@@ -469,16 +496,20 @@ pub struct MemoryIndexer {
 }
 
 impl MemoryIndexer {
-    /// Open the store and wire journal catch-up. The store always lives at
-    /// `<data_dir>/memory`; the global switch comes from
-    /// `<data_dir>/memory-config.json`.
+    /// Open the store and wire journal catch-up. The database and its settings
+    /// live below the active workspace profile, keeping learned activity from
+    /// one profile or organization out of another. Resource-model caches stay
+    /// below the device data directory.
     pub fn open(
         data_dir: &std::path::Path,
+        profile_root: &std::path::Path,
         journal: Arc<RunJournal>,
     ) -> Result<Arc<Self>, komet_memory::MemoryError> {
         let data_dir = data_dir.to_path_buf();
-        let config = komet_memory::MemoryConfig::load(&data_dir);
-        let svc = Arc::new(MemoryService::open(data_dir.join("memory"))?);
+        let config_dir = profile_root.to_path_buf();
+        prepare_profile_memory(&data_dir, &config_dir)?;
+        let config = komet_memory::MemoryConfig::load(&config_dir);
+        let svc = Arc::new(MemoryService::open(config_dir.join("memory"))?);
         let store_dir = svc.dir().to_path_buf();
         // Gap markers are persisted by a dedicated thread: the publish path
         // only does a non-blocking channel send.
@@ -516,6 +547,7 @@ impl MemoryIndexer {
             enabled: AtomicBool::new(config.enabled),
             config: Mutex::new(config),
             data_dir,
+            config_dir,
             store_dir,
             import_untracked: AtomicBool::new(false),
         });
@@ -1344,7 +1376,7 @@ impl MemoryIndexer {
             // simply catches up on the next successful write.
             self.enabled.store(enabled, Ordering::Relaxed);
             config.enabled = enabled;
-            config.save(&self.data_dir).map_err(|e| {
+            config.save(&self.config_dir).map_err(|e| {
                 komet_memory::MemoryError::Other(format!("save memory config: {e}"))
             })?;
         }
@@ -1394,7 +1426,7 @@ impl MemoryIndexer {
         self.enabled.load(Ordering::Relaxed)
     }
 
-    /// The directory the store is open at (`<data_dir>/memory`).
+    /// The directory the store is open at (`<profile_root>/memory`).
     pub fn store_dir(&self) -> &std::path::Path {
         &self.store_dir
     }
@@ -1843,7 +1875,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let journal =
             Arc::new(RunJournal::open(dir.path().join("journals")).expect("journal open"));
-        let indexer = MemoryIndexer::open(dir.path(), journal.clone()).expect("indexer open");
+        let indexer =
+            MemoryIndexer::open(dir.path(), dir.path(), journal.clone()).expect("indexer open");
         let cwd = "/repo";
         journal
             .append(
@@ -1932,6 +1965,55 @@ mod tests {
     }
 
     #[test]
+    fn legacy_memory_is_adopted_by_only_the_first_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("device");
+        let first_profile = dir.path().join("profiles/first");
+        let legacy_store = data_dir.join("memory");
+        std::fs::create_dir_all(&legacy_store).unwrap();
+        std::fs::write(legacy_store.join("legacy.marker"), "preserve").unwrap();
+        komet_memory::MemoryConfig { enabled: false }
+            .save(&data_dir)
+            .unwrap();
+
+        prepare_profile_memory(&data_dir, &first_profile).unwrap();
+        let later_profile = dir.path().join("profiles/later");
+        prepare_profile_memory(&data_dir, &later_profile).unwrap();
+
+        assert_eq!(
+            std::fs::read(first_profile.join("memory/legacy.marker")).unwrap(),
+            b"preserve"
+        );
+        assert!(!later_profile.join("memory/legacy.marker").exists());
+        assert!(!komet_memory::MemoryConfig::load(&first_profile).enabled);
+        assert!(komet_memory::MemoryConfig::load(&later_profile).enabled);
+        assert!(!legacy_store.exists());
+        assert!(!komet_memory::MemoryConfig::path(&data_dir).exists());
+    }
+
+    #[test]
+    fn memory_store_and_settings_are_isolated_by_profile_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("device");
+        let journals = Arc::new(RunJournal::open(data_dir.join("journals")).unwrap());
+        let profile_a = dir.path().join("profiles").join("a");
+        let profile_b = dir.path().join("profiles").join("b");
+        std::fs::create_dir_all(&profile_a).unwrap();
+        std::fs::create_dir_all(&profile_b).unwrap();
+
+        let first = MemoryIndexer::open(&data_dir, &profile_a, journals.clone()).unwrap();
+        let second = MemoryIndexer::open(&data_dir, &profile_b, journals).unwrap();
+
+        assert_eq!(first.store_dir(), profile_a.join("memory"));
+        assert_eq!(second.store_dir(), profile_b.join("memory"));
+        assert_ne!(first.store_dir(), second.store_dir());
+        first.set_global_enabled(false).unwrap();
+        assert!(!komet_memory::MemoryConfig::load(&profile_a).enabled);
+        assert!(komet_memory::MemoryConfig::load(&profile_b).enabled);
+        assert!(!komet_memory::MemoryConfig::path(&data_dir).exists());
+    }
+
+    #[test]
     fn workspace_graph_scan_is_incremental_and_respects_secret_exclusions() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("project");
@@ -1940,7 +2022,9 @@ mod tests {
         std::fs::write(root.join("src/lib.rs"), "pub struct Store;\n").unwrap();
         std::fs::write(root.join(".env"), "SECRET=must_not_be_read").unwrap();
         let journal = Arc::new(RunJournal::open(dir.path().join("journals")).unwrap());
-        let indexer = MemoryIndexer::open(&dir.path().join("data"), journal).unwrap();
+        let indexer =
+            MemoryIndexer::open(&dir.path().join("data"), &dir.path().join("data"), journal)
+                .unwrap();
         let cwd = root.to_string_lossy().to_string();
         let project_id = komet_memory::project_id_for(&cwd);
 
@@ -2058,7 +2142,7 @@ mod tests {
     fn disabling_memory_is_a_stop_not_a_pause() {
         let dir = tempfile::tempdir().unwrap();
         let journal = Arc::new(RunJournal::open(dir.path().join("journals")).unwrap());
-        let indexer = MemoryIndexer::open(dir.path(), journal.clone()).unwrap();
+        let indexer = MemoryIndexer::open(dir.path(), dir.path(), journal.clone()).unwrap();
         let cwd = "/repo";
         let project_id = komet_memory::project_id_for(cwd);
         indexer.note_chat("c1", cwd, HarnessId::ClaudeCode);

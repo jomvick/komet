@@ -9,7 +9,7 @@ use crate::state::AppState;
 use crate::theme::Theme;
 
 const COMPOSIO_HOME_URL: &str = "https://composio.dev";
-const COMPOSIO_DASHBOARD_URL: &str = "https://dashboard.composio.dev/";
+pub(crate) const COMPOSIO_DASHBOARD_URL: &str = "https://dashboard.composio.dev/";
 
 const FEATURED_APPS: [&str; 12] = [
     "Gmail",
@@ -28,22 +28,57 @@ const FEATURED_APPS: [&str; 12] = [
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct IntegrationApp {
-    slug: String,
-    name: String,
+pub(crate) struct IntegrationApp {
+    pub(crate) slug: String,
+    pub(crate) name: String,
     #[serde(default)]
-    description: String,
+    pub(crate) description: String,
     #[serde(default)]
-    no_auth: bool,
+    pub(crate) no_auth: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ConnectedAccount {
-    id: String,
-    toolkit_slug: String,
-    status: String,
-    label: Option<String>,
+pub(crate) struct ConnectedAccount {
+    pub(crate) id: String,
+    pub(crate) toolkit_slug: String,
+    pub(crate) status: String,
+    pub(crate) label: Option<String>,
+}
+
+pub(crate) struct ComposioRefreshState {
+    pub(crate) configured: Option<bool>,
+    pub(crate) apps: Option<Vec<IntegrationApp>>,
+    pub(crate) accounts: Option<Vec<ConnectedAccount>>,
+    pub(crate) error: Option<String>,
+}
+
+impl ComposioRefreshState {
+    pub(crate) fn from_results(
+        configured: Result<bool, String>,
+        apps: Result<Vec<IntegrationApp>, String>,
+        accounts: Result<Vec<ConnectedAccount>, String>,
+    ) -> Self {
+        let (configured, config_error) = match configured {
+            Ok(configured) => (Some(configured), None),
+            Err(error) => (None, Some(error)),
+        };
+        let mut errors = config_error.into_iter().collect::<Vec<_>>();
+        let (apps, accounts) = if configured.is_some() {
+            (
+                apps.map_err(|error| errors.push(error)).ok(),
+                accounts.map_err(|error| errors.push(error)).ok(),
+            )
+        } else {
+            (None, None)
+        };
+        Self {
+            configured,
+            apps,
+            accounts,
+            error: (!errors.is_empty()).then(|| errors.join(" · ")),
+        }
+    }
 }
 
 pub struct IntegrationsPage {
@@ -110,64 +145,77 @@ impl IntegrationsPage {
         self.status = None;
         self.status_is_error = false;
         self.task = Some(cx.spawn(async move |this, cx| {
-            let result: Result<_, String> = async {
-                let configured = engine
-                    .client()
-                    .call(methods::GET_COMPOSIO_STATUS, serde_json::json!({}))
-                    .await
-                    .map_err(|error| error.to_string())?;
-                let configured = configured
-                    .get("configured")
-                    .and_then(serde_json::Value::as_bool)
-                    .ok_or_else(|| "Invalid Composio status response".to_string())?;
-                if !configured {
-                    return Ok((false, Vec::new(), Vec::new()));
+            let status = engine
+                .client()
+                .call(methods::GET_COMPOSIO_STATUS, serde_json::json!({}))
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|value| {
+                    value
+                        .get("configured")
+                        .and_then(serde_json::Value::as_bool)
+                        .ok_or_else(|| "Invalid Composio status response".to_string())
+                });
+            let state = match status {
+                Ok(false) => {
+                    ComposioRefreshState::from_results(Ok(false), Ok(Vec::new()), Ok(Vec::new()))
                 }
-                let apps = engine
-                    .client()
-                    .call(
-                        methods::SEARCH_COMPOSIO_INTEGRATIONS,
-                        serde_json::json!({ "query": "" }),
-                    )
-                    .await
-                    .map_err(|error| error.to_string())?;
-                let accounts = engine
-                    .client()
-                    .call(methods::LIST_COMPOSIO_ACCOUNTS, serde_json::json!({}))
-                    .await
-                    .map_err(|error| error.to_string())?;
-                Ok((
-                    true,
-                    parse_apps(apps)?,
-                    serde_json::from_value::<Vec<ConnectedAccount>>(
-                        accounts
-                            .get("accounts")
-                            .cloned()
-                            .ok_or_else(|| "Missing Composio accounts in response".to_string())?,
-                    )
-                    .map_err(|error| error.to_string())?,
-                ))
-            }
-            .await;
+                Ok(true) => {
+                    let apps = engine
+                        .client()
+                        .call(
+                            methods::SEARCH_COMPOSIO_INTEGRATIONS,
+                            serde_json::json!({ "query": "" }),
+                        )
+                        .await
+                        .map_err(|error| error.to_string())
+                        .and_then(parse_apps);
+                    let accounts = engine
+                        .client()
+                        .call(methods::LIST_COMPOSIO_ACCOUNTS, serde_json::json!({}))
+                        .await
+                        .map_err(|error| error.to_string())
+                        .and_then(|value| {
+                            serde_json::from_value::<Vec<ConnectedAccount>>(
+                                value.get("accounts").cloned().ok_or_else(|| {
+                                    "Missing Composio accounts in response".to_string()
+                                })?,
+                            )
+                            .map_err(|error| error.to_string())
+                        });
+                    ComposioRefreshState::from_results(Ok(true), apps, accounts)
+                }
+                Err(error) => {
+                    ComposioRefreshState::from_results(Err(error), Ok(Vec::new()), Ok(Vec::new()))
+                }
+            };
             this.update(cx, |page, cx| {
                 page.busy = false;
-                match result {
-                    Ok((configured, apps, accounts)) => {
-                        page.configured = Some(configured);
-                        if configured {
-                            page.apps = featured_apps(apps);
-                            page.accounts = accounts;
-                        } else {
-                            page.apps.clear();
-                            page.accounts.clear();
-                        }
-                    }
-                    Err(error) => page.set_status(error, true),
-                }
+                page.apply_refresh_state(state);
                 cx.notify();
             })
             .ok();
         }));
+    }
+
+    fn apply_refresh_state(&mut self, state: ComposioRefreshState) {
+        if let Some(configured) = state.configured {
+            self.configured = Some(configured);
+        }
+        if state.configured == Some(false) {
+            self.apps.clear();
+            self.accounts.clear();
+        } else {
+            if let Some(apps) = state.apps {
+                self.apps = featured_apps(apps);
+            }
+            if let Some(accounts) = state.accounts {
+                self.accounts = accounts;
+            }
+        }
+        if let Some(error) = state.error {
+            self.set_status(error, true);
+        }
     }
 
     fn save_key(&mut self, cx: &mut Context<Self>) {
@@ -201,6 +249,7 @@ impl IntegrationsPage {
                 page.busy = false;
                 match result {
                     Ok(_) => {
+                        page.configured = Some(true);
                         page.key_input
                             .update(cx, |input, cx| input.set_text(String::new(), cx));
                         page.refresh(cx);
@@ -381,7 +430,7 @@ impl IntegrationsPage {
     }
 }
 
-fn parse_apps(value: serde_json::Value) -> Result<Vec<IntegrationApp>, String> {
+pub(crate) fn parse_apps(value: serde_json::Value) -> Result<Vec<IntegrationApp>, String> {
     serde_json::from_value(
         value
             .get("integrations")
@@ -391,7 +440,7 @@ fn parse_apps(value: serde_json::Value) -> Result<Vec<IntegrationApp>, String> {
     .map_err(|error| error.to_string())
 }
 
-fn integration_logo(name: &str) -> Option<(&'static str, gpui::Hsla)> {
+pub(crate) fn integration_logo(name: &str) -> Option<(&'static str, gpui::Hsla)> {
     let (path, color) = match name.to_ascii_lowercase().as_str() {
         "gmail" => (crate::icons::GMAIL_MARK, 0xEA4335),
         "google calendar" => (crate::icons::GOOGLE_CALENDAR_MARK, 0x4285F4),
@@ -410,7 +459,7 @@ fn integration_logo(name: &str) -> Option<(&'static str, gpui::Hsla)> {
     Some((path, gpui::rgb(color).into()))
 }
 
-fn featured_apps(apps: Vec<IntegrationApp>) -> Vec<IntegrationApp> {
+pub(crate) fn featured_apps(apps: Vec<IntegrationApp>) -> Vec<IntegrationApp> {
     FEATURED_APPS
         .iter()
         .filter_map(|name| {
@@ -424,6 +473,7 @@ fn featured_apps(apps: Vec<IntegrationApp>) -> Vec<IntegrationApp> {
 impl Render for IntegrationsPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx).clone();
+        let org_id = self.state.read(cx).org_id().map(str::to_owned);
         let configured = self.configured == Some(true);
         let busy = self.busy;
         let status_is_error = self.status_is_error;
@@ -468,13 +518,13 @@ impl Render for IntegrationsPage {
                                             .text_size(px(23.0))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(theme.text)
-                                            .child("Composio integrations"),
+                                            .child("Composio"),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(13.0))
                                             .text_color(theme.text_muted)
-                                            .child("Bring the apps you use into your Komet workspace."),
+                                            .child("Apps and MCP connectors for your Komet workspace."),
                                     ),
                             )
                     )
@@ -866,7 +916,7 @@ impl Render for IntegrationsPage {
                                     div()
                                         .text_size(px(12.0))
                                         .text_color(theme.text_muted)
-                                        .child("Connections are stored in your Composio project and scoped to this Komet device."),
+                                        .child("Your key is saved securely in this device's OS credential store — you won't be asked again. Connections are stored in your Composio project and scoped to this Komet device."),
                                 )
                                 .child(
                                     div()
@@ -895,7 +945,8 @@ impl Render for IntegrationsPage {
                                 })
                                 .child(status),
                         )
-                    }),
+                    })
+                    .child(widgets::org_footer(&theme, org_id.as_deref())),
             )
     }
 }
@@ -929,5 +980,40 @@ mod tests {
             project_key_validation_error("network timeout"),
             "network timeout"
         );
+    }
+
+    #[test]
+    fn refresh_state_keeps_configured_key_when_catalog_fails() {
+        let state = ComposioRefreshState::from_results(
+            Ok(true),
+            Err("toolkit list unavailable (request req_123)".into()),
+            Ok(Vec::new()),
+        );
+        assert_eq!(state.configured, Some(true));
+        assert!(state.apps.is_none());
+        assert!(state.accounts.as_ref().is_some_and(Vec::is_empty));
+        assert!(state.error.unwrap().contains("req_123"));
+    }
+
+    #[test]
+    fn refresh_state_represents_unconfigured_key_without_catalog_error() {
+        let state = ComposioRefreshState::from_results(Ok(false), Ok(Vec::new()), Ok(Vec::new()));
+        assert_eq!(state.configured, Some(false));
+        assert!(state.apps.as_ref().is_some_and(Vec::is_empty));
+        assert!(state.accounts.as_ref().is_some_and(Vec::is_empty));
+        assert_eq!(state.error, None);
+    }
+
+    #[test]
+    fn refresh_state_keeps_status_failure_distinct_from_missing_key() {
+        let state = ComposioRefreshState::from_results(
+            Err("credential store unavailable".into()),
+            Ok(Vec::new()),
+            Ok(Vec::new()),
+        );
+        assert_eq!(state.configured, None);
+        assert!(state.apps.is_none());
+        assert!(state.accounts.is_none());
+        assert!(state.error.unwrap().contains("credential store"));
     }
 }

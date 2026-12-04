@@ -25,7 +25,9 @@ impl Shell {
         let theme = Theme::of(cx).clone();
         let inner: AnyElement = match self.route {
             Route::Settings(section) => self.render_settings_nav(section, &theme, cx),
-            Route::Chat => self.render_chat_sidebar(&theme, window, cx),
+            Route::Chat | Route::Extensions | Route::Automations => {
+                self.render_chat_sidebar(&theme, window, cx)
+            }
         };
         let target = self.sidebar_target();
         // Transparent — the sidebar sits directly on the shell surface; the

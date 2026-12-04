@@ -61,6 +61,7 @@ pub fn scan(home: &Path) -> Vec<ExtItem> {
     scan_mcp(home, &mut push);
     scan_plugins(home, &mut push);
     scan_komet_mcp(home, &mut items);
+    scan_komet_skills(home, &mut items);
 
     let mut out: Vec<ExtItem> = items.into_values().collect();
     out.sort_by(|a, b| {
@@ -113,7 +114,7 @@ fn scan_skills(home: &Path, push: &mut Push<'_>) {
 }
 
 /// First `name:` / `description:` from SKILL.md YAML frontmatter, if any.
-fn skill_display_name(skill_md: &Path) -> Option<String> {
+fn skill_frontmatter_field(skill_md: &Path, keys: &[&str]) -> Option<String> {
     let contents = std::fs::read_to_string(skill_md).ok()?;
     let mut in_frontmatter = false;
     for line in contents.lines() {
@@ -128,7 +129,7 @@ fn skill_display_name(skill_md: &Path) -> Option<String> {
         if !in_frontmatter {
             continue;
         }
-        for key in ["name:", "description:"] {
+        for key in keys {
             if let Some(rest) = line.strip_prefix(key) {
                 let value = rest.trim().trim_matches('"').trim_matches('\'');
                 if !value.is_empty() {
@@ -138,6 +139,14 @@ fn skill_display_name(skill_md: &Path) -> Option<String> {
         }
     }
     None
+}
+
+fn skill_display_name(skill_md: &Path) -> Option<String> {
+    skill_frontmatter_field(skill_md, &["name:", "description:"])
+}
+
+fn skill_description(skill_md: &Path) -> Option<String> {
+    skill_frontmatter_field(skill_md, &["description:"])
 }
 
 fn scan_mcp(home: &Path, push: &mut Push<'_>) {
@@ -488,6 +497,72 @@ fn komet_mcp_registry_path(home: &Path) -> PathBuf {
     home.join(".komet/mcp-servers.json")
 }
 
+/// `$KOMET_DATA_DIR/skills`, else `~/.komet/skills` — Komet's isolated skill
+/// store that never touches any agent CLI's global config directories.
+pub fn komet_skills_dir(home: &Path) -> PathBuf {
+    if let Ok(dir) = std::env::var("KOMET_DATA_DIR")
+        && !dir.is_empty()
+    {
+        return PathBuf::from(dir).join("skills");
+    }
+    home.join(".komet/skills")
+}
+
+/// Agents that can consume Komet-installed skills when launched inside Komet.
+pub const KOMET_SKILL_AGENTS: &[HarnessId] = &[
+    HarnessId::ClaudeCode,
+    HarnessId::Codex,
+    HarnessId::Cursor,
+    HarnessId::Opencode,
+    HarnessId::Copilot,
+    HarnessId::Devin,
+    HarnessId::Grok,
+    HarnessId::Hermes,
+    HarnessId::Pi,
+    HarnessId::Cline,
+    HarnessId::Qoder,
+    HarnessId::Antigravity,
+];
+
+fn scan_komet_skills(home: &Path, items: &mut BTreeMap<(ExtKind, Origin, String), ExtItem>) {
+    scan_komet_skills_at(&komet_skills_dir(home), items);
+}
+
+pub fn scan_komet_skills_at(dir: &Path, items: &mut BTreeMap<(ExtKind, Origin, String), ExtItem>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let skill_dir = entry.path();
+        let skill_md = skill_dir.join("SKILL.md");
+        if !skill_md.is_file() {
+            continue;
+        }
+        let id = entry.file_name().to_string_lossy().to_string();
+        let name = skill_display_name(&skill_md).unwrap_or_else(|| id.clone());
+        let detail = skill_description(&skill_md);
+        let sources = KOMET_SKILL_AGENTS
+            .iter()
+            .map(|agent| ExtSource {
+                agent: *agent,
+                path: skill_dir.clone(),
+                enabled: Some(true),
+            })
+            .collect();
+        items.insert(
+            (ExtKind::Skill, Origin::Komet, id.clone()),
+            ExtItem {
+                kind: ExtKind::Skill,
+                id,
+                name,
+                origin: Origin::Komet,
+                detail,
+                sources,
+            },
+        );
+    }
+}
+
 /// Registry file shapes the engine accepts: versioned wrapper
 /// `{version, servers: [...]}`, a bare array, or a `{id: config}` map.
 fn komet_registry_servers(value: &Value) -> Vec<&Value> {
@@ -640,5 +715,28 @@ mod tests {
         assert!(!json.contains("FAKE-SECRET-123"));
         assert!(!json.contains("connect.composio.dev"));
         assert_eq!(item.detail.as_deref(), Some("http"));
+    }
+
+    #[test]
+    fn scans_komet_skills_isolated_from_agent_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let skills_dir = dir.path().join("skills");
+        write(
+            &skills_dir.join("code-review/SKILL.md"),
+            "---\nname: code-review\ndescription: Thorough PR review checklist\n---\n# Code Review\n",
+        );
+
+        let mut map = BTreeMap::new();
+        scan_komet_skills_at(&skills_dir, &mut map);
+        let items: Vec<ExtItem> = map.into_values().collect();
+        let skill = find(&items, ExtKind::Skill, "code-review").unwrap();
+        assert_eq!(skill.origin, Origin::Komet);
+        assert_eq!(skill.name, "code-review");
+        assert_eq!(
+            skill.detail.as_deref(),
+            Some("Thorough PR review checklist")
+        );
+        assert!(skill.available_to(HarnessId::ClaudeCode));
+        assert!(skill.available_to(HarnessId::Codex));
     }
 }

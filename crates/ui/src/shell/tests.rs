@@ -651,6 +651,16 @@ fn nav_history_starts_with_nothing_to_walk() {
 }
 
 #[test]
+fn automations_route_pushes_and_restores_through_history() {
+    let mut nav = NavHistory::new(chat("a"));
+    nav.push(NavEntry::Automations);
+    assert_eq!(*nav.current(), NavEntry::Automations);
+    assert_eq!(nav.back(), Some(chat("a")));
+    assert_eq!(nav.forward(), Some(NavEntry::Automations));
+    assert_eq!(*nav.current(), NavEntry::Automations);
+}
+
+#[test]
 fn nav_push_then_back_and_forward() {
     let mut nav = NavHistory::new(chat("a"));
     nav.push(chat("b"));
@@ -734,7 +744,7 @@ fn nav_settings_sections_are_distinct_entries() {
 
 #[test]
 fn settings_sections_general_first_ten_entries() {
-    assert_eq!(SettingsSection::ALL.len(), 11);
+    assert_eq!(SettingsSection::ALL.len(), 10);
     assert_eq!(SettingsSection::ALL[0], SettingsSection::General);
     assert_eq!(SettingsSection::General.label(), "General");
     assert!(SettingsSection::ALL.contains(&SettingsSection::Providers));
@@ -742,7 +752,7 @@ fn settings_sections_general_first_ten_entries() {
     assert!(SettingsSection::ALL.contains(&SettingsSection::Archived));
     assert_eq!(SettingsSection::Archived.label(), "Archived sessions");
     assert!(SettingsSection::ALL.contains(&SettingsSection::Integrations));
-    assert_eq!(SettingsSection::Integrations.label(), "Integrations");
+    assert_eq!(SettingsSection::Integrations.label(), "Composio");
 }
 
 #[test]

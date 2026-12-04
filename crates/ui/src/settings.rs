@@ -31,6 +31,7 @@ pub enum RememberedNavigation {
 
 pub mod appearance;
 pub mod archived;
+pub mod automations;
 pub mod browser;
 pub mod composer;
 pub mod devices;

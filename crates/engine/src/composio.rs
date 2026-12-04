@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 const API_BASE_URL: &str = "https://backend.composio.dev/api/v3.1";
 const PAGE_SIZE: u16 = 100;
+const MAX_PAGES: usize = 50;
 
 #[derive(Clone)]
 pub struct ComposioApi {
@@ -151,31 +152,36 @@ impl ComposioApi {
     }
 
     pub async fn search_toolkits(&self, query: &str) -> anyhow::Result<Vec<ComposioToolkit>> {
-        let response = self
-            .get::<Page<ToolkitRaw>>(
-                "/toolkits",
-                &[
-                    ("search", query),
-                    ("limit", &PAGE_SIZE.to_string()),
-                    ("sort_by", "usage"),
-                ],
-            )
-            .await?;
-        Ok(response
-            .items
-            .into_iter()
-            .map(|toolkit| ComposioToolkit {
-                slug: toolkit.slug,
-                name: toolkit.name,
-                description: toolkit
-                    .meta
-                    .as_ref()
-                    .map(|meta| meta.description.clone())
-                    .unwrap_or_default(),
-                logo: toolkit.meta.and_then(|meta| meta.logo),
-                no_auth: toolkit.no_auth,
-            })
-            .collect())
+        let mut cursor: Option<String> = None;
+        let mut toolkits = Vec::new();
+        for _ in 0..MAX_PAGES {
+            let params = toolkit_search_page_params(query, cursor.as_deref());
+            let param_refs: Vec<_> = params
+                .iter()
+                .map(|(key, value)| (*key, value.as_str()))
+                .collect();
+            let page = self
+                .get::<Page<ToolkitRaw>>("/toolkits", &param_refs)
+                .await?;
+            toolkits.extend(page.items.into_iter().map(|toolkit| {
+                ComposioToolkit {
+                    slug: toolkit.slug,
+                    name: toolkit.name,
+                    description: toolkit
+                        .meta
+                        .as_ref()
+                        .map(|meta| meta.description.clone())
+                        .unwrap_or_default(),
+                    logo: toolkit.meta.and_then(|meta| meta.logo),
+                    no_auth: toolkit.no_auth,
+                }
+            }));
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                return Ok(toolkits);
+            }
+        }
+        anyhow::bail!("Composio toolkit list exceeded the pagination limit")
     }
 
     pub async fn connected_accounts(&self) -> anyhow::Result<Vec<ComposioAccount>> {
@@ -248,7 +254,7 @@ impl ComposioApi {
             .header("x-api-key", self.api_key.as_ref())
             .send()
             .await?;
-        ensure_success(response).await
+        ensure_success(response, &self.api_key).await
     }
 
     pub async fn create_session(&self) -> anyhow::Result<ComposioSession> {
@@ -285,7 +291,7 @@ impl ComposioApi {
             .query(query)
             .send()
             .await?;
-        response_json(response).await
+        response_json(response, &self.api_key).await
     }
 
     async fn post<T: for<'de> Deserialize<'de>>(
@@ -300,7 +306,7 @@ impl ComposioApi {
             .json(body)
             .send()
             .await?;
-        response_json(response).await
+        response_json(response, &self.api_key).await
     }
 }
 
@@ -372,20 +378,86 @@ impl ComposioSession {
 
 async fn response_json<T: for<'de> Deserialize<'de>>(
     response: reqwest::Response,
+    api_key: &str,
 ) -> anyhow::Result<T> {
-    ensure_success_status(response.status())?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let body = response.bytes().await?;
+        anyhow::bail!(format_composio_http_error(status, &body, api_key));
+    }
     Ok(response.json().await?)
 }
 
-async fn ensure_success(response: reqwest::Response) -> anyhow::Result<()> {
-    ensure_success_status(response.status())
-}
-
-fn ensure_success_status(status: reqwest::StatusCode) -> anyhow::Result<()> {
-    if !status.is_success() {
-        anyhow::bail!("Composio API returned HTTP {status}");
+async fn ensure_success(response: reqwest::Response, api_key: &str) -> anyhow::Result<()> {
+    if !response.status().is_success() {
+        let status = response.status();
+        let body = response.bytes().await?;
+        anyhow::bail!(format_composio_http_error(status, &body, api_key));
     }
     Ok(())
+}
+
+fn toolkit_search_page_params(query: &str, cursor: Option<&str>) -> Vec<(&'static str, String)> {
+    let mut params = Vec::new();
+    let query = query.trim();
+    if !query.is_empty() {
+        params.push(("search", query.to_string()));
+    }
+    params.push(("limit", PAGE_SIZE.to_string()));
+    params.push(("sort_by", "usage".to_string()));
+    if let Some(cursor) = cursor {
+        params.push(("cursor", cursor.to_string()));
+    }
+    params
+}
+
+fn format_composio_http_error(status: reqwest::StatusCode, body: &[u8], api_key: &str) -> String {
+    let mut error = format!("Composio API returned HTTP {}", status.as_u16());
+    let Some(value) = serde_json::from_slice::<serde_json::Value>(body).ok() else {
+        return error;
+    };
+
+    let error_value = value.get("error");
+    let message = value
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            error_value
+                .and_then(|error| error.get("message"))
+                .and_then(serde_json::Value::as_str)
+        })
+        .or_else(|| {
+            error_value
+                .filter(|error| error.is_string())
+                .and_then(serde_json::Value::as_str)
+        });
+    if let Some(message) = message {
+        error.push_str(": ");
+        error.push_str(&redact_api_key(message, api_key));
+    }
+
+    let request_id = value
+        .get("request_id")
+        .or_else(|| value.get("requestId"))
+        .or_else(|| error_value.and_then(|error| error.get("request_id")))
+        .or_else(|| error_value.and_then(|error| error.get("requestId")))
+        .and_then(serde_json::Value::as_str);
+    if let Some(request_id) = request_id {
+        error.push_str(" (request ID: ");
+        error.push_str(&redact_api_key(request_id, api_key));
+        error.push(')');
+    }
+
+    error
+}
+
+fn redact_api_key(value: &str, api_key: &str) -> String {
+    let mut redacted = value.replace(api_key, "[REDACTED]");
+    let trimmed = api_key.trim();
+    if !trimmed.is_empty() && trimmed != api_key {
+        redacted = redacted.replace(trimmed, "[REDACTED]");
+    }
+    redacted
 }
 
 fn normalize_input_schema(schema: serde_json::Value) -> serde_json::Value {
@@ -507,5 +579,57 @@ mod tests {
         assert!(validate_connect_url("https://connect.composio.dev/link/ln_123").is_ok());
         assert!(validate_connect_url("http://connect.composio.dev/link/ln_123").is_err());
         assert!(validate_connect_url("https://example.com/link/ln_123").is_err());
+    }
+
+    #[test]
+    fn toolkit_search_query_omits_blank_search() {
+        assert_eq!(
+            toolkit_search_page_params("", None),
+            vec![
+                ("limit", "100".to_string()),
+                ("sort_by", "usage".to_string())
+            ]
+        );
+        assert_eq!(
+            toolkit_search_page_params("   \t\n", None),
+            vec![
+                ("limit", "100".to_string()),
+                ("sort_by", "usage".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn toolkit_search_query_trims_nonblank_search_and_preserves_cursor() {
+        assert_eq!(
+            toolkit_search_page_params("  Gmail  ", Some("next-page")),
+            vec![
+                ("search", "Gmail".to_string()),
+                ("limit", "100".to_string()),
+                ("sort_by", "usage".to_string()),
+                ("cursor", "next-page".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn composio_http_error_includes_safe_details_and_redacts_api_key() {
+        let api_key = "comp_sk_live_secret";
+        let body = serde_json::json!({
+            "message": format!("Invalid API key: {api_key}"),
+            "request_id": "req_123",
+            "debug": format!("credential={api_key}"),
+        })
+        .to_string();
+
+        let error =
+            format_composio_http_error(reqwest::StatusCode::BAD_REQUEST, body.as_bytes(), api_key);
+
+        assert_eq!(
+            error,
+            "Composio API returned HTTP 400: Invalid API key: [REDACTED] (request ID: req_123)"
+        );
+        assert!(!error.contains(api_key));
+        assert!(!error.contains("debug"));
     }
 }

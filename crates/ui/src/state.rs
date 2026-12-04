@@ -333,6 +333,14 @@ impl AppState {
         }
     }
 
+    /// Workspace namespace this app was booted against (`$KOMET_ORG_ID`);
+    /// `None` means the personal local workspace.
+    pub fn org_id(&self) -> Option<&str> {
+        self.boot_config
+            .as_ref()
+            .and_then(|config| config.org_id.as_deref())
+    }
+
     // ---- file editor helpers ----
 
     /// Read a file's text content from the local filesystem.

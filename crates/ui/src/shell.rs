@@ -38,6 +38,7 @@ use crate::popover;
 use crate::rail;
 use crate::settings::appearance::AppearancePage;
 use crate::settings::archived::ArchivedPage;
+use crate::settings::automations::AutomationsPage;
 use crate::settings::browser::BrowserPage;
 use crate::settings::devices::DevicesPage;
 use crate::settings::extensions::ExtensionsPage;
@@ -359,6 +360,8 @@ pub struct Shell {
     providers_page: Option<Entity<ProvidersPage>>,
     usage_page: Option<Entity<UsagePage>>,
     extensions_page: Option<Entity<ExtensionsPage>>,
+    /// Shell-owned Automations page, backed by owner-engine RPC.
+    automations_page: Option<Entity<AutomationsPage>>,
     memory_page: Option<Entity<MemoryPage>>,
     security_page: Option<Entity<SecurityPage>>,
     sync_page: Option<Entity<SyncPage>>,
@@ -693,7 +696,8 @@ impl Shell {
             Some("settings/providers") | Some("settings/agents") | Some("settings/harnesses") => {
                 (Route::Settings(SettingsSection::Providers), None)
             }
-            Some("settings/extensions") => (Route::Settings(SettingsSection::Extensions), None),
+            Some("extensions") | Some("settings/extensions") => (Route::Extensions, None),
+            Some("automations") => (Route::Automations, None),
             Some("settings/appearance") => (Route::Settings(SettingsSection::Appearance), None),
             Some("settings/notifications") => {
                 (Route::Settings(SettingsSection::Notifications), None)
@@ -728,6 +732,8 @@ impl Shell {
         };
         let nav = NavHistory::new(match route {
             Route::Chat => NavEntry::Chat(String::new()),
+            Route::Extensions => NavEntry::Extensions,
+            Route::Automations => NavEntry::Automations,
             Route::Settings(section) => NavEntry::Settings(section),
         });
         // First-run tour: only a true first install (no `ui-settings.json`) is
@@ -814,6 +820,7 @@ impl Shell {
             providers_page: None,
             usage_page: None,
             extensions_page: None,
+            automations_page: None,
             memory_page: None,
             security_page: None,
             sync_page: None,
@@ -1566,7 +1573,7 @@ impl Shell {
                     // reads None (the render hook below re-lands focus when the
                     // route returns to Chat; a lingering unmounted handle would
                     // otherwise dead-end keyboard dispatch for good).
-                    Route::Settings(_) => window.blur(),
+                    Route::Settings(_) | Route::Extensions | Route::Automations => window.blur(),
                 }
             }));
         }

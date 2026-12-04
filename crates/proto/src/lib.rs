@@ -5,6 +5,7 @@
 //! window snapshots ride `ContextWindow` / `ContextUsageStats` and the live `Session` row.
 
 pub mod agent;
+pub mod automation;
 pub mod entities;
 pub mod environment;
 pub mod mcp;

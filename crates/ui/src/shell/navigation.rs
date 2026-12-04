@@ -10,8 +10,6 @@ pub enum SettingsSection {
     Providers,
     /// Provider quota windows + Komet-measured token usage (issue #53).
     Usage,
-    /// Agent-native skills / MCP / plugins inventory + per-agent toggles.
-    Extensions,
     Appearance,
     /// Built-in browser settings (search engine, history, zoom, captures…).
     Browser,
@@ -23,11 +21,10 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 11] = [
+    pub const ALL: [SettingsSection; 10] = [
         SettingsSection::General,
         SettingsSection::Providers,
         SettingsSection::Usage,
-        SettingsSection::Extensions,
         SettingsSection::Appearance,
         SettingsSection::Browser,
         SettingsSection::Notifications,
@@ -44,14 +41,13 @@ impl SettingsSection {
             SettingsSection::General => "General",
             SettingsSection::Providers => "Providers",
             SettingsSection::Usage => "Usage",
-            SettingsSection::Extensions => "Extensions",
             SettingsSection::Appearance => "Appearance",
             SettingsSection::Browser => "Browser",
             SettingsSection::Notifications => "Notifications",
             SettingsSection::Shortcuts => "Shortcuts",
             SettingsSection::Archived => "Archived sessions",
             SettingsSection::Sync => "Sync",
-            SettingsSection::Integrations => "Integrations",
+            SettingsSection::Integrations => "Composio",
         }
     }
 
@@ -63,7 +59,6 @@ impl SettingsSection {
             SettingsSection::General => icons::SETTINGS_MINIMALISTIC,
             SettingsSection::Providers => icons::WIDGET,
             SettingsSection::Usage => icons::SORT_VERTICAL,
-            SettingsSection::Extensions => icons::CHECKLIST,
             SettingsSection::Appearance => icons::TUNING,
             SettingsSection::Browser => icons::GLOBAL,
             SettingsSection::Notifications => icons::BELL,
@@ -78,9 +73,7 @@ impl SettingsSection {
     /// contiguous in `ALL` or the caption would repeat.
     pub const fn group(self) -> Option<&'static str> {
         match self {
-            SettingsSection::Providers | SettingsSection::Usage | SettingsSection::Extensions => {
-                Some("Agents")
-            }
+            SettingsSection::Providers | SettingsSection::Usage => Some("Agents"),
             SettingsSection::Appearance
             | SettingsSection::Browser
             | SettingsSection::Notifications
@@ -133,6 +126,9 @@ impl GeneralAnchor {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
     Chat,
+    Extensions,
+    /// Scheduled and event-triggered agent runs (2026-12-03 automations).
+    Automations,
     Settings(SettingsSection),
 }
 
@@ -224,6 +220,8 @@ impl SessionPanels {
 pub enum NavEntry {
     /// A chat route; the id of the selected chat ("" = the new-chat canvas).
     Chat(String),
+    Extensions,
+    Automations,
     Settings(SettingsSection),
 }
 
@@ -398,19 +396,75 @@ impl Shell {
     /// or a back/forward [`NavEntry::Settings`]. Pages that re-probe on entry
     /// refresh here, NOT inside `settings_outlet`: that runs on every shell
     /// repaint, which would re-fire the fetch on unrelated renders.
+    pub(super) fn open_extensions(&mut self, cx: &mut Context<Self>) {
+        self.pending_general_anchor = None;
+        self.route = Route::Extensions;
+        self.nav.push(NavEntry::Extensions);
+        if let Some(page) = &self.extensions_page {
+            page.update(cx, |page, cx| page.on_shown(cx));
+        }
+        self.close_user_menu(cx);
+        self.close_chat_menu(cx);
+        cx.notify();
+    }
+
+    pub(super) fn extensions_outlet(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if self.extensions_page.is_none() {
+            let state = self.state.clone();
+            let page = cx.new(|cx| ExtensionsPage::new(state, cx));
+            cx.subscribe(
+                &page,
+                |this, _, event: &crate::settings::extensions::ExtensionsPageEvent, cx| {
+                    if matches!(
+                        event,
+                        crate::settings::extensions::ExtensionsPageEvent::OpenComposio
+                    ) {
+                        this.open_settings(SettingsSection::Integrations, cx);
+                    }
+                },
+            )
+            .detach();
+            self.extensions_page = Some(page);
+        }
+        match &self.extensions_page {
+            Some(page) => page.clone().into_any_element(),
+            None => Empty.into_any_element(),
+        }
+    }
+
+    /// Open the Automations destination (scheduled/event agent runs).
+    /// Mirrors [`Self::open_extensions`]: history push, menus closed, notify.
+    pub(super) fn open_automations(&mut self, cx: &mut Context<Self>) {
+        self.pending_general_anchor = None;
+        self.route = Route::Automations;
+        self.nav.push(NavEntry::Automations);
+        if let Some(page) = &self.automations_page {
+            page.update(cx, |page, cx| page.on_shown(cx));
+        }
+        self.close_user_menu(cx);
+        self.close_chat_menu(cx);
+        cx.notify();
+    }
+
+    /// Lazily create the shell-owned Automations page and return it renderable.
+    pub(super) fn automations_outlet(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if self.automations_page.is_none() {
+            let state = self.state.clone();
+            let page = cx.new(|cx| AutomationsPage::new(state, cx));
+            page.update(cx, |page, cx| page.on_shown(cx));
+            self.automations_page = Some(page);
+        }
+        match &self.automations_page {
+            Some(page) => page.clone().into_any_element(),
+            None => Empty.into_any_element(),
+        }
+    }
+
     fn settings_section_entered(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
-        match section {
-            SettingsSection::Usage => {
-                if let Some(page) = &self.usage_page {
-                    page.update(cx, |page, cx| page.on_shown(cx));
-                }
-            }
-            SettingsSection::Extensions => {
-                if let Some(page) = &self.extensions_page {
-                    page.update(cx, |page, cx| page.on_shown(cx));
-                }
-            }
-            _ => {}
+        if section == SettingsSection::Usage
+            && let Some(page) = &self.usage_page
+        {
+            page.update(cx, |page, cx| page.on_shown(cx));
         }
     }
 
@@ -452,6 +506,18 @@ impl Shell {
                 let target = (!chat_id.is_empty()).then_some(chat_id);
                 if self.state.read(cx).selected_chat != target {
                     self.state.update(cx, |s, cx| s.select_chat(target, cx));
+                }
+            }
+            NavEntry::Extensions => {
+                self.route = Route::Extensions;
+                if let Some(page) = &self.extensions_page {
+                    page.update(cx, |page, cx| page.on_shown(cx));
+                }
+            }
+            NavEntry::Automations => {
+                self.route = Route::Automations;
+                if let Some(page) = &self.automations_page {
+                    page.update(cx, |page, cx| page.on_shown(cx));
                 }
             }
             NavEntry::Settings(section) => {
@@ -518,16 +584,6 @@ impl Shell {
                     self.usage_page = Some(page);
                 }
                 match &self.usage_page {
-                    Some(page) => page.clone().into_any_element(),
-                    None => Empty.into_any_element(),
-                }
-            }
-            SettingsSection::Extensions => {
-                if self.extensions_page.is_none() {
-                    let state = self.state.clone();
-                    self.extensions_page = Some(cx.new(|cx| ExtensionsPage::new(state, cx)));
-                }
-                match &self.extensions_page {
                     Some(page) => page.clone().into_any_element(),
                     None => Empty.into_any_element(),
                 }

@@ -481,6 +481,28 @@ impl Shell {
                 .child(div().flex_1().min_h_0().child(outlet))
                 .into_any_element();
         }
+        if matches!(self.route, Route::Extensions) {
+            let outlet = self.extensions_outlet(cx);
+            return div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                .child(div().flex_1().min_h_0().child(outlet))
+                .into_any_element();
+        }
+        if matches!(self.route, Route::Automations) {
+            let outlet = self.automations_outlet(cx);
+            return div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                .child(div().flex_1().min_h_0().child(outlet))
+                .into_any_element();
+        }
 
         let _ = (text, border);
         let has_selection = self.state.read(cx).selected_chat.is_some();

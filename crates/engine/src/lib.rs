@@ -15,6 +15,7 @@ use komet_rpc::{RpcError, RpcReply, RpcService, methods};
 
 pub mod agent_accounts;
 pub mod auth;
+pub mod automation_store;
 pub mod browser_bridge;
 pub mod chat2_host;
 pub mod composio;
@@ -50,6 +51,9 @@ pub mod workspace_runtime;
 
 pub use agent_accounts::{AgentAccounts, AgentAccountsConfig, CliProviderFiles, UsageMode};
 pub use auth::{Auth, AuthConfig};
+pub use automation_store::{
+    AutomationService, AutomationStore, AutomationStoreError, RunRequestOutcome, TargetClaim,
+};
 pub use diff_sync::{
     CheckoutDiffSync, DiffFileTextPair, DiffSidecar, DiffSnapshot, TurnSnapshot,
     capture_commit_diff, capture_diff, capture_diff_against, capture_turn_diff, merge_base,
@@ -139,6 +143,8 @@ pub struct EngineCore {
     pub agent_accounts: AgentAccounts,
     /// Local, unsynced usage history behind Settings › Usage.
     pub usage: Arc<UsageStore>,
+    /// Device-local automation definitions and durable run records.
+    pub automations: Arc<AutomationService>,
     /// Local, unsynced project-memory index (issue #78); `None` when the
     /// store failed to open.
     pub memory: Option<Arc<crate::memory::MemoryIndexer>>,
@@ -422,12 +428,16 @@ impl EngineCore {
         sessions.set_agent_accounts(agent_accounts.clone());
         sessions.set_usage_store(usage.clone());
         agent_accounts.set_usage_store(usage.clone(), device_id.clone());
-        // Project memory (issue #78): a device-local SQLite index under
-        // `<data_dir>/memory/` — deliberately outside the profile store so
-        // it never enters workspace/session sync, whatever the profile
-        // scope. Journal replay on boot catches up anything the bounded
+        // Project memory (issue #78): a profile-scoped SQLite index under
+        // `<profile_root>/memory/`, outside synchronized session data. This
+        // prevents activity learned in one account/profile from surfacing in
+        // another. Journal replay on boot catches up anything the bounded
         // queue dropped while the engine was down.
-        let memory = match memory::MemoryIndexer::open(data_dir, memory_journal) {
+        let memory = match memory::MemoryIndexer::open(
+            data_dir,
+            profile.store_root(),
+            memory_journal,
+        ) {
             Ok(indexer) => {
                 sessions.set_memory(indexer.clone());
                 indexer.catch_up();
@@ -492,6 +502,7 @@ impl EngineCore {
             device_id,
             harness_cli_checker,
             transfers: Arc::new(project_transfer::TransferStore::open(data_dir)?),
+            automations: Arc::new(AutomationService::open(data_dir)?),
             local_import,
             workspace_scope: profile.scope(),
             auth: std::sync::Mutex::new(None),
@@ -625,7 +636,8 @@ impl EngineCore {
         .with_auth(self.auth())
         .with_mcp(self.mcp_registry.clone(), self.mcp_secrets.clone())
         .with_transfers(self.transfers.clone())
-        .with_environments(self.envs.clone());
+        .with_environments(self.envs.clone())
+        .with_automations(self.automations.clone());
         if let Some(links) = self.links() {
             rpc = rpc.with_links(links);
         }

@@ -54,6 +54,22 @@ pub mod methods {
     /// written. Params `{kind, harness, id, enabled}`; `enabled: null`
     /// clears the entry so the agent-native default applies again.
     pub const SET_HARNESS_EXTENSION_ENABLED: &str = "SetHarnessExtensionEnabled";
+    /// Install a skill into Komet's isolated skills directory (`~/.komet/skills`)
+    /// without touching any agent CLI's own config.
+    pub const INSTALL_KOMET_SKILL: &str = "InstallKometSkill";
+    /// Remove a Komet-installed skill from `~/.komet/skills` and clear its
+    /// overlay entries.
+    pub const REMOVE_KOMET_SKILL: &str = "RemoveKometSkill";
+    /// Automation definitions are stored on the selected owning engine only.
+    pub const LIST_AUTOMATIONS: &str = "ListAutomations";
+    pub const SAVE_AUTOMATION: &str = "SaveAutomation";
+    pub const SET_AUTOMATION_ENABLED: &str = "SetAutomationEnabled";
+    pub const DELETE_AUTOMATION: &str = "DeleteAutomation";
+    pub const RUN_AUTOMATION_NOW: &str = "RunAutomationNow";
+    /// Internal owner-engine-only per-target dispatch; never relay-forwarded.
+    pub const DISPATCH_AUTOMATION_TARGET: &str = "DispatchAutomationTarget";
+    pub const LIST_AUTOMATION_RUNS: &str = "ListAutomationRuns";
+    pub const WATCH_AUTOMATION_RUNS: &str = "WatchAutomationRuns";
     pub const LIST_MODELS: &str = "ListModels";
     pub const LIST_COMMANDS: &str = "ListCommands";
     pub const QUEUE_COMMAND: &str = "QueueCommand";

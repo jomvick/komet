@@ -421,6 +421,47 @@ pub fn error_strip(theme: &Theme, message: impl Into<SharedString>) -> gpui::Div
         .child(div().min_w_0().child(message.into()))
 }
 
+/// Org identity footer: letter avatar + name of the workspace namespace these
+/// settings belong to (`None` = the personal workspace).
+pub fn org_footer(theme: &Theme, org: Option<&str>) -> gpui::Div {
+    let label: SharedString = org.unwrap_or("Personal workspace").into();
+    let initial = label
+        .chars()
+        .next()
+        .unwrap_or('K')
+        .to_ascii_uppercase()
+        .to_string();
+    div()
+        .mt(px(32.0))
+        .pt(px(16.0))
+        .border_t_1()
+        .border_color(theme.border.opacity(0.6))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .child(
+            div()
+                .flex_none()
+                .size(px(28.0))
+                .rounded(px(8.0))
+                .bg(theme.text)
+                .text_color(theme.on_solid)
+                .text_size(px(12.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(initial),
+        )
+        .child(
+            div()
+                .text_size(px(12.0))
+                .text_color(theme.text_muted)
+                .child(label),
+        )
+}
+
 /// The amber warning strip (`flex items-start gap-2 border-amber-400/20
 /// bg-amber-400/[0.06] text-amber-200/90` with a leading `DangerTriangle
 /// mt-0.5 size-3.5`).

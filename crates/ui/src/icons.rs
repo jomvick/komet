@@ -72,6 +72,9 @@ icon_assets![
     // Custom connector glyph: integrations need a distinct semantic from the
     // generic agent/widget mark used by harness configuration.
     (PLUG, "plug"),
+    // Outlined calendar/list glyph for the Automations destination (drawn in
+    // the Solar Linear style — the row mark and page heading share it).
+    (AUTOMATION, "automation-mark"),
     (TAG, "tag"),
     // Crosshair/target glyph for the browser's "Add element" picker.
     (TARGET, "target"),
@@ -174,6 +177,8 @@ icon_assets![
     (STAR_BOLD, "star-bold"),
     (KOMET_LOGO, "komet-logo"),
     (COMPOSIO_MARK, "composio-mark"),
+    // Official Chrome DevTools circular mark from ChromeDevTools/devtools-logo (CC BY 4.0).
+    (CHROME_DEVTOOLS_MARK, "chrome-devtools-mark"),
     // Blobatar animated avatar layers
     (BLOBATAR_BODY, "blobatar-body"),
     (BLOBATAR_EYE, "blobatar-eye"),

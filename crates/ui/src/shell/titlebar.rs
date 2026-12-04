@@ -92,7 +92,7 @@ impl Shell {
             self.linux_titlebar_controls_width(window, cx);
         match self.route {
             Route::Chat => self.render_session_title_bar(window, cx),
-            Route::Settings(_) => {
+            Route::Settings(_) | Route::Extensions | Route::Automations => {
                 let inner = div()
                     .size_full()
                     .flex()

@@ -17,7 +17,7 @@ mod scan;
 pub use model::{ExtItem, ExtKind, ExtSource, Origin};
 pub use overlay::ExtOverlay;
 pub(crate) use scan::codex_mcp_server_names;
-pub use scan::scan;
+pub use scan::{KOMET_SKILL_AGENTS, komet_skills_dir, scan, scan_komet_skills_at};
 
 /// Well-known overlay location, mirroring `McpSecretStore::default_path`:
 /// `$KOMET_DATA_DIR/agent-ext-overlay.json`, else `~/.komet/…`, else `/tmp`.

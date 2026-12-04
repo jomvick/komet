@@ -1209,6 +1209,7 @@ impl SessionsEngine {
             Vec::new()
         };
         request.mcp = None;
+        inject_komet_skills_for_run(harness_id, &mut request.prompt);
         // Project-less chats store cwd `~` (the creating device can't know the
         // host's home); expand it here, on the host, where the run spawns.
         request.cwd = expand_home(&request.cwd);
@@ -1536,22 +1537,28 @@ impl SessionsEngine {
             .chars()
             .take(160)
             .collect::<String>();
-        let mut transcript_replayed = false;
-        if handle.doc().provider_switched()
+        let should_replay = handle.doc().provider_switched()
             && !request.prompt.trim_start().starts_with('/')
             && !request
                 .prompt
-                .starts_with("Previous conversation for context:")
-        {
-            let seen = handle
-                .doc()
-                .provider_session(harness_id.as_str())
-                .filter(|mark| mark.cwd.is_empty() || mark.cwd == request.cwd)
-                .and_then(|mark| mark.seen);
-            request.prompt =
-                replay_prompt(handle.doc(), seen.as_deref(), &user_id, &request.prompt)?;
-            transcript_replayed = true;
-        }
+                .starts_with("Previous conversation for context:");
+        let seen = should_replay
+            .then(|| {
+                handle
+                    .doc()
+                    .provider_session(harness_id.as_str())
+                    .filter(|mark| mark.cwd.is_empty() || mark.cwd == request.cwd)
+                    .and_then(|mark| mark.seen)
+            })
+            .flatten();
+        let (memory_task_query, prompt, transcript_replayed) = prepare_provider_prompt(
+            handle.doc(),
+            should_replay,
+            seen.as_deref(),
+            &user_id,
+            &request.prompt,
+        )?;
+        request.prompt = prompt;
         // Project-memory handoff (issue #78 Ph.1): inject the deterministic
         // briefing as a delimited context block — only for a fresh harness
         // session (no resume) or an agent switch, never for slash commands,
@@ -1568,7 +1575,7 @@ impl SessionsEngine {
                 match indexer.briefing(
                     &request.cwd,
                     Some((chat_id, harness_id.as_str())),
-                    Some(request.prompt.as_str()),
+                    Some(memory_task_query.as_str()),
                 ) {
                     Ok(Some(text)) => Some(crate::memory::memory_context_block(&text)),
                     Ok(None) => None,
@@ -2337,6 +2344,22 @@ fn resolved_mcp_to_proto(server: crate::mcp::ResolvedMcpServer) -> komet_proto::
         },
         resolved_headers: server.resolved_headers,
         resolved_env: server.resolved_env,
+    }
+}
+
+fn prepare_provider_prompt(
+    doc: &SessionDoc,
+    should_replay: bool,
+    seen: Option<&str>,
+    current_user_id: &str,
+    prompt: &str,
+) -> Result<(String, String, bool), DocError> {
+    let memory_task_query = prompt.to_string();
+    if should_replay {
+        let replayed = replay_prompt(doc, seen, current_user_id, prompt)?;
+        Ok((memory_task_query, replayed, true))
+    } else {
+        Ok((memory_task_query, prompt.to_string(), false))
     }
 }
 
@@ -4119,6 +4142,60 @@ async fn drive_run(
     }
 }
 
+/// Expose Komet-installed skills (`Origin::Komet` in `~/.komet/skills/`) to an
+/// agent only for this Komet-launched run — never writing to any agent CLI's
+/// own config directories.
+fn inject_komet_skills_for_run(harness_id: HarnessId, prompt: &mut String) {
+    let Some(home) = komet_harness::platform::home_dir() else {
+        return;
+    };
+    let skills_dir = komet_harness::ext::komet_skills_dir(&home);
+    let mut items = std::collections::BTreeMap::new();
+    komet_harness::ext::scan_komet_skills_at(&skills_dir, &mut items);
+    if items.is_empty() {
+        return;
+    }
+    let overlay_path = komet_harness::ext::default_overlay_path();
+    let overlay = komet_harness::ext::ExtOverlay::load(&overlay_path)
+        .unwrap_or_else(|_| komet_harness::ext::ExtOverlay::empty(&overlay_path));
+    let mut lines = Vec::new();
+    for item in items.into_values() {
+        if !item.available_to(harness_id) {
+            continue;
+        }
+        if overlay.decision(
+            komet_harness::ext::ExtKind::Skill,
+            komet_harness::ext::Origin::Komet,
+            harness_id,
+            &item.id,
+        ) == Some(false)
+        {
+            continue;
+        }
+        let skill_md = skills_dir.join(&item.id).join("SKILL.md");
+        let desc = item
+            .detail
+            .as_deref()
+            .filter(|d| !d.is_empty())
+            .unwrap_or("Komet-installed skill");
+        lines.push(format!(
+            "- {} ({}): {} — read {} when relevant",
+            item.name,
+            item.id,
+            desc,
+            skill_md.display()
+        ));
+    }
+    if lines.is_empty() {
+        return;
+    }
+    let block = format!(
+        "<komet-skills>\nKomet-installed skills available for this session:\n{}\n</komet-skills>\n\n",
+        lines.join("\n")
+    );
+    prompt.insert_str(0, &block);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4580,12 +4657,58 @@ mod tests {
         .unwrap();
         doc.push_message(&message("user-3", MessageRole::User, "third prompt"))
             .unwrap();
-        let replay = replay_prompt(&doc, Some("assistant-1"), "user-3", "third prompt").unwrap();
+        let (task_query, replay, transcript_replayed) =
+            prepare_provider_prompt(&doc, true, Some("assistant-1"), "user-3", "third prompt")
+                .unwrap();
+        assert_eq!(task_query, "third prompt");
+        assert!(transcript_replayed);
         assert!(replay.contains("second prompt"));
         assert!(replay.contains("second answer"));
         assert!(replay.contains("third prompt"));
         assert!(!replay.contains("first prompt"));
         assert!(!replay.contains("first answer"));
+    }
+
+    #[test]
+    fn memory_task_query_is_not_the_replayed_provider_transcript() {
+        let doc = SessionDoc::init("chat-1").unwrap();
+        let message = |id: &str, role, text: &str| komet_doc::SessionMessageEntry {
+            id: id.into(),
+            role,
+            parts: vec![MessagePart::Text {
+                id: "t0".into(),
+                text: text.into(),
+            }],
+            created_at: 0,
+            device_id: "dev".into(),
+            status: Some(MessageStatus::Complete),
+            continuation_of: None,
+        };
+        doc.push_message(&message("user-1", MessageRole::User, "old request"))
+            .unwrap();
+        doc.push_message(&message(
+            "assistant-1",
+            MessageRole::Assistant,
+            "old answer",
+        ))
+        .unwrap();
+        doc.push_message(&message(
+            "user-2",
+            MessageRole::User,
+            "fix the cache invalidation bug",
+        ))
+        .unwrap();
+
+        let (task_query, replayed, did_replay) =
+            prepare_provider_prompt(&doc, true, None, "user-2", "fix the cache invalidation bug")
+                .unwrap();
+
+        assert!(did_replay);
+        assert_eq!(task_query, "fix the cache invalidation bug");
+        assert!(replayed.contains("old request"));
+        assert!(replayed.contains("old answer"));
+        assert!(replayed.contains("fix the cache invalidation bug"));
+        assert_ne!(task_query, replayed);
     }
 
     #[test]

@@ -1,0 +1,485 @@
+//! Typed, secret-free automation definitions and schedule validation.
+
+use chrono::{DateTime, Datelike, NaiveTime, TimeZone, Utc};
+use chrono_tz::Tz;
+use serde::{Deserialize, Serialize};
+use std::str::FromStr;
+
+use crate::HarnessId;
+
+pub const AUTOMATION_NAME_MAX_CHARS: usize = 200;
+pub const AUTOMATION_INSTRUCTIONS_MAX_CHARS: usize = 20_000;
+pub const AUTOMATION_TARGET_MAX_COUNT: usize = 100;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomationTarget {
+    pub environment_id: String,
+    pub space_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Automation {
+    pub id: String,
+    pub version: u64,
+    pub name: String,
+    pub instructions: String,
+    pub owner_environment_id: String,
+    pub harness: HarnessId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub targets: Vec<AutomationTarget>,
+    pub trigger: AutomationTrigger,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+impl Automation {
+    pub fn validate(&self) -> Result<(), AutomationValidationError> {
+        if self.id.trim().is_empty() {
+            return Err(AutomationValidationError::EmptyId);
+        }
+        if self.name.trim().is_empty() {
+            return Err(AutomationValidationError::EmptyName);
+        }
+        if self.name.chars().count() > AUTOMATION_NAME_MAX_CHARS {
+            return Err(AutomationValidationError::NameTooLong);
+        }
+        if self.instructions.trim().is_empty() {
+            return Err(AutomationValidationError::EmptyInstructions);
+        }
+        if self.instructions.chars().count() > AUTOMATION_INSTRUCTIONS_MAX_CHARS {
+            return Err(AutomationValidationError::InstructionsTooLong);
+        }
+        if self.owner_environment_id.trim().is_empty() {
+            return Err(AutomationValidationError::EmptyOwnerEnvironment);
+        }
+        if self.targets.is_empty() {
+            return Err(AutomationValidationError::NoTargets);
+        }
+        if self.targets.len() > AUTOMATION_TARGET_MAX_COUNT {
+            return Err(AutomationValidationError::TooManyTargets);
+        }
+        let mut targets = std::collections::HashSet::new();
+        for target in &self.targets {
+            if target.environment_id.trim().is_empty() || target.space_id.trim().is_empty() {
+                return Err(AutomationValidationError::EmptyTargetIdentity);
+            }
+            if !targets.insert(target) {
+                return Err(AutomationValidationError::DuplicateTarget);
+            }
+        }
+        self.trigger.validate()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum AutomationTrigger {
+    /// Invoked explicitly by the user; no background schedule/event worker exists.
+    Manual,
+    Once {
+        at: DateTime<Utc>,
+    },
+    Recurring {
+        cadence: RecurrenceCadence,
+        timezone: String,
+    },
+    Event {
+        kind: AutomationEventKind,
+        #[serde(default)]
+        debounce_seconds: u32,
+        /// Empty means all configured targets; otherwise these ids are a subset
+        /// of target `space_id`s in the same environment as this event source.
+        #[serde(default)]
+        space_ids: Vec<String>,
+    },
+}
+
+impl AutomationTrigger {
+    pub fn validate(&self) -> Result<(), AutomationValidationError> {
+        match self {
+            Self::Manual | Self::Once { .. } => Ok(()),
+            Self::Recurring { cadence, timezone } => {
+                cadence.validate()?;
+                validate_timezone(timezone).map(|_| ())
+            }
+            Self::Event {
+                debounce_seconds,
+                space_ids,
+                ..
+            } => {
+                if *debounce_seconds > 86_400 {
+                    return Err(AutomationValidationError::InvalidDebounce);
+                }
+                let mut ids = std::collections::HashSet::new();
+                if space_ids
+                    .iter()
+                    .any(|id| id.trim().is_empty() || !ids.insert(id))
+                {
+                    return Err(AutomationValidationError::InvalidEventFilter);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn due_state(&self, now: DateTime<Utc>) -> ScheduleDueState {
+        match self {
+            Self::Manual => ScheduleDueState::ManualOnly,
+            Self::Once { at } if now < *at => ScheduleDueState::Scheduled,
+            Self::Once { at } if now == *at => ScheduleDueState::Due,
+            Self::Once { .. } => ScheduleDueState::Missed,
+            Self::Recurring { .. } => ScheduleDueState::Recurring,
+            Self::Event { .. } => ScheduleDueState::EventDriven,
+        }
+    }
+
+    /// Calculate the first occurrence strictly after `after`; missed occurrences
+    /// are skipped rather than returned as a backlog.
+    pub fn next_occurrence(&self, after: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        match self {
+            Self::Manual => None,
+            Self::Once { at } => (*at > after).then_some(*at),
+            Self::Recurring { cadence, timezone } => {
+                let tz = Tz::from_str(timezone).ok()?;
+                cadence.next_after(after, tz)
+            }
+            Self::Event { .. } => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "unit", content = "value", rename_all = "camelCase")]
+pub enum RecurrenceCadence {
+    EveryHours(u16),
+    Daily { hour: u8, minute: u8 },
+    Weekly { weekday: u8, hour: u8, minute: u8 },
+}
+
+impl RecurrenceCadence {
+    fn validate(self) -> Result<(), AutomationValidationError> {
+        match self {
+            Self::EveryHours(0 | 25..) => Err(AutomationValidationError::InvalidCadence),
+            Self::Daily { hour, minute } if hour > 23 || minute > 59 => {
+                Err(AutomationValidationError::InvalidCadence)
+            }
+            Self::Weekly {
+                weekday,
+                hour,
+                minute,
+            } if weekday > 6 || hour > 23 || minute > 59 => {
+                Err(AutomationValidationError::InvalidCadence)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn next_after(self, after: DateTime<Utc>, timezone: Tz) -> Option<DateTime<Utc>> {
+        match self {
+            Self::EveryHours(hours) => {
+                after.checked_add_signed(chrono::Duration::hours(i64::from(hours)))
+            }
+            Self::Daily { hour, minute } => {
+                self.next_calendar_time(after, timezone, hour, minute, None)
+            }
+            Self::Weekly {
+                weekday,
+                hour,
+                minute,
+            } => self.next_calendar_time(after, timezone, hour, minute, Some(weekday)),
+        }
+    }
+
+    fn next_calendar_time(
+        self,
+        after: DateTime<Utc>,
+        timezone: Tz,
+        hour: u8,
+        minute: u8,
+        weekday: Option<u8>,
+    ) -> Option<DateTime<Utc>> {
+        let local_after = after.with_timezone(&timezone);
+        let local_date = local_after.date_naive();
+        for offset in 0..=14 {
+            let date = local_date.checked_add_days(chrono::Days::new(offset))?;
+            if let Some(target_weekday) = weekday
+                && date.weekday().num_days_from_monday() as u8 != target_weekday
+            {
+                continue;
+            }
+            let local_time = NaiveTime::from_hms_opt(u32::from(hour), u32::from(minute), 0)?;
+            let local = date.and_time(local_time);
+            let candidate = match timezone.from_local_datetime(&local) {
+                chrono::LocalResult::Single(value) => Some(value.with_timezone(&Utc)),
+                chrono::LocalResult::Ambiguous(first, second) => {
+                    [first.with_timezone(&Utc), second.with_timezone(&Utc)]
+                        .into_iter()
+                        .filter(|value| *value > after)
+                        .min()
+                }
+                chrono::LocalResult::None => None,
+            };
+            if let Some(candidate) = candidate.filter(|value| *value > after) {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AutomationEventKind {
+    SessionCompleted,
+    ProjectFilesChanged,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduleDueState {
+    ManualOnly,
+    Scheduled,
+    Due,
+    Missed,
+    Recurring,
+    EventDriven,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AutomationRunStatus {
+    Scheduled,
+    Running,
+    Waiting,
+    NeedsAttention,
+    Succeeded,
+    Failed,
+    Interrupted,
+    Missed,
+    Paused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AutomationTargetRunStatus {
+    Scheduled,
+    Running,
+    Waiting,
+    NeedsAttention,
+    Succeeded,
+    Failed,
+    Interrupted,
+    Unavailable,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomationTargetRun {
+    pub target: AutomationTarget,
+    pub status: AutomationTargetRunStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomationRun {
+    pub id: String,
+    pub automation_id: String,
+    /// Stable occurrence/event identifier used for idempotent dispatch.
+    pub source_id: String,
+    pub started_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<DateTime<Utc>>,
+    pub status: AutomationRunStatus,
+    pub targets: Vec<AutomationTargetRun>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutomationValidationError {
+    EmptyId,
+    EmptyName,
+    NameTooLong,
+    EmptyInstructions,
+    InstructionsTooLong,
+    EmptyOwnerEnvironment,
+    NoTargets,
+    TooManyTargets,
+    EmptyTargetIdentity,
+    DuplicateTarget,
+    InvalidCadence,
+    InvalidTimezone,
+    InvalidDebounce,
+    InvalidEventFilter,
+}
+
+impl std::fmt::Display for AutomationValidationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for AutomationValidationError {}
+
+pub fn validate_timezone(timezone: &str) -> Result<Tz, AutomationValidationError> {
+    Tz::from_str(timezone.trim()).map_err(|_| AutomationValidationError::InvalidTimezone)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn definition() -> Automation {
+        Automation {
+            id: "automation-1".into(),
+            version: 1,
+            name: "Daily review".into(),
+            instructions: "Review open tasks".into(),
+            owner_environment_id: "local".into(),
+            harness: HarnessId::Codex,
+            model: Some("gpt-test".into()),
+            targets: vec![AutomationTarget {
+                environment_id: "local".into(),
+                space_id: "space-1".into(),
+            }],
+            trigger: AutomationTrigger::Once {
+                at: Utc.with_ymd_and_hms(2030, 1, 1, 10, 0, 0).unwrap(),
+            },
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn automation_rejects_blank_fields_and_duplicate_targets() {
+        let mut automation = definition();
+        automation.name = "  ".into();
+        assert!(automation.validate().is_err());
+
+        automation = definition();
+        automation.targets.push(automation.targets[0].clone());
+        assert!(automation.validate().is_err());
+    }
+
+    #[test]
+    fn automation_rejects_invalid_timezone_and_accepts_empty_event_filter() {
+        assert!(validate_timezone("Mars/Olympus").is_err());
+        validate_timezone("Europe/Paris").unwrap();
+        let trigger = AutomationTrigger::Event {
+            kind: AutomationEventKind::ProjectFilesChanged,
+            debounce_seconds: 2,
+            space_ids: Vec::new(),
+        };
+        assert!(
+            trigger.validate().is_ok(),
+            "empty means all automation targets"
+        );
+    }
+
+    #[test]
+    fn automation_rejects_oversize_fields_and_empty_targets() {
+        let mut automation = definition();
+        automation.name = "n".repeat(AUTOMATION_NAME_MAX_CHARS + 1);
+        assert_eq!(
+            automation.validate(),
+            Err(AutomationValidationError::NameTooLong)
+        );
+
+        automation = definition();
+        automation.instructions = "i".repeat(AUTOMATION_INSTRUCTIONS_MAX_CHARS + 1);
+        assert_eq!(
+            automation.validate(),
+            Err(AutomationValidationError::InstructionsTooLong)
+        );
+
+        automation = definition();
+        automation.targets.clear();
+        assert_eq!(
+            automation.validate(),
+            Err(AutomationValidationError::NoTargets)
+        );
+    }
+
+    #[test]
+    fn recurring_and_event_triggers_reject_invalid_settings() {
+        let recurring = AutomationTrigger::Recurring {
+            cadence: RecurrenceCadence::Daily {
+                hour: 24,
+                minute: 0,
+            },
+            timezone: "UTC".into(),
+        };
+        assert_eq!(
+            recurring.validate(),
+            Err(AutomationValidationError::InvalidCadence)
+        );
+        let event = AutomationTrigger::Event {
+            kind: AutomationEventKind::ProjectFilesChanged,
+            debounce_seconds: 86_401,
+            space_ids: vec![],
+        };
+        assert_eq!(
+            event.validate(),
+            Err(AutomationValidationError::InvalidDebounce)
+        );
+    }
+
+    #[test]
+    fn one_time_schedule_is_missed_after_its_due_instant() {
+        let trigger = AutomationTrigger::Once {
+            at: Utc.with_ymd_and_hms(2030, 1, 1, 10, 0, 0).unwrap(),
+        };
+        let now = Utc.with_ymd_and_hms(2030, 1, 1, 10, 0, 1).unwrap();
+        assert_eq!(trigger.due_state(now), ScheduleDueState::Missed);
+    }
+
+    #[test]
+    fn recurring_schedule_skips_missed_occurrences() {
+        let trigger = AutomationTrigger::Recurring {
+            cadence: RecurrenceCadence::EveryHours(1),
+            timezone: "UTC".into(),
+        };
+        let after = Utc.with_ymd_and_hms(2030, 1, 1, 9, 0, 0).unwrap();
+        let next = trigger.next_occurrence(after).unwrap();
+        assert_eq!(next, Utc.with_ymd_and_hms(2030, 1, 1, 10, 0, 0).unwrap());
+    }
+
+    #[test]
+    fn daily_schedule_handles_iana_timezone_and_dst_gap() {
+        let trigger = AutomationTrigger::Recurring {
+            cadence: RecurrenceCadence::Daily {
+                hour: 2,
+                minute: 30,
+            },
+            timezone: "America/New_York".into(),
+        };
+        let after = Utc.with_ymd_and_hms(2030, 3, 10, 6, 0, 0).unwrap();
+        let next = trigger.next_occurrence(after).unwrap();
+        assert_eq!(
+            next.with_timezone(&"America/New_York".parse::<Tz>().unwrap())
+                .date_naive()
+                .day(),
+            11
+        );
+    }
+
+    #[test]
+    fn automation_wire_types_round_trip_without_credentials() {
+        let automation = definition();
+        let encoded = serde_json::to_string(&automation).unwrap();
+        assert!(!encoded.contains("token"));
+        assert_eq!(
+            serde_json::from_str::<Automation>(&encoded).unwrap(),
+            automation
+        );
+    }
+}

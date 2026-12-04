@@ -246,6 +246,93 @@ impl Shell {
                     .child("New session"),
             );
 
+        let auto_active = matches!(self.route, Route::Automations);
+        let automations_btn = div()
+            .id("sidebar-automations")
+            .w_full()
+            .h(px(29.0))
+            .flex()
+            .items_center()
+            .flex_row()
+            .gap(px(Theme::SPACE_SM))
+            .px(px(Theme::SPACE_SM))
+            .rounded(px(6.0))
+            .cursor_pointer()
+            .bg(if auto_active {
+                crate::theme::glass_selected_bg()
+            } else {
+                motion::hover_blend(
+                    "sidebar-automations",
+                    crate::theme::wash(0.0),
+                    crate::theme::wash(0.14),
+                )
+            })
+            .on_hover(motion::hover_listener(
+                "sidebar-automations",
+                cx.entity_id(),
+            ))
+            .on_click(cx.listener(|this, _, _, cx| this.open_automations(cx)))
+            .child(
+                icon(icons::AUTOMATION)
+                    .size(px(14.0))
+                    .text_color(if auto_active {
+                        theme.text
+                    } else {
+                        theme.text_muted.opacity(0.7)
+                    }),
+            )
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(if auto_active {
+                        theme.text
+                    } else {
+                        theme.text.opacity(0.8)
+                    })
+                    .child("Automations"),
+            );
+
+        let ext_active = matches!(self.route, Route::Extensions);
+        let extensions_btn = div()
+            .id("sidebar-extensions")
+            .w_full()
+            .h(px(29.0))
+            .flex()
+            .items_center()
+            .flex_row()
+            .gap(px(Theme::SPACE_SM))
+            .px(px(Theme::SPACE_SM))
+            .rounded(px(6.0))
+            .cursor_pointer()
+            .bg(if ext_active {
+                crate::theme::glass_selected_bg()
+            } else {
+                motion::hover_blend(
+                    "sidebar-extensions",
+                    crate::theme::wash(0.0),
+                    crate::theme::wash(0.14),
+                )
+            })
+            .on_hover(motion::hover_listener("sidebar-extensions", cx.entity_id()))
+            .on_click(cx.listener(|this, _, _, cx| this.open_extensions(cx)))
+            .child(icon(icons::PLUG).size(px(14.0)).text_color(if ext_active {
+                theme.text
+            } else {
+                theme.text_muted.opacity(0.7)
+            }))
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(if ext_active {
+                        theme.text
+                    } else {
+                        theme.text.opacity(0.8)
+                    })
+                    .child("Extensions"),
+            );
+
         div()
             .flex_none()
             .flex()
@@ -255,6 +342,8 @@ impl Shell {
             .pt(px(8.0))
             .pb(px(4.0))
             .child(new_project)
+            .child(automations_btn)
+            .child(extensions_btn)
             .child(trigger)
             .into_any_element()
     }
