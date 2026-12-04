@@ -2,7 +2,7 @@
 
 use gpui::{Context, Entity, Render, SharedString, Task, Window, div, prelude::*, px};
 use komet_proto::automation::{Automation, AutomationRun, AutomationTarget, AutomationTrigger};
-use komet_proto::{HarnessId, Space};
+use komet_proto::{HarnessId, Model, Space};
 use komet_rpc::methods;
 
 use crate::composer::ComposerInput;
@@ -39,6 +39,8 @@ pub const AUTOMATION_TEMPLATES: [AutomationTemplate; 3] = [
     },
 ];
 
+const DEFAULT_AUTOMATION_INSTRUCTIONS: &str = "Review this project and summarize its current state, key risks, and next steps. Do not modify files.";
+
 pub fn automation_project_rows_height(project_count: usize) -> f32 {
     (project_count as f32 * 34.0).min(170.0)
 }
@@ -46,26 +48,49 @@ pub fn automation_project_rows_height(project_count: usize) -> f32 {
 pub fn automation_form_valid(name: &str, instructions: &str, targets: &[String]) -> bool {
     !name.trim().is_empty()
         && name.chars().count() <= komet_proto::automation::AUTOMATION_NAME_MAX_CHARS
-        && !instructions.trim().is_empty()
         && instructions.chars().count()
             <= komet_proto::automation::AUTOMATION_INSTRUCTIONS_MAX_CHARS
         && !targets.is_empty()
 }
 
+fn automation_instructions(mission: &str) -> String {
+    let mission = mission.trim();
+    if mission.is_empty() {
+        DEFAULT_AUTOMATION_INSTRUCTIONS.to_string()
+    } else {
+        mission.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{AUTOMATION_TEMPLATES, automation_form_valid, automation_project_rows_height};
+    use super::{
+        AUTOMATION_TEMPLATES, DEFAULT_AUTOMATION_INSTRUCTIONS, automation_form_valid,
+        automation_instructions, automation_project_rows_height,
+    };
 
     #[test]
-    fn form_requires_name_instructions_and_at_least_one_target() {
+    fn form_requires_a_name_and_at_least_one_target_but_mission_is_optional() {
         assert!(!automation_form_valid(" ", "do work", &["space".into()]));
-        assert!(!automation_form_valid("name", "\n", &["space".into()]));
         assert!(!automation_form_valid("name", "do work", &[]));
+        assert!(automation_form_valid("name", "", &["space".into()]));
         assert!(automation_form_valid(
             "Revue quotidienne 🗓️",
             "Vérifie les tâches.",
             &["space".into()]
         ));
+    }
+
+    #[test]
+    fn empty_mission_uses_a_safe_default() {
+        assert_eq!(
+            automation_instructions(" \n "),
+            DEFAULT_AUTOMATION_INSTRUCTIONS
+        );
+        assert_eq!(
+            automation_instructions("  Check the build.  "),
+            "Check the build."
+        );
     }
 
     #[test]
@@ -100,6 +125,8 @@ pub struct AutomationsPage {
     selected_targets: Vec<String>,
     harnesses: Vec<HarnessId>,
     harness: Option<HarnessId>,
+    models: Vec<Model>,
+    model: Option<String>,
     form_open: bool,
 }
 
@@ -121,6 +148,8 @@ impl AutomationsPage {
             selected_targets: Vec::new(),
             harnesses: Vec::new(),
             harness: None,
+            models: Vec::new(),
+            model: None,
             form_open: false,
         }
     }
@@ -157,7 +186,8 @@ impl AutomationsPage {
             return;
         }
         let name = self.name_input.read(cx).text().trim().to_string();
-        let instructions = self.instructions_input.read(cx).text().trim().to_string();
+        let mission = self.instructions_input.read(cx).text();
+        let instructions = automation_instructions(&mission);
         if !automation_form_valid(&name, &instructions, &self.selected_targets) {
             self.error = Some(
                 "Enter a name and instructions, then select at least one local project.".into(),
@@ -183,7 +213,7 @@ impl AutomationsPage {
             instructions,
             owner_environment_id: "local".to_string(),
             harness,
-            model: None,
+            model: self.model.clone(),
             targets: self
                 .selected_targets
                 .iter()
@@ -371,9 +401,13 @@ impl AutomationsPage {
                                 (installed && enabled).then_some(id)
                             })
                             .collect();
-                        if page.harness.is_none() {
+                        if page
+                            .harness
+                            .is_none_or(|harness| !page.harnesses.contains(&harness))
+                        {
                             page.harness = page.harnesses.first().copied();
                         }
+                        page.load_models(cx);
                     }
                     Err(err) => {
                         page.error = Some(format!("Could not load automations: {err}").into())
@@ -390,6 +424,55 @@ impl AutomationsPage {
         self.load(cx);
     }
 
+    fn load_models(&mut self, cx: &mut Context<Self>) {
+        let Some(harness) = self.harness else {
+            self.models.clear();
+            self.model = None;
+            return;
+        };
+        let Some(engine) = self.state.read(cx).local_engine().cloned() else {
+            self.models.clear();
+            self.model = None;
+            return;
+        };
+        self.models.clear();
+        self.model = None;
+        self.task = Some(cx.spawn(async move |this, cx| {
+            let models: Result<Vec<Model>, _> = engine
+                .client()
+                .call_as(
+                    methods::LIST_MODELS,
+                    serde_json::json!({"harness": harness}),
+                )
+                .await;
+            this.update(cx, |page, cx| {
+                if page.harness == Some(harness) {
+                    if let Ok(models) = models {
+                        page.model = models.first().map(|model| model.id.clone());
+                        page.models = models;
+                    }
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
+    }
+
+    fn cycle_harness(&mut self, cx: &mut Context<Self>) {
+        if self.harnesses.is_empty() {
+            return;
+        }
+        let next = self
+            .harnesses
+            .iter()
+            .position(|harness| Some(*harness) == self.harness)
+            .map(|index| (index + 1) % self.harnesses.len())
+            .unwrap_or(0);
+        self.harness = Some(self.harnesses[next]);
+        self.load_models(cx);
+        cx.notify();
+    }
+
     fn render_form(
         &mut self,
         viewport: gpui::Size<gpui::Pixels>,
@@ -401,8 +484,12 @@ impl AutomationsPage {
         let theme = Theme::of(cx).clone();
         let name = self.name_input.clone();
         let instructions = self.instructions_input.clone();
+        let dialog_width = (f32::from(viewport.width) - 32.0).clamp(180.0, 520.0);
+        let dialog_height = (f32::from(viewport.height) - 32.0).max(180.0);
         let mut card = popover::dialog_card(&theme)
-            .w(px(620.0))
+            .w(px(dialog_width))
+            .max_h(px(dialog_height))
+            .overflow_y_scroll()
             .child(popover::dialog_title(&theme, "New automation"))
             .child(
                 div()
@@ -421,8 +508,117 @@ impl AutomationsPage {
                     .mt(px(10.0))
                     .text_size(px(11.0))
                     .text_color(theme.text_muted)
-                    .child("Projects on this device"),
+                    .child("Mission (optional)"),
             );
+        card = card.child(
+            div()
+                .child(
+                    div()
+                        .mt(px(5.0))
+                        .rounded(px(9.0))
+                        .border_1()
+                        .border_color(theme.border)
+                        .p(px(10.0))
+                        .h(px(110.0))
+                        .child(instructions.into_any_element()),
+                )
+                .child(
+                    div()
+                        .mt(px(4.0))
+                        .text_size(px(10.0))
+                        .text_color(theme.text_faint)
+                        .child("Leave blank for a safe project summary."),
+                ),
+        );
+        let harness_name = self
+            .harness
+            .map(|harness| harness.display_name())
+            .unwrap_or("No agent available");
+        let model_name = self
+            .models
+            .iter()
+            .find(|model| self.model.as_deref() == Some(model.id.as_str()))
+            .map(|model| model.label.as_str())
+            .unwrap_or("Agent default");
+        card = card.child(
+            div()
+                .mt(px(14.0))
+                .flex()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .mb(px(5.0))
+                                .text_size(px(11.0))
+                                .text_color(theme.text_muted)
+                                .child("Agent"),
+                        )
+                        .child(
+                            div()
+                                .id("automation-agent-cycle")
+                                .role(gpui::Role::Button)
+                                .cursor_pointer()
+                                .rounded(px(7.0))
+                                .bg(theme.surface)
+                                .px(px(9.0))
+                                .py(px(8.0))
+                                .text_size(px(12.0))
+                                .text_color(theme.text)
+                                .on_click(cx.listener(|this, _, _, cx| this.cycle_harness(cx)))
+                                .child(format!("{harness_name}  ▾")),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .mb(px(5.0))
+                                .text_size(px(11.0))
+                                .text_color(theme.text_muted)
+                                .child("Model"),
+                        )
+                        .child(
+                            div()
+                                .id("automation-model-cycle")
+                                .role(gpui::Role::Button)
+                                .cursor_pointer()
+                                .rounded(px(7.0))
+                                .bg(theme.surface)
+                                .px(px(9.0))
+                                .py(px(8.0))
+                                .text_size(px(12.0))
+                                .text_color(theme.text)
+                                .when(self.models.len() < 2, |el| el.opacity(0.65))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if !this.models.is_empty() {
+                                        let next = this
+                                            .models
+                                            .iter()
+                                            .position(|model| {
+                                                Some(model.id.as_str()) == this.model.as_deref()
+                                            })
+                                            .map(|index| (index + 1) % this.models.len())
+                                            .unwrap_or(0);
+                                        this.model = Some(this.models[next].id.clone());
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(format!("{model_name}  ▾")),
+                        ),
+                ),
+        );
+        card = card.child(
+            div()
+                .mt(px(14.0))
+                .text_size(px(11.0))
+                .text_color(theme.text_muted)
+                .child("Projects on this device"),
+        );
         if self.projects.is_empty() {
             card = card.child(
                 div()
@@ -479,85 +675,25 @@ impl AutomationsPage {
             );
         }
         card = card.child(project_rows);
-        let harness_name = self
-            .harness
-            .map(|harness| harness.display_name())
-            .unwrap_or("No agent available");
-        card = card
-            .child(
-                div()
-                    .mt(px(10.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(theme.text_muted)
-                            .child("Agent"),
-                    )
-                    .child(
-                        div()
-                            .id("automation-agent-cycle")
-                            .role(gpui::Role::Button)
-                            .cursor_pointer()
-                            .rounded(px(6.0))
-                            .bg(theme.surface)
-                            .px(px(8.0))
-                            .py(px(5.0))
-                            .text_size(px(12.0))
-                            .text_color(theme.text)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if !this.harnesses.is_empty() {
-                                    let next = this
-                                        .harnesses
-                                        .iter()
-                                        .position(|h| Some(*h) == this.harness)
-                                        .map(|index| (index + 1) % this.harnesses.len())
-                                        .unwrap_or(0);
-                                    this.harness = Some(this.harnesses[next]);
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .child(format!("{harness_name}  ▾")),
-            )
-            .child(
-                div()
-                    .mt(px(10.0))
-                    .text_size(px(11.0))
-                    .text_color(theme.text_muted)
-                    .child("Instructions")
-                    .child(
-                        div()
-                            .mt(px(5.0))
-                            .rounded(px(9.0))
-                            .border_1()
-                            .border_color(theme.border)
-                            .p(px(10.0))
-                            .h(px(115.0))
-                            .child(instructions.into_any_element()),
-                    ),
-            )
-            .child(
-                div()
-                    .mt(px(8.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(theme.text_muted)
-                            .child("Manual · Run on demand"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(theme.text_faint)
-                            .child("Local engine · approval required"),
-                    ),
-            );
+        card = card.child(
+            div()
+                .mt(px(8.0))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme.text_muted)
+                        .child("Manual · Run on demand"),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme.text_faint)
+                        .child("Local engine · approval required"),
+                ),
+        );
         if let Some(error) = &self.error {
             card = card.child(
                 div()
@@ -594,7 +730,10 @@ impl AutomationsPage {
                     )
                     .id("automation-create-submit")
                     .when(
-                        self.loading || self.harness.is_none() || self.projects.is_empty(),
+                        self.loading
+                            || self.harness.is_none()
+                            || self.projects.is_empty()
+                            || self.selected_targets.is_empty(),
                         |el| el.opacity(0.45),
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.save_new(cx))),
