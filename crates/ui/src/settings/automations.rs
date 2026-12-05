@@ -48,6 +48,10 @@ pub const AUTOMATION_TEMPLATES: [AutomationTemplate; 3] = [
     },
 ];
 
+fn automation_dropdown_height(item_count: usize) -> f32 {
+    (item_count.max(1) as f32 * 34.0).min(238.0)
+}
+
 pub fn automation_form_valid(name: &str, instructions: &str, targets: &[String]) -> bool {
     !name.trim().is_empty()
         && name.chars().count() <= komet_proto::automation::AUTOMATION_NAME_MAX_CHARS
@@ -239,8 +243,8 @@ fn run_summary(run: &AutomationRun) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        AUTOMATION_TEMPLATES, TriggerChoice, automation_form_valid, build_trigger, next_model_id,
-        select_automation_project,
+        AUTOMATION_TEMPLATES, TriggerChoice, automation_dropdown_height, automation_form_valid,
+        build_trigger, next_model_id, select_automation_project,
     };
 
     #[test]
@@ -287,6 +291,13 @@ mod tests {
         let mut selected = vec!["space-1".to_string()];
         select_automation_project(&mut selected, "space-2".into());
         assert_eq!(selected, ["space-2"]);
+    }
+
+    #[test]
+    fn automation_dropdown_height_caps_long_lists_and_handles_empty_lists() {
+        assert_eq!(automation_dropdown_height(0), 34.0);
+        assert_eq!(automation_dropdown_height(2), 68.0);
+        assert_eq!(automation_dropdown_height(100), 238.0);
     }
 
     #[test]
@@ -984,7 +995,7 @@ impl AutomationsPage {
         let mut project_menu = div()
             .id("automation-project-menu")
             .w(px(260.0))
-            .h(px((self.projects.len().max(1) as f32 * 34.0).min(238.0)))
+            .h(px(automation_dropdown_height(self.projects.len())))
             .overflow_y_scroll()
             .p(px(4.0))
             .flex()
@@ -1043,6 +1054,8 @@ impl AutomationsPage {
         let mut agent_menu = div()
             .id("automation-agent-menu")
             .w(px(220.0))
+            .h(px(automation_dropdown_height(self.harnesses.len())))
+            .overflow_y_scroll()
             .p(px(4.0))
             .flex()
             .flex_col()
@@ -1138,10 +1151,11 @@ impl AutomationsPage {
                                 .child(div().text_size(px(10.0)).text_color(theme.text_muted).child("▾")),
                         )
                         .when(self.project_menu_open, |trigger| {
-                            trigger.child(popover::anchored_menu_below(
+                            trigger.child(popover::anchored_menu_below_with_priority(
                                 "automation-project-dropdown",
                                 project_menu.into_any_element(),
                                 None,
+                                3,
                             ))
                         }),
                 )
@@ -1179,10 +1193,11 @@ impl AutomationsPage {
                                 .child(div().text_size(px(10.0)).text_color(theme.text_muted).child("▾")),
                         )
                         .when(self.agent_menu_open, |trigger| {
-                            trigger.child(popover::anchored_menu_below(
+                            trigger.child(popover::anchored_menu_below_with_priority(
                                 "automation-agent-dropdown",
                                 agent_menu.into_any_element(),
                                 None,
+                                3,
                             ))
                         }),
                 ),

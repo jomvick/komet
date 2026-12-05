@@ -435,7 +435,7 @@ pub fn anchored_menu_below_unfrosted(
     content: AnyElement,
     closing: Option<std::time::Instant>,
 ) -> AnyElement {
-    anchored_menu_below_gap_impl(id, content, closing, 6.0, false)
+    anchored_menu_below_gap_impl(id, content, closing, 6.0, false, 1)
 }
 
 /// [`anchored_menu_below`] with a caller-chosen trigger→card gap — the
@@ -447,7 +447,18 @@ pub fn anchored_menu_below_gap(
     closing: Option<std::time::Instant>,
     gap: f32,
 ) -> AnyElement {
-    anchored_menu_below_gap_impl(id, content, closing, gap, true)
+    anchored_menu_below_gap_impl(id, content, closing, gap, true, 1)
+}
+
+/// [`anchored_menu_below`] with an explicit deferred-layer priority, for
+/// menus opened from within a higher-priority modal.
+pub fn anchored_menu_below_with_priority(
+    id: impl Into<SharedString>,
+    content: AnyElement,
+    closing: Option<std::time::Instant>,
+    priority: usize,
+) -> AnyElement {
+    anchored_menu_below_gap_impl(id, content, closing, 6.0, true, priority)
 }
 
 fn anchored_menu_below_gap_impl(
@@ -456,6 +467,7 @@ fn anchored_menu_below_gap_impl(
     closing: Option<std::time::Instant>,
     gap: f32,
     frost_content: bool,
+    priority: usize,
 ) -> AnyElement {
     let exit = closing.map(exit_progress);
     let content = if frost_content {
@@ -479,7 +491,7 @@ fn anchored_menu_below_gap_impl(
                         div().occlude().pt(px(gap)).child(content),
                     )),
             )
-            .priority(1)
+            .priority(priority)
             .into_any_element(),
         )
         .into_any_element()
