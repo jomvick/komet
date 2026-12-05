@@ -48,17 +48,19 @@ pub const AUTOMATION_TEMPLATES: [AutomationTemplate; 3] = [
     },
 ];
 
-pub fn automation_project_rows_height(project_count: usize) -> f32 {
-    (project_count as f32 * 34.0).min(170.0)
-}
-
 pub fn automation_form_valid(name: &str, instructions: &str, targets: &[String]) -> bool {
     !name.trim().is_empty()
         && name.chars().count() <= komet_proto::automation::AUTOMATION_NAME_MAX_CHARS
         && !instructions.trim().is_empty()
         && instructions.chars().count()
             <= komet_proto::automation::AUTOMATION_INSTRUCTIONS_MAX_CHARS
-        && !targets.is_empty()
+        && targets.len() == 1
+        && !targets[0].trim().is_empty()
+}
+
+fn select_automation_project(selected: &mut Vec<String>, project_id: String) {
+    selected.clear();
+    selected.push(project_id);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -237,8 +239,8 @@ fn run_summary(run: &AutomationRun) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        AUTOMATION_TEMPLATES, TriggerChoice, automation_form_valid, automation_project_rows_height,
-        build_trigger, next_model_id,
+        AUTOMATION_TEMPLATES, TriggerChoice, automation_form_valid, build_trigger, next_model_id,
+        select_automation_project,
     };
 
     #[test]
@@ -272,10 +274,19 @@ mod tests {
     }
 
     #[test]
-    fn project_picker_height_tracks_content_and_caps_long_lists() {
-        assert_eq!(automation_project_rows_height(0), 0.0);
-        assert_eq!(automation_project_rows_height(1), 34.0);
-        assert_eq!(automation_project_rows_height(100), 170.0);
+    fn automation_form_rejects_multiple_targets() {
+        assert!(!automation_form_valid(
+            "Daily review",
+            "Review each project.",
+            &["space-1".into(), "space-2".into()]
+        ));
+    }
+
+    #[test]
+    fn project_selection_replaces_the_previous_project() {
+        let mut selected = vec!["space-1".to_string()];
+        select_automation_project(&mut selected, "space-2".into());
+        assert_eq!(selected, ["space-2"]);
     }
 
     #[test]
@@ -400,6 +411,8 @@ pub struct AutomationsPage {
     debounce_input: Entity<ComposerInput>,
     projects: Vec<Space>,
     selected_targets: Vec<String>,
+    project_menu_open: bool,
+    agent_menu_open: bool,
     harnesses: Vec<HarnessId>,
     harness: Option<HarnessId>,
     models: Vec<Model>,
@@ -437,6 +450,8 @@ impl AutomationsPage {
             debounce_input,
             projects: Vec::new(),
             selected_targets: Vec::new(),
+            project_menu_open: false,
+            agent_menu_open: false,
             harnesses: Vec::new(),
             harness: None,
             models: Vec::new(),
@@ -494,6 +509,7 @@ impl AutomationsPage {
             .iter()
             .filter(|target| target.environment_id == "local")
             .map(|target| target.space_id.clone())
+            .take(1)
             .collect();
         self.mode = automation.mode;
         match &automation.trigger {
@@ -540,6 +556,8 @@ impl AutomationsPage {
         self.instructions_input
             .update(cx, |input, cx| input.set_text("", cx));
         self.selected_targets.clear();
+        self.project_menu_open = false;
+        self.agent_menu_open = false;
         self.model = None;
         self.mode = AutomationMode::ReadOnly;
         self.trigger_choice = TriggerChoice::Manual;
@@ -566,9 +584,8 @@ impl AutomationsPage {
         let name = self.name_input.read(cx).text().trim().to_string();
         let instructions = self.instructions_input.read(cx).text().trim().to_string();
         if !automation_form_valid(&name, &instructions, &self.selected_targets) {
-            self.error = Some(
-                "Enter a name and instructions, then select at least one local project.".into(),
-            );
+            self.error =
+                Some("Enter a name and instructions, then choose one local project.".into());
             cx.notify();
             return;
         }
@@ -947,115 +964,229 @@ impl AutomationsPage {
                 div()
                     .mt(px(5.0))
                     .child(popover::dialog_field(name.into_any_element())),
-            )
-            .child(
-                div()
-                    .mt(px(10.0))
-                    .text_size(px(11.0))
-                    .text_color(theme.text_muted)
-                    .child("Projects on this device"),
             );
-        if self.projects.is_empty() {
-            card = card.child(
-                div()
-                    .mt(px(6.0))
-                    .text_size(px(12.0))
-                    .text_color(theme.text_faint)
-                    .child("No local projects are available."),
-            );
-        }
-        let mut project_rows = div()
-            .id("automation-project-list")
-            .h(px(automation_project_rows_height(self.projects.len())))
-            .overflow_y_scroll()
-            .flex()
-            .flex_col();
-        for space in &self.projects {
-            let selected = self.selected_targets.contains(&space.id);
-            let id = space.id.clone();
-            project_rows = project_rows.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "automation-project-{}",
-                        space.id
-                    )))
-                    .role(gpui::Role::Button)
-                    .mt(px(4.0))
-                    .cursor_pointer()
-                    .rounded(px(6.0))
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .bg(if selected {
-                        theme.accent.opacity(0.12)
-                    } else {
-                        theme.bg
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.selected_targets.iter().any(|target| target == &id) {
-                            this.selected_targets.retain(|target| target != &id);
-                        } else {
-                            this.selected_targets.push(id.clone());
-                        }
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(theme.text)
-                            .child(format!(
-                                "{}  {}",
-                                if selected { "✓" } else { "○" },
-                                space.display_name()
-                            )),
-                    ),
-            );
-        }
-        card = card.child(project_rows);
         let harness_name = self
             .harness
             .map(|harness| harness.display_name())
             .unwrap_or("No agent available");
-        card = card
-            .child(
+        let selected_project_name = self
+            .selected_targets
+            .first()
+            .and_then(|selected| self.projects.iter().find(|space| &space.id == selected))
+            .map(|space| space.display_name().to_string())
+            .unwrap_or_else(|| {
+                if self.selected_targets.is_empty() {
+                    "Choose a project".to_string()
+                } else {
+                    "Project unavailable".to_string()
+                }
+            });
+        let mut project_menu = div()
+            .id("automation-project-menu")
+            .w(px(260.0))
+            .h(px((self.projects.len().max(1) as f32 * 34.0).min(238.0)))
+            .overflow_y_scroll()
+            .p(px(4.0))
+            .flex()
+            .flex_col()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.project_menu_open = false;
+                cx.notify();
+            }));
+        if self.projects.is_empty() {
+            project_menu = project_menu.child(
                 div()
-                    .mt(px(10.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(theme.text_muted)
-                            .child("Agent"),
-                    )
-                    .child(
-                        div()
-                            .id("automation-agent-cycle")
-                            .role(gpui::Role::Button)
-                            .cursor_pointer()
-                            .rounded(px(6.0))
-                            .bg(theme.surface)
-                            .px(px(8.0))
-                            .py(px(5.0))
-                            .text_size(px(12.0))
-                            .text_color(theme.text)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if !this.harnesses.is_empty() {
-                                    let next = this
-                                        .harnesses
-                                        .iter()
-                                        .position(|h| Some(*h) == this.harness)
-                                        .map(|index| (index + 1) % this.harnesses.len())
-                                        .unwrap_or(0);
-                                    this.harness = Some(this.harnesses[next]);
-                                    this.model = None;
-                                    this.load_models(cx);
-                                }
-                                cx.notify();
-                            }))
-                            .child(format!("{harness_name}  ▾")),
-                    ),
-            )
+                    .px(px(10.0))
+                    .py(px(9.0))
+                    .text_size(px(12.0))
+                    .text_color(theme.text_muted)
+                    .child("No local projects are available."),
+            );
+        }
+        for space in &self.projects {
+            let id = space.id.clone();
+            let selected = self.selected_targets.first() == Some(&space.id);
+            project_menu = project_menu.child(
+                popover::menu_row(
+                    &theme,
+                    selected,
+                    format!("automation-project-option-{}", space.id),
+                    cx.entity_id(),
+                )
+                .id(SharedString::from(format!(
+                    "automation-project-option-{}",
+                    space.id
+                )))
+                .role(gpui::Role::Button)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    select_automation_project(&mut this.selected_targets, id.clone());
+                    this.project_menu_open = false;
+                    cx.notify();
+                }))
+                .child(
+                    crate::icons::icon(crate::icons::FOLDER)
+                        .size(px(14.0))
+                        .text_color(theme.text_muted),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(SharedString::from(space.display_name().to_string())),
+                )
+                .when(selected, |row| {
+                    row.child(div().text_color(theme.accent).child("✓"))
+                }),
+            );
+        }
+        let mut agent_menu = div()
+            .id("automation-agent-menu")
+            .w(px(220.0))
+            .p(px(4.0))
+            .flex()
+            .flex_col()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.agent_menu_open = false;
+                cx.notify();
+            }));
+        for harness in &self.harnesses {
+            let selected = self.harness == Some(*harness);
+            let harness_id = *harness;
+            agent_menu = agent_menu.child(
+                popover::menu_row(
+                    &theme,
+                    selected,
+                    format!("automation-agent-option-{harness:?}"),
+                    cx.entity_id(),
+                )
+                .id(SharedString::from(format!(
+                    "automation-agent-option-{harness:?}"
+                )))
+                .role(gpui::Role::Button)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.harness = Some(harness_id);
+                    this.model = None;
+                    this.agent_menu_open = false;
+                    this.load_models(cx);
+                    cx.notify();
+                }))
+                .child(
+                    crate::icons::icon(crate::pickers::harness_brand_icon(*harness).0)
+                        .size(px(15.0))
+                        .text_color(theme.text_muted),
+                )
+                .child(div().flex_1().child(harness.display_name()))
+                .when(selected, |row| {
+                    row.child(div().text_color(theme.accent).child("✓"))
+                }),
+            );
+        }
+        if self.harnesses.is_empty() {
+            agent_menu = agent_menu.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(9.0))
+                    .text_size(px(12.0))
+                    .text_color(theme.text_muted)
+                    .child("No enabled agents are available."),
+            );
+        }
+        card = card.child(
+            div()
+                .mt(px(12.0))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .id("automation-project-select")
+                                .aria_label("Select one local project")
+                                .role(gpui::Role::Button)
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(7.0))
+                                .cursor_pointer()
+                                .rounded(px(8.0))
+                                .border_1()
+                                .border_color(theme.border)
+                                .bg(theme.input_bg)
+                                .px(px(10.0))
+                                .py(px(8.0))
+                                .text_size(px(12.5))
+                                .text_color(if self.selected_targets.is_empty() { theme.text_muted } else { theme.text })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.agent_menu_open = false;
+                                    this.project_menu_open = !this.project_menu_open;
+                                    cx.notify();
+                                }))
+                                .child(crate::icons::icon(crate::icons::FOLDER).size(px(14.0)).text_color(theme.text_muted))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .child(SharedString::from(selected_project_name.clone())),
+                                )
+                                .child(div().text_size(px(10.0)).text_color(theme.text_muted).child("▾")),
+                        )
+                        .when(self.project_menu_open, |trigger| {
+                            trigger.child(popover::anchored_menu_below(
+                                "automation-project-dropdown",
+                                project_menu.into_any_element(),
+                                None,
+                            ))
+                        }),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .id("automation-agent-select")
+                                .aria_label("Select agent")
+                                .role(gpui::Role::Button)
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(7.0))
+                                .cursor_pointer()
+                                .rounded(px(8.0))
+                                .border_1()
+                                .border_color(theme.border)
+                                .bg(theme.input_bg)
+                                .px(px(10.0))
+                                .py(px(8.0))
+                                .text_size(px(12.5))
+                                .text_color(theme.text)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.project_menu_open = false;
+                                    this.agent_menu_open = !this.agent_menu_open;
+                                    cx.notify();
+                                }))
+                                .child(crate::icons::icon(crate::pickers::harness_brand_icon(self.harness.unwrap_or(HarnessId::Mock)).0).size(px(15.0)).text_color(theme.text_muted))
+                                .child(div().flex_1().min_w_0().truncate().child(harness_name))
+                                .child(div().text_size(px(10.0)).text_color(theme.text_muted).child("▾")),
+                        )
+                        .when(self.agent_menu_open, |trigger| {
+                            trigger.child(popover::anchored_menu_below(
+                                "automation-agent-dropdown",
+                                agent_menu.into_any_element(),
+                                None,
+                            ))
+                        }),
+                ),
+        )
             .child(
                 div()
                     .mt(px(10.0))
@@ -1159,7 +1290,7 @@ impl AutomationsPage {
                             .border_1()
                             .border_color(theme.border)
                             .p(px(10.0))
-                            .h(px(115.0))
+                            .h(px(170.0))
                             .child(instructions.into_any_element()),
                     ),
             )
@@ -1350,7 +1481,10 @@ impl AutomationsPage {
                     )
                     .id("automation-create-submit")
                     .when(
-                        self.loading || self.harness.is_none() || self.projects.is_empty(),
+                        self.loading
+                            || self.harness.is_none()
+                            || self.projects.is_empty()
+                            || self.selected_targets.len() != 1,
                         |el| el.opacity(0.45),
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.save_new(cx))),
