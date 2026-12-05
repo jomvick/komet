@@ -19,6 +19,276 @@ fn assemble(dir: &std::path::Path) -> EngineCore {
 }
 
 #[tokio::test]
+async fn save_automation_requires_every_target_to_be_routable_by_owner_engine() {
+    let dirs = tempfile::tempdir().expect("tempdir");
+    let core = assemble(&dirs.path().join("engine"));
+    let project_dir = dirs.path().join("project");
+    std::fs::create_dir_all(&project_dir).expect("project dir");
+    core.workspace
+        .create_space(
+            "space-1",
+            &core.device_id,
+            project_dir.to_str().unwrap(),
+            Some("Project One".into()),
+            false,
+        )
+        .expect("register project");
+    core.workspace
+        .create_space(
+            "space-remote",
+            "different-device",
+            project_dir.to_str().unwrap(),
+            Some("Remote Project".into()),
+            false,
+        )
+        .expect("register remote project");
+    let rpc = memory_client(core.rpc_service());
+    let definition = |space_id: &str, environment_id: &str| Automation {
+        id: "routing-validation".into(),
+        version: 1,
+        name: "Review".into(),
+        instructions: "Review the project.".into(),
+        owner_environment_id: "local".into(),
+        harness: HarnessId::Mock,
+        model: None,
+        targets: vec![AutomationTarget {
+            environment_id: environment_id.into(),
+            space_id: space_id.into(),
+        }],
+        trigger: AutomationTrigger::Manual,
+        enabled: true,
+        mode: AutomationMode::ReadOnly,
+        schedule_start_at: None,
+    };
+
+    for (automation, reason) in [
+        (definition("space-missing", "local"), "space-missing"),
+        (
+            definition("space-1", "unreachable-environment"),
+            "environment",
+        ),
+        (definition("space-remote", "local"), "different-device"),
+    ] {
+        let result: Result<Automation, _> = rpc
+            .call_as(
+                methods::SAVE_AUTOMATION,
+                serde_json::json!({ "automation": automation }),
+            )
+            .await;
+        let error = result.expect_err("unroutable target must be rejected at save");
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+
+    let saved: Automation = rpc
+        .call_as(
+            methods::SAVE_AUTOMATION,
+            serde_json::json!({ "automation": definition("space-1", "local") }),
+        )
+        .await
+        .expect("reachable local target is accepted");
+    assert_eq!(saved.targets[0].space_id, "space-1");
+    assert_eq!(core.automations.automations().len(), 1);
+}
+
+#[tokio::test]
+async fn removed_target_fails_independently_without_path_fallback() {
+    let dirs = tempfile::tempdir().expect("tempdir");
+    let core = assemble(&dirs.path().join("engine"));
+    for space_id in ["space-1", "space-2"] {
+        let project_dir = dirs.path().join(space_id);
+        std::fs::create_dir_all(&project_dir).expect("project dir");
+        core.workspace
+            .create_space(
+                space_id,
+                &core.device_id,
+                project_dir.to_str().unwrap(),
+                Some(space_id.into()),
+                false,
+            )
+            .expect("register project");
+    }
+    let rpc = memory_client(core.rpc_service());
+    let automation = Automation {
+        id: "two-targets".into(),
+        version: 1,
+        name: "Two targets".into(),
+        instructions: "Review both projects.".into(),
+        owner_environment_id: "local".into(),
+        harness: HarnessId::Mock,
+        model: None,
+        targets: ["space-1", "space-2"]
+            .into_iter()
+            .map(|space_id| AutomationTarget {
+                environment_id: "local".into(),
+                space_id: space_id.into(),
+            })
+            .collect(),
+        trigger: AutomationTrigger::Manual,
+        enabled: true,
+        mode: AutomationMode::ReadOnly,
+        schedule_start_at: None,
+    };
+    let saved: Automation = rpc
+        .call_as(
+            methods::SAVE_AUTOMATION,
+            serde_json::json!({ "automation": automation }),
+        )
+        .await
+        .expect("both targets are initially routable");
+    let source_id = "manual:target-deleted";
+    let run = match core
+        .automations
+        .request_run(&saved.id, source_id)
+        .expect("record run")
+    {
+        komet_engine::RunRequestOutcome::Recorded(run) => run,
+        _ => panic!("run should be new"),
+    };
+    let removed = core
+        .workspace
+        .delete_space("space-2")
+        .expect("remove the second target");
+    drop(removed);
+
+    let result: Result<AutomationRun, _> = rpc
+        .call_as(
+            methods::DISPATCH_AUTOMATION_TARGET,
+            serde_json::json!({
+                "automationId": saved.id,
+                "sourceId": source_id,
+                "target": { "environmentId": "local", "spaceId": "space-2" }
+            }),
+        )
+        .await;
+    assert!(
+        result.is_err(),
+        "deleted target must not route by stale path"
+    );
+    let updated = core.automations.run(&run.id).expect("updated run");
+    assert_eq!(updated.targets.len(), 2);
+    assert_eq!(
+        updated.targets[0].status,
+        AutomationTargetRunStatus::Scheduled
+    );
+    assert_eq!(updated.targets[1].status, AutomationTargetRunStatus::Failed);
+    assert!(updated.targets[1].chat_id.is_none());
+
+    drop(rpc);
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn run_now_keeps_routable_sibling_when_another_target_is_removed() {
+    let dirs = tempfile::tempdir().expect("tempdir");
+    let registry = Arc::new(HarnessRegistry::new());
+    registry.register(Arc::new(komet_harness::mock::MockHarness {
+        script: vec![AgentEvent::Done {
+            status: DoneStatus::Completed,
+            result: None,
+            error: None,
+            session_id: None,
+            reason: None,
+        }],
+    }));
+    let core = EngineCore::assemble(&dirs.path().join("engine"), registry, HarnessId::Mock, None)
+        .expect("engine assembles");
+    for space_id in ["space-1", "space-2"] {
+        let project_dir = dirs.path().join(space_id);
+        std::fs::create_dir_all(&project_dir).expect("project dir");
+        core.workspace
+            .create_space(
+                space_id,
+                &core.device_id,
+                project_dir.to_str().unwrap(),
+                Some(space_id.into()),
+                false,
+            )
+            .expect("register project");
+    }
+    let rpc = memory_client(core.rpc_service());
+    let automation = Automation {
+        id: "partial-routing".into(),
+        version: 1,
+        name: "Review projects".into(),
+        instructions: "Review each project.".into(),
+        owner_environment_id: "local".into(),
+        harness: HarnessId::Mock,
+        model: None,
+        targets: ["space-1", "space-2"]
+            .into_iter()
+            .map(|space_id| AutomationTarget {
+                environment_id: "local".into(),
+                space_id: space_id.into(),
+            })
+            .collect(),
+        trigger: AutomationTrigger::Manual,
+        enabled: true,
+        mode: AutomationMode::ReadOnly,
+        schedule_start_at: None,
+    };
+    let _: Automation = rpc
+        .call_as(
+            methods::SAVE_AUTOMATION,
+            serde_json::json!({ "automation": automation }),
+        )
+        .await
+        .expect("save both reachable targets");
+    drop(
+        core.workspace
+            .delete_space("space-2")
+            .expect("remove second target"),
+    );
+
+    let run: AutomationRun = rpc
+        .call_as(
+            methods::RUN_AUTOMATION_NOW,
+            serde_json::json!({ "id": "partial-routing", "sourceId": "manual:partial" }),
+        )
+        .await
+        .expect("one target failure must not fail the run-now request");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let updated = core.automations.run(&run.id).expect("run still exists");
+            if updated
+                .targets
+                .iter()
+                .any(|target| target.status == AutomationTargetRunStatus::Succeeded)
+            {
+                break updated;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("routable target finishes");
+    let final_run = core.automations.run(&run.id).expect("final run");
+    assert_eq!(final_run.targets.len(), 2);
+    let good = final_run
+        .targets
+        .iter()
+        .find(|target| target.target.space_id == "space-1")
+        .unwrap();
+    let removed = final_run
+        .targets
+        .iter()
+        .find(|target| target.target.space_id == "space-2")
+        .unwrap();
+    assert_eq!(good.status, AutomationTargetRunStatus::Succeeded);
+    assert!(
+        good.chat_id.is_some(),
+        "successful target links its session"
+    );
+    assert_eq!(removed.status, AutomationTargetRunStatus::Failed);
+    assert!(
+        removed.chat_id.is_none(),
+        "stale path must not create a session"
+    );
+
+    drop(rpc);
+    core.shutdown().await;
+}
+
+#[tokio::test]
 async fn automations_are_durable_and_run_requests_are_idempotent() {
     let dirs = tempfile::tempdir().expect("tempdir");
     let core = assemble(&dirs.path().join("engine"));
