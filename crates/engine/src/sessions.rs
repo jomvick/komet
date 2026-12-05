@@ -645,6 +645,12 @@ struct Inner {
     /// dispatch or accepted steer) — the diff sync snapshots the checkout tree
     /// for the Changes pane's "Latest turn" scope. Absent in bare tests.
     turn_listener: OnceLock<TurnListener>,
+    /// Fired after a completed Done frame has been appended to the local journal.
+    /// The sequence is the durable idempotency key; origin is explicit run provenance.
+    session_completed_listener: OnceLock<SessionCompletedListener>,
+    /// Automation origin for the current unattended run in a chat. Transient
+    /// provenance set before dispatch and removed when the run emits Done.
+    automation_origins: Mutex<HashMap<String, String>>,
     /// D4 — permission-bridge hang guard: a runtime permission request left
     /// unanswered this long is auto-DENIED (Deny also interrupts the run) and
     /// its doc part resolved. `None` disables the guard entirely.
@@ -666,6 +672,9 @@ struct Inner {
 
 /// Turn-start hook: called with `(chat_id, cwd)`.
 pub type TurnListener = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
+/// Completion hook: called with `(chat_id, journal_sequence, origin automation)` after durable append.
+pub type SessionCompletedListener = Arc<dyn Fn(&str, u64, Option<String>) + Send + Sync>;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -707,6 +716,8 @@ impl SessionsEngine {
                 usage_store: OnceLock::new(),
                 titles: OnceLock::new(),
                 turn_listener: OnceLock::new(),
+                session_completed_listener: OnceLock::new(),
+                automation_origins: Mutex::new(HashMap::new()),
                 permission_timeout: Mutex::new(Some(std::time::Duration::from_secs(10 * 60))),
                 compaction_summary_in_doc: AtomicBool::new(matches!(
                     std::env::var("KOMET_COMPACTION_SUMMARY_IN_DOC")
@@ -840,6 +851,21 @@ impl SessionsEngine {
     /// Wire the turn-start listener (called once at engine assembly).
     pub fn set_turn_listener(&self, listener: TurnListener) {
         let _ = self.inner.turn_listener.set(listener);
+    }
+
+    /// Wire the local automation completion hook (once per engine graph).
+    pub fn set_session_completed_listener(&self, listener: SessionCompletedListener) {
+        let _ = self.inner.session_completed_listener.set(listener);
+    }
+
+    /// Tag the next run in this chat with its automation origin before queueing it.
+    pub fn set_automation_origin(&self, chat_id: &str, automation_id: &str) {
+        lock(&self.inner.automation_origins).insert(chat_id.to_string(), automation_id.to_string());
+    }
+
+    /// Clear provenance when an unattended command could not be queued.
+    pub(crate) fn clear_automation_origin(&self, chat_id: &str) {
+        lock(&self.inner.automation_origins).remove(chat_id);
     }
 
     fn note_turn_start(&self, chat_id: &str, cwd: &str) {
@@ -3858,7 +3884,22 @@ async fn drive_run(
         let feed_hits = touched_feeds(&event);
         inner.subagent_feeds.record(&chat_id, &feed_hits, now_ms());
 
-        inner.publish(&chat_id, &event);
+        let journal_sequence = inner.publish(&chat_id, &event);
+        if matches!(&event, AgentEvent::Done { .. }) {
+            let origin = lock(&inner.automation_origins).remove(&chat_id);
+            if journal_sequence > 0
+                && matches!(
+                    &event,
+                    AgentEvent::Done {
+                        status: DoneStatus::Completed,
+                        ..
+                    }
+                )
+                && let Some(listener) = inner.session_completed_listener.get()
+            {
+                listener(&chat_id, journal_sequence, origin);
+            }
+        }
 
         // Then the trailer's phase: a viewer that receives this frame sees the
         // phase the event it just folded put the run in. Broadcast-only — see
