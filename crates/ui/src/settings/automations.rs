@@ -1,11 +1,13 @@
 //! Local-engine Automations: create manual automations and dispatch runs to local projects.
 
-use gpui::{Context, Entity, Render, SharedString, Task, Window, div, prelude::*, px};
+use gpui::{
+    Context, Entity, EventEmitter, Render, SharedString, Task, Window, div, prelude::*, px,
+};
 use komet_proto::automation::{
     Automation, AutomationMode, AutomationRun, AutomationRunStatus, AutomationTarget,
     AutomationTrigger,
 };
-use komet_proto::{HarnessId, Space};
+use komet_proto::{HarnessId, Model, Space};
 use komet_rpc::methods;
 
 use crate::composer::ComposerInput;
@@ -19,6 +21,10 @@ pub struct AutomationTemplate {
     pub name: &'static str,
     pub description: &'static str,
     pub instructions: &'static str,
+}
+
+pub enum AutomationsEvent {
+    OpenSession(String),
 }
 
 pub const AUTOMATION_TEMPLATES: [AutomationTemplate; 3] = [
@@ -127,6 +133,21 @@ fn cadence_label(cadence: komet_proto::automation::RecurrenceCadence) -> &'stati
     }
 }
 
+fn next_model_id(models: &[Model], current: Option<&str>) -> Option<String> {
+    if models.is_empty() {
+        return None;
+    }
+    let current_index = current
+        .and_then(|selected| models.iter().position(|model| model.id == selected))
+        .map(|index| index + 1)
+        .unwrap_or(0);
+    let next_index = (current_index + 1) % (models.len() + 1);
+    next_index
+        .checked_sub(1)
+        .and_then(|index| models.get(index))
+        .map(|model| model.id.clone())
+}
+
 fn trigger_summary(trigger: &AutomationTrigger) -> String {
     match trigger {
         AutomationTrigger::Manual => "Manual · on demand".into(),
@@ -169,6 +190,22 @@ fn mode_description(mode: AutomationMode) -> &'static str {
     }
 }
 
+fn target_status_label(status: komet_proto::automation::AutomationTargetRunStatus) -> &'static str {
+    use komet_proto::automation::AutomationTargetRunStatus as Status;
+    match status {
+        Status::Scheduled => "Queued",
+        Status::Running => "Running",
+        Status::Waiting => "Waiting for environment",
+        Status::NeedsAttention => "Needs your input",
+        Status::Succeeded => "Succeeded",
+        Status::Failed => "Failed",
+        Status::Interrupted => "Interrupted",
+        Status::Missed => "Missed",
+        Status::Unavailable => "Unavailable",
+        Status::Cancelled => "Cancelled",
+    }
+}
+
 pub fn run_status_label(status: AutomationRunStatus) -> &'static str {
     match status {
         AutomationRunStatus::Scheduled => "Queued",
@@ -201,7 +238,7 @@ fn run_summary(run: &AutomationRun) -> String {
 mod tests {
     use super::{
         AUTOMATION_TEMPLATES, TriggerChoice, automation_form_valid, automation_project_rows_height,
-        build_trigger,
+        build_trigger, next_model_id,
     };
 
     #[test]
@@ -214,6 +251,24 @@ mod tests {
             "Vérifie les tâches.",
             &["space".into()]
         ));
+    }
+
+    #[test]
+    fn model_cycle_includes_default_and_returns_to_it() {
+        let models = ["model-a", "model-b"].map(|id| komet_proto::Model {
+            id: id.into(),
+            label: id.into(),
+            description: None,
+            reasoning_levels: Vec::new(),
+            options: Vec::new(),
+        });
+        assert_eq!(next_model_id(&models, None), Some("model-a".into()));
+        assert_eq!(
+            next_model_id(&models, Some("model-a")),
+            Some("model-b".into())
+        );
+        assert_eq!(next_model_id(&models, Some("model-b")), None);
+        assert_eq!(next_model_id(&[], None), None);
     }
 
     #[test]
@@ -347,13 +402,18 @@ pub struct AutomationsPage {
     selected_targets: Vec<String>,
     harnesses: Vec<HarnessId>,
     harness: Option<HarnessId>,
+    models: Vec<Model>,
+    model: Option<String>,
     form_open: bool,
     mode: AutomationMode,
     trigger_choice: TriggerChoice,
     cadence: komet_proto::automation::RecurrenceCadence,
     editing_id: Option<String>,
     runs_watch: Option<Task<()>>,
+    selected_automation: Option<String>,
 }
+
+impl EventEmitter<AutomationsEvent> for AutomationsPage {}
 
 impl AutomationsPage {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
@@ -379,12 +439,15 @@ impl AutomationsPage {
             selected_targets: Vec::new(),
             harnesses: Vec::new(),
             harness: None,
+            models: Vec::new(),
+            model: None,
             form_open: false,
             mode: AutomationMode::ReadOnly,
             trigger_choice: TriggerChoice::Manual,
             cadence: komet_proto::automation::RecurrenceCadence::EveryHours(24),
             editing_id: None,
             runs_watch: None,
+            selected_automation: None,
         }
     }
 
@@ -423,6 +486,9 @@ impl AutomationsPage {
         self.instructions_input.update(cx, |input, cx| {
             input.set_text(automation.instructions.clone(), cx)
         });
+        self.harness = Some(automation.harness);
+        self.model = automation.model.clone();
+        self.load_models(cx);
         self.selected_targets = automation
             .targets
             .iter()
@@ -474,6 +540,7 @@ impl AutomationsPage {
         self.instructions_input
             .update(cx, |input, cx| input.set_text("", cx));
         self.selected_targets.clear();
+        self.model = None;
         self.mode = AutomationMode::ReadOnly;
         self.trigger_choice = TriggerChoice::Manual;
         self.editing_id = None;
@@ -511,6 +578,16 @@ impl AutomationsPage {
             cx.notify();
             return;
         };
+        if let Some(model) = self.model.as_ref()
+            && !self.models.iter().any(|available| &available.id == model)
+        {
+            self.error = Some(
+                "The selected model is no longer available. Choose another model or Default."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
         let trigger = match build_trigger(
             self.trigger_choice,
             self.once_input.read(cx).text(),
@@ -544,7 +621,7 @@ impl AutomationsPage {
             instructions,
             owner_environment_id: "local".to_string(),
             harness,
-            model: None,
+            model: self.model.clone(),
             targets: self
                 .selected_targets
                 .iter()
@@ -679,6 +756,36 @@ impl AutomationsPage {
         cx.notify();
     }
 
+    fn load_models(&mut self, cx: &mut Context<Self>) {
+        let (Some(harness), Some(engine)) =
+            (self.harness, self.state.read(cx).local_engine().cloned())
+        else {
+            self.models.clear();
+            return;
+        };
+        self.models.clear();
+        let selected_model = self.model.clone();
+        cx.spawn(async move |this, cx| {
+            let models: Result<Vec<Model>, _> = engine
+                .client()
+                .call_as(
+                    methods::LIST_MODELS,
+                    serde_json::json!({ "harness": harness }),
+                )
+                .await;
+            let _ = this.update(cx, |page, cx| {
+                if page.harness == Some(harness)
+                    && let Ok(models) = models
+                {
+                    page.models = models;
+                    page.model = selected_model;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn load(&mut self, cx: &mut Context<Self>) {
         let Some(engine) = self.state.read(cx).local_engine().cloned() else {
             self.error = Some("The local engine is not available.".into());
@@ -743,9 +850,13 @@ impl AutomationsPage {
                                 (installed && enabled).then_some(id)
                             })
                             .collect();
-                        if page.harness.is_none() {
+                        if page
+                            .harness
+                            .is_none_or(|harness| !page.harnesses.contains(&harness))
+                        {
                             page.harness = page.harnesses.first().copied();
                         }
+                        page.load_models(cx);
                     }
                     Err(err) => {
                         page.error = Some(format!("Could not load automations: {err}").into())
@@ -937,10 +1048,59 @@ impl AutomationsPage {
                                         .map(|index| (index + 1) % this.harnesses.len())
                                         .unwrap_or(0);
                                     this.harness = Some(this.harnesses[next]);
+                                    this.model = None;
+                                    this.load_models(cx);
                                 }
                                 cx.notify();
                             }))
                             .child(format!("{harness_name}  ▾")),
+                    ),
+            )
+            .child(
+                div()
+                    .mt(px(10.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_muted)
+                            .child("Model"),
+                    )
+                    .child(
+                        div()
+                            .id("automation-model-cycle")
+                            .role(gpui::Role::Button)
+                            .cursor_pointer()
+                            .rounded(px(6.0))
+                            .bg(theme.surface)
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .text_size(px(12.0))
+                            .text_color(theme.text)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.model = next_model_id(
+                                    &this.models,
+                                    this.model.as_deref(),
+                                );
+                                cx.notify();
+                            }))
+                            .child({
+                                let label = self
+                                    .model
+                                    .as_ref()
+                                    .and_then(|id| self.models.iter().find(|item| &item.id == id))
+                                    .map(|model| model.label.as_str())
+                                    .unwrap_or_else(|| {
+                                        if self.model.is_some() {
+                                            "Unavailable model"
+                                        } else {
+                                            "Default model"
+                                        }
+                                    });
+                                format!("{label}  ▾")
+                            }),
                     ),
             )
             .child(
@@ -1311,6 +1471,7 @@ impl Render for AutomationsPage {
                     .unwrap_or_else(|| "Not run yet".into());
                 let automation_id = automation.id.clone();
                 let enabled_next = !automation.enabled;
+                let show_history = self.selected_automation.as_deref() == Some(&automation.id);
                 root = root.child(
                     div()
                         .w_full()
@@ -1441,9 +1602,119 @@ impl Render for AutomationsPage {
                                         } else {
                                             "Resume"
                                         }),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "automation-history-toggle-{}",
+                                            automation.id
+                                        )))
+                                        .cursor_pointer()
+                                        .px(px(8.0))
+                                        .py(px(6.0))
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_muted)
+                                        .on_click(cx.listener({
+                                            let id = automation.id.clone();
+                                            move |this, _, _, cx| {
+                                                this.selected_automation =
+                                                    if this.selected_automation.as_deref()
+                                                        == Some(&id)
+                                                    {
+                                                        None
+                                                    } else {
+                                                        Some(id.clone())
+                                                    };
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child(if show_history {
+                                            "Hide history"
+                                        } else {
+                                            "History"
+                                        }),
                                 ),
                         ),
                 );
+                if show_history {
+                    let history = self
+                        .runs
+                        .iter()
+                        .filter(|run| run.automation_id == automation.id)
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    if history.is_empty() {
+                        root = root.child(
+                            div()
+                                .mx_auto()
+                                .max_w(px(860.0))
+                                .px(px(28.0))
+                                .text_size(px(11.0))
+                                .text_color(theme.text_faint)
+                                .child("No runs yet."),
+                        );
+                    }
+                    for run in history {
+                        let mut run_row = div()
+                            .w_full()
+                            .max_w(px(860.0))
+                            .mx_auto()
+                            .px(px(28.0))
+                            .child(
+                                div()
+                                    .rounded(px(8.0))
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .bg(theme.surface.opacity(0.45))
+                                    .p(px(12.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme.text)
+                                            .child(format!(
+                                                "{} · {}",
+                                                run.started_at.format("%Y-%m-%d %H:%M UTC"),
+                                                run_status_label(run.status)
+                                            )),
+                                    ),
+                            );
+                        for target in run.targets {
+                            let mut target_row = div()
+                                .mt(px(7.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .text_size(px(11.0))
+                                .text_color(theme.text_muted)
+                                .child(format!(
+                                    "{} · {}",
+                                    target.target.space_id,
+                                    target_status_label(target.status)
+                                ));
+                            if let Some(detail) = target.detail {
+                                target_row = target_row.child(format!(" · {detail}"));
+                            }
+                            if let Some(chat_id) = target.chat_id {
+                                target_row = target_row.child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "automation-open-session-{}-{}",
+                                            run.id, chat_id
+                                        )))
+                                        .cursor_pointer()
+                                        .text_color(theme.accent)
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            cx.emit(AutomationsEvent::OpenSession(chat_id.clone()));
+                                        }))
+                                        .child("Open session"),
+                                );
+                            }
+                            run_row = run_row.child(target_row);
+                        }
+                        root = root.child(run_row);
+                    }
+                }
             }
         }
 
