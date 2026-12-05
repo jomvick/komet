@@ -2,15 +2,61 @@
 
 use std::sync::Arc;
 
+use async_trait::async_trait;
+use futures::{StreamExt, stream::BoxStream};
 use komet_engine::{EngineCore, HarnessRegistry};
+use komet_harness::{Harness, HarnessError, RunControls};
 use komet_proto::{
-    AgentEvent, DoneStatus, HarnessId, RunRequest, SandboxLevel,
+    AgentEvent, DoneStatus, HarnessId, Model, ReasoningLevel, RunRequest, SandboxLevel,
+    SteeringMode,
     automation::{
         Automation, AutomationEventKind, AutomationMode, AutomationRun, AutomationRunStatus,
         AutomationTarget, AutomationTargetRunStatus, AutomationTrigger,
     },
 };
 use komet_rpc::{memory_client, methods};
+
+struct InterruptOnlyHarness;
+
+#[async_trait]
+impl Harness for InterruptOnlyHarness {
+    fn id(&self) -> HarnessId {
+        HarnessId::Mock
+    }
+    fn display_name(&self) -> &str {
+        "Interrupt-only test harness"
+    }
+    fn supports_steering(&self) -> bool {
+        false
+    }
+    fn steering_mode(&self) -> SteeringMode {
+        SteeringMode::TurnBoundary
+    }
+    fn reasoning_levels(&self) -> &[ReasoningLevel] {
+        &[]
+    }
+    async fn models(&self) -> Result<Vec<Model>, HarnessError> {
+        Ok(Vec::new())
+    }
+    async fn run(
+        &self,
+        _request: RunRequest,
+        controls: RunControls,
+    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+        let interrupt = controls.interrupt;
+        Ok(futures::stream::once(async move {
+            interrupt.cancelled().await;
+            Ok(AgentEvent::Done {
+                status: DoneStatus::Interrupted,
+                result: None,
+                error: None,
+                session_id: None,
+                reason: None,
+            })
+        })
+        .boxed())
+    }
+}
 
 fn assemble(dir: &std::path::Path) -> EngineCore {
     std::fs::create_dir_all(dir).expect("create data dir");
@@ -286,6 +332,235 @@ async fn run_now_keeps_routable_sibling_when_another_target_is_removed() {
 
     drop(rpc);
     core.shutdown().await;
+}
+
+#[tokio::test]
+async fn interrupting_linked_automation_session_releases_the_graceful_drain_guard() {
+    let dirs = tempfile::tempdir().expect("tempdir");
+    let engine_dir = dirs.path().join("engine");
+    let registry = HarnessRegistry::new();
+    registry.register(Arc::new(InterruptOnlyHarness));
+    let core = EngineCore::assemble(&engine_dir, Arc::new(registry), HarnessId::Mock, None)
+        .expect("engine assembles");
+    let project_dir = dirs.path().join("project");
+    std::fs::create_dir_all(&project_dir).expect("project dir");
+    core.workspace
+        .create_space(
+            "space-interrupt",
+            &core.device_id,
+            project_dir.to_str().unwrap(),
+            Some("Interrupt project".into()),
+            false,
+        )
+        .expect("register project");
+    let automation = Automation {
+        id: "interrupt-drain".into(),
+        version: 1,
+        name: "Interrupt drain test".into(),
+        instructions: "Wait until interrupted.".into(),
+        owner_environment_id: "local".into(),
+        harness: HarnessId::Mock,
+        model: None,
+        targets: vec![AutomationTarget {
+            environment_id: "local".into(),
+            space_id: "space-interrupt".into(),
+        }],
+        trigger: AutomationTrigger::Manual,
+        enabled: true,
+        mode: AutomationMode::ReadOnly,
+        schedule_start_at: None,
+    };
+    core.automations
+        .upsert(automation)
+        .expect("save definition");
+    let rpc = memory_client(core.rpc_service());
+    let run: AutomationRun = rpc
+        .call_as(
+            methods::RUN_AUTOMATION_NOW,
+            serde_json::json!({ "id": "interrupt-drain", "sourceId": "manual:interrupt-drain" }),
+        )
+        .await
+        .expect("start run");
+    let chat_id = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some(target) = core
+                .automations
+                .run(&run.id)
+                .and_then(|run| run.targets.into_iter().next())
+                && target.status == AutomationTargetRunStatus::Running
+                && let Some(chat_id) = target.chat_id
+            {
+                break chat_id;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("automation session starts");
+    let mut drain = {
+        let automations = core.automations.clone();
+        tokio::spawn(async move { automations.wait_for_idle().await })
+    };
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(25), &mut drain)
+            .await
+            .is_err(),
+        "graceful drain waits while a target is active"
+    );
+    assert!(
+        core.sessions
+            .interrupt(&chat_id)
+            .await
+            .expect("interrupt session")
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(2), &mut drain)
+        .await
+        .expect("interrupted target releases the graceful drain guard")
+        .expect("drain task joins");
+    let interrupted = core
+        .automations
+        .run(&run.id)
+        .expect("run outcome persisted");
+    assert_eq!(interrupted.status, AutomationRunStatus::Interrupted);
+    assert_eq!(
+        interrupted.targets[0].status,
+        AutomationTargetRunStatus::Interrupted
+    );
+    drop(rpc);
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn two_target_run_survives_reload_without_duplicating_sessions_and_can_pause() {
+    let dirs = tempfile::tempdir().expect("tempdir");
+    let engine_dir = dirs.path().join("engine");
+    let registry = Arc::new(HarnessRegistry::new());
+    registry.register(Arc::new(komet_harness::mock::MockHarness {
+        script: vec![AgentEvent::Done {
+            status: DoneStatus::Completed,
+            result: None,
+            error: None,
+            session_id: None,
+            reason: None,
+        }],
+    }));
+    let core = EngineCore::assemble(&engine_dir, registry, HarnessId::Mock, None)
+        .expect("engine assembles");
+    for space_id in ["space-1", "space-2"] {
+        let project_dir = dirs.path().join(space_id);
+        std::fs::create_dir_all(&project_dir).expect("project dir");
+        core.workspace
+            .create_space(
+                space_id,
+                &core.device_id,
+                project_dir.to_str().unwrap(),
+                Some(space_id.into()),
+                false,
+            )
+            .expect("register project");
+    }
+    let rpc = memory_client(core.rpc_service());
+    let automation = Automation {
+        id: "two-target-reload".into(),
+        version: 1,
+        name: "Two-project review".into(),
+        instructions: "Summarize each project.".into(),
+        owner_environment_id: "local".into(),
+        harness: HarnessId::Mock,
+        model: None,
+        targets: ["space-1", "space-2"]
+            .into_iter()
+            .map(|space_id| AutomationTarget {
+                environment_id: "local".into(),
+                space_id: space_id.into(),
+            })
+            .collect(),
+        trigger: AutomationTrigger::Recurring {
+            cadence: komet_proto::automation::RecurrenceCadence::EveryHours(6),
+            timezone: "UTC".into(),
+        },
+        enabled: true,
+        mode: AutomationMode::ReadOnly,
+        schedule_start_at: None,
+    };
+    let _: Automation = rpc
+        .call_as(
+            methods::SAVE_AUTOMATION,
+            serde_json::json!({ "automation": automation }),
+        )
+        .await
+        .expect("save recurring definition");
+    let source_id = "schedule:2030-01-01T06:00:00+00:00";
+    let first: AutomationRun = rpc
+        .call_as(
+            methods::RUN_AUTOMATION_NOW,
+            serde_json::json!({ "id": "two-target-reload", "sourceId": source_id }),
+        )
+        .await
+        .expect("fire scheduled occurrence");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if core
+                .automations
+                .run(&first.id)
+                .is_some_and(|run| run.status == AutomationRunStatus::Succeeded)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("both independent project sessions finish");
+    let finished = core.automations.run(&first.id).expect("completed run");
+    assert_eq!(finished.targets.len(), 2);
+    assert!(finished.targets.iter().all(|target| {
+        target.status == AutomationTargetRunStatus::Succeeded && target.chat_id.is_some()
+    }));
+    let chat_ids = finished
+        .targets
+        .iter()
+        .filter_map(|target| target.chat_id.as_deref())
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(chat_ids.len(), 2, "each project gets its own Komet session");
+    drop(rpc);
+    core.shutdown().await;
+    drop(core);
+
+    let reloaded = assemble(&engine_dir);
+    let rpc = memory_client(reloaded.rpc_service());
+    let persisted = reloaded.automations.run(&first.id).expect("persisted run");
+    assert_eq!(persisted.status, AutomationRunStatus::Succeeded);
+    assert_eq!(persisted.targets.len(), 2);
+    let duplicate: AutomationRun = rpc
+        .call_as(
+            methods::RUN_AUTOMATION_NOW,
+            serde_json::json!({ "id": "two-target-reload", "sourceId": source_id }),
+        )
+        .await
+        .expect("duplicate occurrence returns its existing record");
+    assert_eq!(duplicate.id, first.id);
+    assert_eq!(
+        reloaded.automations.runs(Some(&automation.id), None).len(),
+        1
+    );
+    let paused: Automation = rpc
+        .call_as(
+            methods::SET_AUTOMATION_ENABLED,
+            serde_json::json!({ "id": automation.id, "enabled": false }),
+        )
+        .await
+        .expect("pause automation");
+    assert!(!paused.enabled);
+    let paused_run: Result<AutomationRun, _> = rpc
+        .call_as(
+            methods::RUN_AUTOMATION_NOW,
+            serde_json::json!({ "id": "two-target-reload", "sourceId": "manual:paused" }),
+        )
+        .await;
+    assert!(paused_run.is_err());
+    drop(rpc);
+    reloaded.shutdown().await;
 }
 
 #[tokio::test]
