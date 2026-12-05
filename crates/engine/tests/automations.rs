@@ -4,10 +4,10 @@ use std::sync::Arc;
 
 use komet_engine::{EngineCore, HarnessRegistry};
 use komet_proto::{
-    AgentEvent, DoneStatus, HarnessId,
+    AgentEvent, DoneStatus, HarnessId, RunRequest, SandboxLevel,
     automation::{
-        Automation, AutomationMode, AutomationRun, AutomationRunStatus, AutomationTarget,
-        AutomationTargetRunStatus, AutomationTrigger,
+        Automation, AutomationEventKind, AutomationMode, AutomationRun, AutomationRunStatus,
+        AutomationTarget, AutomationTargetRunStatus, AutomationTrigger,
     },
 };
 use komet_rpc::{memory_client, methods};
@@ -145,6 +145,125 @@ async fn automations_are_durable_and_run_requests_are_idempotent() {
     let reloaded = assemble(&dirs.path().join("engine"));
     assert_eq!(reloaded.automations.automations(), vec![saved]);
     assert_eq!(reloaded.automations.runs(None, None).len(), 1);
+}
+
+#[tokio::test]
+async fn completed_session_is_persisted_as_one_debounced_automation_event() {
+    let dirs = tempfile::tempdir().expect("tempdir");
+    let project_dir = dirs.path().join("project");
+    std::fs::create_dir_all(&project_dir).expect("project dir");
+    let registry = Arc::new(HarnessRegistry::new());
+    registry.register(Arc::new(komet_harness::mock::MockHarness {
+        script: vec![AgentEvent::Done {
+            status: DoneStatus::Completed,
+            result: None,
+            error: None,
+            session_id: None,
+            reason: None,
+        }],
+    }));
+    let core = EngineCore::assemble(&dirs.path().join("engine"), registry, HarnessId::Mock, None)
+        .expect("engine assembles");
+    core.workspace
+        .create_space(
+            "space-1",
+            &core.device_id,
+            project_dir.to_str().unwrap(),
+            Some("Project One".into()),
+            false,
+        )
+        .expect("register project");
+    core.workspace
+        .create_chat("session-event-chat", Some("space-1"), None, None, None)
+        .expect("create chat");
+    let origin_target = AutomationTarget {
+        environment_id: "local".into(),
+        space_id: "space-1".into(),
+    };
+    let origin_automation = Automation {
+        id: "origin-session-automation".into(),
+        version: 1,
+        name: "Origin automation".into(),
+        instructions: "Origin run.".into(),
+        owner_environment_id: "local".into(),
+        harness: HarnessId::Mock,
+        model: None,
+        targets: vec![origin_target.clone()],
+        trigger: AutomationTrigger::Event {
+            kind: AutomationEventKind::SessionCompleted,
+            debounce_seconds: 0,
+            space_ids: Vec::new(),
+        },
+        enabled: true,
+        mode: AutomationMode::ReadOnly,
+        schedule_start_at: None,
+    };
+    let other_automation = Automation {
+        id: "session-event-automation".into(),
+        name: "After session".into(),
+        instructions: "Review the project after a session.".into(),
+        ..origin_automation.clone()
+    };
+    core.automations.upsert(origin_automation).unwrap();
+    core.automations.upsert(other_automation).unwrap();
+    core.sessions
+        .set_automation_origin("session-event-chat", "origin-session-automation");
+
+    let mut live = core.sessions.subscribe_live("session-event-chat");
+    core.sessions
+        .dispatch(
+            "session-event-chat",
+            HarnessId::Mock,
+            RunRequest {
+                prompt: "Complete the test run".into(),
+                harness: Some(HarnessId::Mock),
+                model: None,
+                reasoning: None,
+                model_options: Default::default(),
+                cwd: project_dir.to_string_lossy().into_owned(),
+                sandbox: SandboxLevel::ReadOnly,
+                sandbox_options: None,
+                auto_approve: true,
+                attachments: Vec::new(),
+                permission_timeout_ms: None,
+                use_mcp: false,
+                worktree: None,
+                resume: None,
+                mcp: None,
+                mcp_external: Vec::new(),
+            },
+            None,
+        )
+        .await
+        .expect("dispatch mock session");
+    let done_sequence = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Ok(event) = live.recv().await
+                && matches!(
+                    event.event,
+                    AgentEvent::Done {
+                        status: DoneStatus::Completed,
+                        ..
+                    }
+                )
+            {
+                break event.seq;
+            }
+        }
+    })
+    .await
+    .expect("session completion event");
+    assert!(done_sequence > 0, "Done must already be journaled");
+
+    let runs = core
+        .automations
+        .flush_event_batches(chrono::Utc::now() + chrono::Duration::seconds(1))
+        .unwrap();
+    assert_eq!(runs.len(), 1, "the origin automation must not recurse");
+    assert_eq!(runs[0].automation_id, "session-event-automation");
+    assert_eq!(runs[0].targets.len(), 1);
+    assert_eq!(runs[0].targets[0].target.space_id, "space-1");
+    assert!(runs[0].source_id.starts_with("event-batch:"));
 }
 
 #[tokio::test]

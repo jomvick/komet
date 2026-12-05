@@ -557,6 +557,10 @@ pub struct WatchWorkspaceFilesRequest {
 pub struct WorkspaceFileChanges {
     pub sequence: u64,
     pub resync_required: bool,
+    /// True only when the watcher knows it lost coverage (overflow, watcher
+    /// error, or repair-only mode), not for routine startup/periodic resyncs.
+    #[serde(default)]
+    pub coverage_gap: bool,
     pub changes: Vec<WorkspaceFileChange>,
 }
 
@@ -1487,6 +1491,7 @@ mod tests {
         let changes = WorkspaceFileChanges {
             sequence: 4,
             resync_required: false,
+            coverage_gap: false,
             changes: vec![WorkspaceFileChange {
                 kind: WorkspaceFileChangeKind::Renamed,
                 path: "src/new.rs".into(),
