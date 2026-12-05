@@ -22,8 +22,8 @@
 use std::path::{Path, PathBuf};
 
 use komet_proto::automation::{
-    Automation, AutomationRun, AutomationRunStatus, AutomationTarget, AutomationTargetRun,
-    AutomationTargetRunStatus, AutomationValidationError,
+    Automation, AutomationEventKind, AutomationRun, AutomationRunStatus, AutomationTarget,
+    AutomationTargetRun, AutomationTargetRunStatus, AutomationTrigger, AutomationValidationError,
 };
 use serde::{Deserialize, Serialize};
 
@@ -96,6 +96,10 @@ struct FileBody {
     automations: Vec<Automation>,
     #[serde(default)]
     runs: Vec<AutomationRun>,
+    #[serde(default)]
+    pending_events: Vec<PendingEventBatch>,
+    #[serde(default)]
+    seen_event_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -103,6 +107,8 @@ pub struct AutomationStore {
     path: PathBuf,
     automations: Vec<Automation>,
     runs: Vec<AutomationRun>,
+    pending_events: Vec<PendingEventBatch>,
+    seen_event_ids: Vec<String>,
 }
 
 /// A run-now / occurrence request recorded in the store. Idempotency contract:
@@ -132,6 +138,19 @@ pub enum TargetClaim {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PendingEventBatch {
+    automation_id: String,
+    target: AutomationTarget,
+    kind: AutomationEventKind,
+    source_id: String,
+    first_seen: chrono::DateTime<chrono::Utc>,
+    last_seen: chrono::DateTime<chrono::Utc>,
+    due_at: chrono::DateTime<chrono::Utc>,
+}
+
+const SEEN_EVENT_LIMIT: usize = 8192;
+
 impl AutomationStore {
     /// An empty store for a data dir whose file could not be read. Callers must
     /// keep it read-only (as [`crate::environments::EnvironmentStore`]).
@@ -140,6 +159,8 @@ impl AutomationStore {
             path: data_dir.join(FILE_NAME),
             automations: Vec::new(),
             runs: Vec::new(),
+            pending_events: Vec::new(),
+            seen_event_ids: Vec::new(),
         }
     }
 
@@ -173,6 +194,8 @@ impl AutomationStore {
             path,
             automations: body.automations,
             runs,
+            pending_events: body.pending_events,
+            seen_event_ids: body.seen_event_ids,
         })
     }
 
@@ -183,6 +206,8 @@ impl AutomationStore {
             v: FILE_VERSION,
             automations: self.automations.clone(),
             runs: self.runs.clone(),
+            pending_events: self.pending_events.clone(),
+            seen_event_ids: self.seen_event_ids.clone(),
         };
         let bytes = serde_json::to_vec_pretty(&body).map_err(std::io::Error::other)?;
         let tmp = self.path.with_extension("json.tmp");
@@ -267,6 +292,8 @@ impl AutomationStore {
                 .expect("existing automation");
             self.automations[idx] = updated.clone();
             if definition_changed {
+                self.pending_events
+                    .retain(|batch| batch.automation_id != updated.id);
                 for run in self
                     .runs
                     .iter_mut()
@@ -319,6 +346,8 @@ impl AutomationStore {
         existing.version += 1;
         let updated = existing.clone();
         if !enabled {
+            self.pending_events
+                .retain(|batch| batch.automation_id != id);
             let now = chrono::Utc::now();
             for run in self.runs.iter_mut().filter(|run| run.automation_id == id) {
                 cancel_scheduled_targets(run, "cancelled: automation paused before dispatch", now);
@@ -336,6 +365,8 @@ impl AutomationStore {
         }
         self.automations.retain(|a| a.id != id);
         self.runs.retain(|run| run.automation_id != id);
+        self.pending_events
+            .retain(|batch| batch.automation_id != id);
         Ok(())
     }
 
@@ -403,6 +434,184 @@ impl AutomationStore {
         mark_run_missed(&mut run);
         self.runs.push(run.clone());
         Ok(RunRequestOutcome::Recorded(run))
+    }
+
+    /// Record one local event and update matching per-automation/project debounce batches.
+    /// Raw event IDs are persisted before matching, so replay after a later definition
+    /// change cannot retroactively trigger an automation that did not exist at event time.
+    pub fn ingest_event(
+        &mut self,
+        event_id: &str,
+        kind: AutomationEventKind,
+        target: &AutomationTarget,
+        origin_automation_id: Option<&str>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), AutomationStoreError> {
+        if event_id.trim().is_empty()
+            || target.environment_id.trim().is_empty()
+            || target.space_id.trim().is_empty()
+        {
+            return Err(AutomationStoreError::Validation(
+                AutomationValidationError::InvalidEventFilter,
+            ));
+        }
+        if self.seen_event_ids.iter().any(|seen| seen == event_id) {
+            return Ok(());
+        }
+        self.seen_event_ids.push(event_id.to_string());
+        if self.seen_event_ids.len() > SEEN_EVENT_LIMIT {
+            self.seen_event_ids
+                .drain(..self.seen_event_ids.len() - SEEN_EVENT_LIMIT);
+        }
+
+        let matches = self
+            .automations
+            .iter()
+            .filter_map(|automation| {
+                if !automation.enabled || Some(automation.id.as_str()) == origin_automation_id {
+                    return None;
+                }
+                let AutomationTrigger::Event {
+                    kind: trigger_kind,
+                    debounce_seconds,
+                    space_ids,
+                } = &automation.trigger
+                else {
+                    return None;
+                };
+                if *trigger_kind != kind
+                    || automation.owner_environment_id != target.environment_id
+                    || !automation.targets.contains(target)
+                    || (!space_ids.is_empty() && !space_ids.contains(&target.space_id))
+                {
+                    return None;
+                }
+                Some((automation.id.clone(), *debounce_seconds))
+            })
+            .collect::<Vec<_>>();
+
+        for (automation_id, debounce_seconds) in matches {
+            let due_at = now + chrono::Duration::seconds(i64::from(debounce_seconds));
+            if let Some(batch) = self.pending_events.iter_mut().find(|batch| {
+                batch.automation_id == automation_id
+                    && batch.target == *target
+                    && batch.kind == kind
+            }) {
+                batch.last_seen = now;
+                batch.due_at = due_at;
+            } else {
+                self.pending_events.push(PendingEventBatch {
+                    automation_id,
+                    target: target.clone(),
+                    kind,
+                    source_id: format!("event-batch:{}", crate::new_id()),
+                    first_seen: now,
+                    last_seen: now,
+                    due_at,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Record a known filesystem-monitor coverage gap as an explicit missed
+    /// target-scoped run; never invent a file-change event for uncertain data.
+    pub fn mark_event_gap(
+        &mut self,
+        event_id: &str,
+        kind: AutomationEventKind,
+        target: &AutomationTarget,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), AutomationStoreError> {
+        if event_id.trim().is_empty() {
+            return Err(AutomationStoreError::Validation(
+                AutomationValidationError::InvalidEventFilter,
+            ));
+        }
+        if self.seen_event_ids.iter().any(|seen| seen == event_id) {
+            return Ok(());
+        }
+        self.seen_event_ids.push(event_id.to_string());
+        if self.seen_event_ids.len() > SEEN_EVENT_LIMIT {
+            self.seen_event_ids
+                .drain(..self.seen_event_ids.len() - SEEN_EVENT_LIMIT);
+        }
+        for automation in self.automations.iter().filter(|automation| {
+            automation.enabled
+                && automation.owner_environment_id == target.environment_id
+                && automation.targets.contains(target)
+                && matches!(
+                    &automation.trigger,
+                    AutomationTrigger::Event { kind: trigger_kind, space_ids, .. }
+                        if *trigger_kind == kind
+                            && (space_ids.is_empty() || space_ids.contains(&target.space_id))
+                )
+        }) {
+            let source_id = format!("event-gap:{event_id}");
+            if self
+                .runs
+                .iter()
+                .any(|run| run.automation_id == automation.id && run.source_id == source_id)
+            {
+                continue;
+            }
+            let mut run = new_run_for_targets(automation, &source_id, std::slice::from_ref(target));
+            run.targets[0].status = AutomationTargetRunStatus::Missed;
+            run.targets[0].detail = Some(
+                "missed: filesystem watcher lost coverage; project changes may not be observed"
+                    .into(),
+            );
+            run.status = AutomationRunStatus::Missed;
+            run.finished_at = Some(now);
+            self.runs.push(run);
+        }
+        Ok(())
+    }
+
+    /// Atomically materialize expired debounce batches as target-scoped runs.
+    /// Only the project that emitted the event is included in each run.
+    pub fn flush_event_batches(
+        &mut self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<AutomationRun>, AutomationStoreError> {
+        let due = self
+            .pending_events
+            .iter()
+            .filter(|batch| batch.due_at <= now)
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut created = Vec::new();
+        for batch in due {
+            let Some(automation) = self.get(&batch.automation_id) else {
+                self.pending_events
+                    .retain(|pending| pending.source_id != batch.source_id);
+                continue;
+            };
+            let valid = automation.enabled
+                && automation.owner_environment_id == batch.target.environment_id
+                && automation.targets.contains(&batch.target)
+                && matches!(automation.trigger, AutomationTrigger::Event { kind, .. } if kind == batch.kind);
+            if !valid {
+                self.pending_events
+                    .retain(|pending| pending.source_id != batch.source_id);
+                continue;
+            }
+            let existing = self.runs.iter().find(|run| {
+                run.automation_id == batch.automation_id && run.source_id == batch.source_id
+            });
+            if existing.is_none() {
+                let run = new_run_for_targets(
+                    &automation,
+                    &batch.source_id,
+                    std::slice::from_ref(&batch.target),
+                );
+                self.runs.push(run.clone());
+                created.push(run);
+            }
+            self.pending_events
+                .retain(|pending| pending.source_id != batch.source_id);
+        }
+        Ok(created)
     }
 
     /// Atomically claim one `(automation_id, source_id, target)` triple: the
@@ -574,6 +783,14 @@ impl AutomationStore {
 }
 
 fn new_run(automation: &Automation, source_id: &str) -> AutomationRun {
+    new_run_for_targets(automation, source_id, &automation.targets)
+}
+
+fn new_run_for_targets(
+    automation: &Automation,
+    source_id: &str,
+    targets: &[AutomationTarget],
+) -> AutomationRun {
     AutomationRun {
         id: crate::new_id(),
         automation_id: automation.id.clone(),
@@ -581,8 +798,7 @@ fn new_run(automation: &Automation, source_id: &str) -> AutomationRun {
         started_at: chrono::Utc::now(),
         finished_at: None,
         status: AutomationRunStatus::Scheduled,
-        targets: automation
-            .targets
+        targets: targets
             .iter()
             .map(|target| AutomationTargetRun {
                 target: target.clone(),
@@ -807,6 +1023,54 @@ impl AutomationService {
         self.with_store(|store| store.mark_missed(automation_id, source_id))
     }
 
+    pub fn ingest_event(
+        &self,
+        event_id: &str,
+        kind: AutomationEventKind,
+        target: &AutomationTarget,
+        origin_automation_id: Option<&str>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), AutomationStoreError> {
+        self.with_store(|store| {
+            store.ingest_event(event_id, kind, target, origin_automation_id, now)
+        })
+    }
+
+    pub fn flush_event_batches(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<AutomationRun>, AutomationStoreError> {
+        let mut guard = self
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !guard.pending_events.iter().any(|batch| batch.due_at <= now) {
+            return Ok(Vec::new());
+        }
+        let mut next = guard.clone();
+        let pending_before = next.pending_events.len();
+        let runs_before = next.runs.len();
+        let created = next.flush_event_batches(now)?;
+        if pending_before == next.pending_events.len() && runs_before == next.runs.len() {
+            return Ok(created);
+        }
+        next.save()?;
+        *guard = next;
+        drop(guard);
+        self.publish();
+        Ok(created)
+    }
+
+    pub fn mark_event_gap(
+        &self,
+        event_id: &str,
+        kind: AutomationEventKind,
+        target: &AutomationTarget,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), AutomationStoreError> {
+        self.with_store(|store| store.mark_event_gap(event_id, kind, target, now))
+    }
+
     pub fn claim_target(
         &self,
         automation_id: &str,
@@ -889,6 +1153,184 @@ mod tests {
             environment_id: "local".into(),
             space_id: "space-1".into(),
         }
+    }
+
+    fn event_definition(id: &str) -> Automation {
+        let mut automation = definition(id);
+        automation.targets.push(AutomationTarget {
+            environment_id: "local".into(),
+            space_id: "space-2".into(),
+        });
+        automation.trigger = AutomationTrigger::Event {
+            kind: komet_proto::automation::AutomationEventKind::ProjectFilesChanged,
+            debounce_seconds: 5,
+            space_ids: Vec::new(),
+        };
+        automation
+    }
+
+    #[test]
+    fn event_filters_and_origin_suppression_are_applied_before_debounce() {
+        use chrono::{TimeZone, Utc};
+        use komet_proto::automation::AutomationEventKind;
+
+        let dir = tempfile::tempdir().unwrap();
+        let service = AutomationService::open(dir.path()).unwrap();
+        let mut automation = event_definition("event-filtered");
+        automation.trigger = AutomationTrigger::Event {
+            kind: AutomationEventKind::ProjectFilesChanged,
+            debounce_seconds: 0,
+            space_ids: vec!["space-2".into()],
+        };
+        service.upsert(automation).unwrap();
+        let at = Utc.with_ymd_and_hms(2026, 12, 3, 10, 0, 0).unwrap();
+        let target_one = target();
+        let target_two = AutomationTarget {
+            environment_id: "local".into(),
+            space_id: "space-2".into(),
+        };
+        service
+            .ingest_event(
+                "filtered:space-1",
+                AutomationEventKind::ProjectFilesChanged,
+                &target_one,
+                None,
+                at,
+            )
+            .unwrap();
+        service
+            .ingest_event(
+                "origin:space-2",
+                AutomationEventKind::ProjectFilesChanged,
+                &target_two,
+                Some("event-filtered"),
+                at,
+            )
+            .unwrap();
+        assert!(service.flush_event_batches(at).unwrap().is_empty());
+        service
+            .ingest_event(
+                "other:space-2",
+                AutomationEventKind::ProjectFilesChanged,
+                &target_two,
+                None,
+                at,
+            )
+            .unwrap();
+        let runs = service.flush_event_batches(at).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].targets[0].target, target_two);
+    }
+
+    #[test]
+    fn watcher_gaps_are_visible_as_target_scoped_missed_runs() {
+        use chrono::{TimeZone, Utc};
+        use komet_proto::automation::AutomationEventKind;
+
+        let dir = tempfile::tempdir().unwrap();
+        let service = AutomationService::open(dir.path()).unwrap();
+        service.upsert(event_definition("event-gap-1")).unwrap();
+        let target = target();
+        service
+            .mark_event_gap(
+                "gap:space-1:watch-4",
+                AutomationEventKind::ProjectFilesChanged,
+                &target,
+                Utc.with_ymd_and_hms(2026, 12, 3, 10, 0, 0).unwrap(),
+            )
+            .unwrap();
+        let runs = service.runs(Some("event-gap-1"), None);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, AutomationRunStatus::Missed);
+        assert_eq!(runs[0].targets.len(), 1);
+        assert_eq!(runs[0].targets[0].target, target);
+        assert_eq!(runs[0].targets[0].status, AutomationTargetRunStatus::Missed);
+        assert!(
+            runs[0].targets[0]
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("coverage"))
+        );
+        service
+            .mark_event_gap(
+                "gap:space-1:watch-4",
+                AutomationEventKind::ProjectFilesChanged,
+                &target,
+                Utc::now(),
+            )
+            .unwrap();
+        assert_eq!(service.runs(Some("event-gap-1"), None).len(), 1);
+    }
+
+    #[test]
+    fn event_batches_debounce_survive_reload_and_dispatch_only_the_matching_target() {
+        use chrono::{TimeZone, Utc};
+        use komet_proto::automation::AutomationEventKind;
+
+        let dir = tempfile::tempdir().unwrap();
+        let first_seen = Utc.with_ymd_and_hms(2026, 12, 3, 10, 0, 0).unwrap();
+        let target = target();
+        let service = AutomationService::open(dir.path()).unwrap();
+        service.upsert(event_definition("event-1")).unwrap();
+        service
+            .ingest_event(
+                "files:space-1:1",
+                AutomationEventKind::ProjectFilesChanged,
+                &target,
+                None,
+                first_seen,
+            )
+            .unwrap();
+        service
+            .ingest_event(
+                "files:space-1:2",
+                AutomationEventKind::ProjectFilesChanged,
+                &target,
+                None,
+                first_seen + chrono::Duration::seconds(2),
+            )
+            .unwrap();
+        drop(service);
+
+        let reloaded = AutomationService::open(dir.path()).unwrap();
+        assert!(
+            reloaded
+                .flush_event_batches(first_seen + chrono::Duration::seconds(6))
+                .unwrap()
+                .is_empty()
+        );
+        let runs = reloaded
+            .flush_event_batches(first_seen + chrono::Duration::seconds(7))
+            .unwrap();
+        assert_eq!(runs.len(), 1, "the two file events coalesce into one run");
+        assert_eq!(
+            runs[0].targets.len(),
+            1,
+            "other configured projects must not run"
+        );
+        assert_eq!(runs[0].targets[0].target, target);
+        assert_eq!(
+            runs[0].targets[0].status,
+            AutomationTargetRunStatus::Scheduled
+        );
+
+        // Re-delivery of a source event after restart cannot make another run.
+        reloaded
+            .ingest_event(
+                "files:space-1:2",
+                AutomationEventKind::ProjectFilesChanged,
+                &target,
+                None,
+                first_seen + chrono::Duration::seconds(8),
+            )
+            .unwrap();
+        assert!(
+            reloaded
+                .flush_event_batches(first_seen + chrono::Duration::seconds(20))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(reloaded.runs(Some("event-1"), None).len(), 1);
     }
 
     // -- 1. atomic create / update / delete ---------------------------------

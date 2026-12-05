@@ -1001,16 +1001,8 @@ impl EngineRpc {
             };
             let message_id = crate::new_id();
             let live = self.sessions.subscribe_live(&chat_id);
-            let command_id = self
-                .doc_host
-                .queue_command(
-                    &chat_id,
-                    SessionCommandPayload::Run {
-                        request,
-                        message_id,
-                    },
-                )
-                .map_err(|error| RpcError::Failed(error.to_string()))?;
+            // Record run provenance before queueing so its Done hook can
+            // suppress self-triggering even if the monitor settles first.
             let run = service
                 .settle_target(
                     &run_id,
@@ -1020,6 +1012,21 @@ impl EngineRpc {
                     detail.clone(),
                 )
                 .map_err(|error| RpcError::Failed(error.to_string()))?;
+            self.sessions
+                .set_automation_origin(&chat_id, &automation.id);
+            let command_id = match self.doc_host.queue_command(
+                &chat_id,
+                SessionCommandPayload::Run {
+                    request,
+                    message_id,
+                },
+            ) {
+                Ok(command_id) => command_id,
+                Err(error) => {
+                    self.sessions.clear_automation_origin(&chat_id);
+                    return Err(RpcError::Failed(error.to_string()));
+                }
+            };
             if let Some(service) = self.automations.clone() {
                 crate::automation_monitor::spawn(
                     service,

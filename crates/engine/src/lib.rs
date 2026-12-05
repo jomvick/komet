@@ -467,6 +467,31 @@ impl EngineCore {
         let spaces_sync = SpacesSync::start(repos.clone(), workspace.clone(), &device_id);
         let workspace_files =
             WorkspaceFiles::new(repos.clone(), workspace.clone(), device_id.clone());
+        let automations = Arc::new(AutomationService::open(data_dir)?);
+        let completion_automations = automations.clone();
+        let completion_workspace = workspace.clone();
+        sessions.set_session_completed_listener(Arc::new(move |chat_id, journal_sequence, origin| {
+            let Ok(Some(chat)) = completion_workspace.chat(chat_id) else {
+                return;
+            };
+            let Some(space_id) = chat.space_id else {
+                return;
+            };
+            let target = komet_proto::automation::AutomationTarget {
+                environment_id: crate::environments::LOCAL_ENV_ID.to_string(),
+                space_id,
+            };
+            let event_id = format!("session:{chat_id}:{journal_sequence}");
+            if let Err(error) = completion_automations.ingest_event(
+                &event_id,
+                komet_proto::automation::AutomationEventKind::SessionCompleted,
+                &target,
+                origin.as_deref(),
+                chrono::Utc::now(),
+            ) {
+                tracing::warn!(chat = %chat_id, %error, "could not persist session-completion automation event");
+            }
+        }));
         let harness_cli_checker = harness_cli::HarnessCliChecker::new(
             registry
                 .descriptors()
@@ -504,7 +529,7 @@ impl EngineCore {
             device_id,
             harness_cli_checker,
             transfers: Arc::new(project_transfer::TransferStore::open(data_dir)?),
-            automations: Arc::new(AutomationService::open(data_dir)?),
+            automations,
             local_import,
             workspace_scope: profile.scope(),
             auth: std::sync::Mutex::new(None),

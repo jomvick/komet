@@ -1,16 +1,21 @@
 //! Durable schedule dispatch for engine-owned automations.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Weak;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use komet_proto::automation::{
-    Automation, AutomationRun, AutomationRunStatus, AutomationTargetRunStatus, AutomationTrigger,
+use komet_proto::{
+    WatchWorkspaceFilesRequest, WorkspaceTarget,
+    automation::{
+        Automation, AutomationEventKind, AutomationRun, AutomationRunStatus,
+        AutomationTargetRunStatus, AutomationTrigger,
+    },
 };
 use komet_rpc::{RpcClient, memory_client, methods};
 
-use crate::{AutomationService, EngineCore};
+use crate::{AutomationService, EngineCore, WorkspaceFiles};
 
 #[async_trait]
 pub(crate) trait AutomationDispatcher: Send + Sync {
@@ -25,6 +30,9 @@ pub(crate) async fn scheduler_tick(
     engine_started_at: DateTime<Utc>,
     dispatcher: &dyn AutomationDispatcher,
 ) {
+    if let Err(error) = service.flush_event_batches(now) {
+        tracing::warn!(%error, "could not flush durable automation event batches");
+    }
     for automation in service.automations().into_iter().filter(|a| a.enabled) {
         // Recover durable scheduled target rows first. A prior dispatch may
         // have claimed some sibling targets before the engine stopped; the
@@ -229,9 +237,17 @@ pub(crate) fn spawn(core: Weak<EngineCore>) -> SchedulerHandle {
             return;
         };
         let service = initial_core.automations.clone();
+        let workspace_files = initial_core.workspace_files.clone();
         drop(initial_core);
         let dispatcher = CoreAutomationDispatcher { core };
-        run_scheduler(service, dispatcher, Utc::now(), stop_rx).await;
+        run_scheduler_with_files(
+            service,
+            dispatcher,
+            Utc::now(),
+            stop_rx,
+            Some(workspace_files),
+        )
+        .await;
     });
     SchedulerHandle {
         stop_tx,
@@ -239,24 +255,152 @@ pub(crate) fn spawn(core: Weak<EngineCore>) -> SchedulerHandle {
     }
 }
 
+#[cfg(test)]
 async fn run_scheduler<D: AutomationDispatcher + 'static>(
     service: std::sync::Arc<AutomationService>,
     dispatcher: D,
     started_at: DateTime<Utc>,
+    stop_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    run_scheduler_with_files(service, dispatcher, started_at, stop_rx, None).await;
+}
+
+async fn run_scheduler_with_files<D: AutomationDispatcher + 'static>(
+    service: std::sync::Arc<AutomationService>,
+    dispatcher: D,
+    started_at: DateTime<Utc>,
     mut stop_rx: tokio::sync::watch::Receiver<bool>,
+    workspace_files: Option<WorkspaceFiles>,
 ) {
     let mut interval = tokio::time::interval(Duration::from_secs(1));
+    let mut file_watchers: HashMap<
+        String,
+        (
+            tokio_util::sync::CancellationToken,
+            tokio::task::JoinHandle<()>,
+        ),
+    > = HashMap::new();
     loop {
         tokio::select! {
             changed = stop_rx.changed() => {
                 if changed.is_err() || *stop_rx.borrow_and_update() {
-                    return;
+                    break;
                 }
             }
             _ = interval.tick() => {
+                if let Some(files) = &workspace_files {
+                    reconcile_file_watchers(&service, files, &mut file_watchers).await;
+                }
                 scheduler_tick(&service, Utc::now(), started_at, &dispatcher).await;
             }
         }
+    }
+    for (_, (cancel, task)) in file_watchers.drain() {
+        cancel.cancel();
+        let _ = task.await;
+    }
+}
+
+async fn reconcile_file_watchers(
+    service: &std::sync::Arc<AutomationService>,
+    workspace_files: &WorkspaceFiles,
+    watchers: &mut HashMap<
+        String,
+        (
+            tokio_util::sync::CancellationToken,
+            tokio::task::JoinHandle<()>,
+        ),
+    >,
+) {
+    let desired = service
+        .automations()
+        .into_iter()
+        .filter(|automation| automation.enabled)
+        .filter(|automation| {
+            matches!(
+                &automation.trigger,
+                AutomationTrigger::Event {
+                    kind: AutomationEventKind::ProjectFilesChanged,
+                    ..
+                }
+            )
+        })
+        .flat_map(|automation| automation.targets)
+        .filter(|target| target.environment_id == crate::environments::LOCAL_ENV_ID)
+        .map(|target| target.space_id)
+        .collect::<HashSet<_>>();
+
+    let obsolete = watchers
+        .keys()
+        .filter(|space_id| !desired.contains(*space_id))
+        .cloned()
+        .collect::<Vec<_>>();
+    for space_id in obsolete {
+        if let Some((cancel, task)) = watchers.remove(&space_id) {
+            cancel.cancel();
+            let _ = task.await;
+        }
+    }
+
+    for space_id in desired {
+        if watchers.contains_key(&space_id) {
+            continue;
+        }
+        let request = WatchWorkspaceFilesRequest {
+            target: WorkspaceTarget {
+                chat_id: None,
+                space_id: Some(space_id.clone()),
+                checkout_path: None,
+            },
+        };
+        let mut subscription = match workspace_files.watch_files(request).await {
+            Ok(subscription) => subscription,
+            Err(error) => {
+                tracing::debug!(space = %space_id, %error, "automation file watcher unavailable; retrying");
+                continue;
+            }
+        };
+        let target = komet_proto::automation::AutomationTarget {
+            environment_id: crate::environments::LOCAL_ENV_ID.to_string(),
+            space_id: space_id.clone(),
+        };
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let task_cancel = cancel.clone();
+        let service = service.clone();
+        let task = tokio::spawn(async move {
+            let watcher_id = crate::new_id();
+            loop {
+                let changes = tokio::select! {
+                    _ = task_cancel.cancelled() => return,
+                    changes = subscription.recv() => changes,
+                };
+                let Some(changes) = changes else { return };
+                if changes.coverage_gap {
+                    let event_id = format!("file-gap:{watcher_id}:{}", changes.sequence);
+                    if let Err(error) = service.mark_event_gap(
+                        &event_id,
+                        AutomationEventKind::ProjectFilesChanged,
+                        &target,
+                        Utc::now(),
+                    ) {
+                        tracing::warn!(space = %target.space_id, %error, "could not persist automation watcher gap");
+                    }
+                }
+                if !changes.changes.is_empty() {
+                    let event_id = format!("file:{watcher_id}:{}", changes.sequence);
+                    if let Err(error) = service.ingest_event(
+                        &event_id,
+                        AutomationEventKind::ProjectFilesChanged,
+                        &target,
+                        None,
+                        Utc::now(),
+                    ) {
+                        tracing::warn!(space = %target.space_id, %error, "could not persist automation file event");
+                    }
+                }
+            }
+        });
+        watchers.insert(space_id, (cancel, task));
     }
 }
 
@@ -285,18 +429,22 @@ impl AutomationDispatcher for CoreAutomationDispatcher {
 
 #[cfg(test)]
 mod tests {
-    use super::{AutomationDispatcher, run_scheduler, schedule_source_id, scheduler_tick};
+    use super::{
+        AutomationDispatcher, run_scheduler, run_scheduler_with_files, schedule_source_id,
+        scheduler_tick,
+    };
     use crate::AutomationService;
     use async_trait::async_trait;
     use chrono::{DateTime, TimeZone, Timelike, Utc};
     use komet_proto::{
         HarnessId,
         automation::{
-            Automation, AutomationMode, AutomationRun, AutomationTarget, AutomationTargetRunStatus,
-            AutomationTrigger, RecurrenceCadence,
+            Automation, AutomationEventKind, AutomationMode, AutomationRun, AutomationTarget,
+            AutomationTargetRunStatus, AutomationTrigger, RecurrenceCadence,
         },
     };
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     struct RecordingDispatcher {
         service: Arc<AutomationService>,
@@ -331,12 +479,17 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((automation_id.into(), source_id.into()));
-            let automation = self.service.get(automation_id).unwrap();
-            for target in &automation.targets {
+            let run = self
+                .service
+                .runs(Some(automation_id), None)
+                .into_iter()
+                .find(|run| run.source_id == source_id)
+                .ok_or_else(|| "run record missing".to_string())?;
+            for row in &run.targets {
                 let _ = self
                     .service
-                    .claim_target_exclusive(automation_id, source_id, target)
-                    .unwrap();
+                    .claim_target_exclusive(automation_id, source_id, &row.target)
+                    .map_err(|error| error.to_string())?;
             }
             Ok(())
         }
@@ -370,6 +523,75 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let service = Arc::new(AutomationService::open(dir.path()).unwrap());
         (dir, service)
+    }
+
+    #[tokio::test]
+    async fn owned_file_watcher_turns_a_concrete_change_into_a_scoped_event_run() {
+        let dirs = tempfile::tempdir().unwrap();
+        let engine_dir = dirs.path().join("engine");
+        let core = crate::EngineCore::assemble(
+            &engine_dir,
+            std::sync::Arc::new(crate::HarnessRegistry::new()),
+            HarnessId::Mock,
+            None,
+        )
+        .unwrap();
+        let project = dirs.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        core.workspace
+            .create_space(
+                "space-1",
+                &core.device_id,
+                project.to_str().unwrap(),
+                Some("Watched project".into()),
+                false,
+            )
+            .unwrap();
+        let service = core.automations.clone();
+        service
+            .upsert(automation(AutomationTrigger::Event {
+                kind: AutomationEventKind::ProjectFilesChanged,
+                debounce_seconds: 0,
+                space_ids: Vec::new(),
+            }))
+            .unwrap();
+        let dispatcher = RecordingDispatcher {
+            service: service.clone(),
+            calls: Mutex::new(Vec::new()),
+        };
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(run_scheduler_with_files(
+            service.clone(),
+            dispatcher,
+            Utc::now(),
+            stop_rx,
+            Some(core.workspace_files.clone()),
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(1_200)).await;
+        std::fs::write(project.join("changed.txt"), "hello").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if service
+                    .runs(Some("scheduled-review"), None)
+                    .iter()
+                    .any(|run| run.source_id.starts_with("event-batch:"))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("file watcher should persist a target-scoped event run");
+        let run = service.runs(Some("scheduled-review"), None).remove(0);
+        assert!(run.source_id.starts_with("event-batch:"));
+        assert_eq!(run.targets.len(), 1);
+        assert_eq!(run.targets[0].target.space_id, "space-1");
+        stop_tx.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("scheduler cancels and joins its file watcher")
+            .unwrap();
     }
 
     #[tokio::test]
