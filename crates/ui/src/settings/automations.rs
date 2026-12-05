@@ -1,7 +1,10 @@
 //! Local-engine Automations: create manual automations and dispatch runs to local projects.
 
 use gpui::{Context, Entity, Render, SharedString, Task, Window, div, prelude::*, px};
-use komet_proto::automation::{Automation, AutomationRun, AutomationTarget, AutomationTrigger};
+use komet_proto::automation::{
+    Automation, AutomationMode, AutomationRun, AutomationRunStatus, AutomationTarget,
+    AutomationTrigger,
+};
 use komet_proto::{HarnessId, Space};
 use komet_rpc::methods;
 
@@ -50,6 +53,48 @@ pub fn automation_form_valid(name: &str, instructions: &str, targets: &[String])
         && instructions.chars().count()
             <= komet_proto::automation::AUTOMATION_INSTRUCTIONS_MAX_CHARS
         && !targets.is_empty()
+}
+
+pub fn mode_label(mode: AutomationMode) -> &'static str {
+    match mode {
+        AutomationMode::ReadOnly => "Read-only",
+        AutomationMode::Edit => "Can edit",
+    }
+}
+
+fn mode_description(mode: AutomationMode) -> &'static str {
+    match mode {
+        AutomationMode::ReadOnly => "Runs unattended · no file changes",
+        AutomationMode::Edit => "Runs unattended · edits land in a new worktree branch",
+    }
+}
+
+pub fn run_status_label(status: AutomationRunStatus) -> &'static str {
+    match status {
+        AutomationRunStatus::Scheduled => "Queued",
+        AutomationRunStatus::Running => "Running",
+        AutomationRunStatus::Waiting => "Waiting for environment",
+        AutomationRunStatus::NeedsAttention => "Needs your input",
+        AutomationRunStatus::Succeeded => "Succeeded",
+        AutomationRunStatus::Failed => "Failed",
+        AutomationRunStatus::Interrupted => "Interrupted",
+        AutomationRunStatus::Missed => "Missed",
+        AutomationRunStatus::Paused => "Paused",
+    }
+}
+
+fn run_summary(run: &AutomationRun) -> String {
+    let mut summary = format!("Last run · {}", run_status_label(run.status));
+    // Surface the first failure reason so the card explains itself.
+    if !matches!(
+        run.status,
+        AutomationRunStatus::Succeeded | AutomationRunStatus::Running
+    ) && let Some(detail) = run.targets.iter().find_map(|t| t.detail.as_deref())
+    {
+        summary.push_str(" — ");
+        summary.extend(detail.chars().take(120));
+    }
+    summary
 }
 
 #[cfg(test)]
@@ -101,6 +146,8 @@ pub struct AutomationsPage {
     harnesses: Vec<HarnessId>,
     harness: Option<HarnessId>,
     form_open: bool,
+    mode: AutomationMode,
+    runs_watch: Option<Task<()>>,
 }
 
 impl AutomationsPage {
@@ -122,6 +169,8 @@ impl AutomationsPage {
             harnesses: Vec::new(),
             harness: None,
             form_open: false,
+            mode: AutomationMode::ReadOnly,
+            runs_watch: None,
         }
     }
 
@@ -135,6 +184,7 @@ impl AutomationsPage {
             self.instructions_input
                 .update(cx, |input, cx| input.set_text(template.instructions, cx));
             self.selected_targets.clear();
+            self.mode = AutomationMode::ReadOnly;
         }
         self.form_open = true;
         self.error = None;
@@ -147,6 +197,7 @@ impl AutomationsPage {
         self.instructions_input
             .update(cx, |input, cx| input.set_text("", cx));
         self.selected_targets.clear();
+        self.mode = AutomationMode::ReadOnly;
         self.form_open = true;
         self.error = None;
         cx.notify();
@@ -193,6 +244,7 @@ impl AutomationsPage {
                 })
                 .collect(),
             trigger: AutomationTrigger::Manual,
+            mode: self.mode,
             enabled: true,
         };
         self.error = None;
@@ -388,6 +440,48 @@ impl AutomationsPage {
 
     pub fn on_shown(&mut self, cx: &mut Context<Self>) {
         self.load(cx);
+        self.watch_runs(cx);
+    }
+
+    /// Live run status: the engine re-sends every run on each transition.
+    fn watch_runs(&mut self, cx: &mut Context<Self>) {
+        if self.runs_watch.is_some() {
+            return;
+        }
+        let Some(engine) = self.state.read(cx).local_engine().cloned() else {
+            return;
+        };
+        self.runs_watch = Some(cx.spawn(async move |this, cx| {
+            const RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+            loop {
+                if let Ok(mut rx) = engine
+                    .client()
+                    .subscribe(methods::WATCH_AUTOMATION_RUNS, serde_json::json!({}))
+                    .await
+                {
+                    while let Some(value) = rx.recv().await {
+                        let Ok(mut runs) = serde_json::from_value::<Vec<AutomationRun>>(value)
+                        else {
+                            continue;
+                        };
+                        runs.truncate(100);
+                        if this
+                            .update(cx, |page, cx| {
+                                page.runs = runs;
+                                cx.notify();
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+                if this.update(cx, |_, _| {}).is_err() {
+                    return;
+                }
+                cx.background_executor().timer(RETRY_DELAY).await;
+            }
+        }));
     }
 
     fn render_form(
@@ -518,9 +612,52 @@ impl AutomationsPage {
                                     this.harness = Some(this.harnesses[next]);
                                 }
                                 cx.notify();
-                            })),
+                            }))
+                            .child(format!("{harness_name}  ▾")),
+                    ),
+            )
+            .child(
+                div()
+                    .mt(px(10.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_muted)
+                            .child("Access"),
                     )
-                    .child(format!("{harness_name}  ▾")),
+                    .children(
+                        [AutomationMode::ReadOnly, AutomationMode::Edit].map(|mode| {
+                            let selected = self.mode == mode;
+                            div()
+                                .id(SharedString::from(format!("automation-mode-{mode:?}")))
+                                .role(gpui::Role::Button)
+                                .cursor_pointer()
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(if selected {
+                                    theme.accent.opacity(0.5)
+                                } else {
+                                    theme.border
+                                })
+                                .bg(if selected {
+                                    theme.accent.opacity(0.12)
+                                } else {
+                                    theme.surface
+                                })
+                                .px(px(8.0))
+                                .py(px(5.0))
+                                .text_size(px(12.0))
+                                .text_color(if selected { theme.accent } else { theme.text })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.mode = mode;
+                                    cx.notify();
+                                }))
+                                .child(mode_label(mode))
+                        }),
+                    ),
             )
             .child(
                 div()
@@ -555,7 +692,7 @@ impl AutomationsPage {
                         div()
                             .text_size(px(11.0))
                             .text_color(theme.text_faint)
-                            .child("Local engine · approval required"),
+                            .child(mode_description(self.mode)),
                     ),
             );
         if let Some(error) = &self.error {
@@ -711,7 +848,7 @@ impl Render for AutomationsPage {
                     .iter()
                     .find(|run| run.automation_id == automation.id);
                 let latest_summary = latest
-                    .map(|run| format!("Last run · {:?}", run.status))
+                    .map(run_summary)
                     .unwrap_or_else(|| "Not run yet".into());
                 let automation_id = automation.id.clone();
                 let enabled_next = !automation.enabled;
@@ -722,112 +859,109 @@ impl Render for AutomationsPage {
                         .mx_auto()
                         .px(px(28.0))
                         .child(
-                            div()
-                                .rounded(px(9.0))
-                                .border_1()
-                                .border_color(theme.border)
-                                .p(px(14.0))
-                                .flex()
-                                .items_center()
-                                .gap(px(12.0))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(8.0))
-                                                .child(
-                                                    div()
-                                                        .text_size(px(14.0))
-                                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                                        .text_color(theme.text)
-                                                        .child(automation.name.clone()),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .rounded(px(10.0))
-                                                        .bg(if automation.enabled {
-                                                            theme.success.opacity(0.12)
-                                                        } else {
-                                                            theme.surface
-                                                        })
-                                                        .px(px(7.0))
-                                                        .py(px(3.0))
-                                                        .text_size(px(10.0))
-                                                        .text_color(if automation.enabled {
-                                                            theme.success_muted
-                                                        } else {
-                                                            theme.text_muted
-                                                        })
-                                                        .child(if automation.enabled {
-                                                            "Enabled"
-                                                        } else {
-                                                            "Paused"
-                                                        }),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .mt(px(5.0))
-                                                .text_size(px(12.0))
-                                                .text_color(theme.text_muted)
-                                                .child(format!(
-                                                    "Manual · {} project(s) · {latest_summary}",
-                                                    automation.targets.len()
-                                                )),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "automation-run-{}",
-                                            automation.id
-                                        )))
-                                        .cursor_pointer()
-                                        .when(self.loading || !automation.enabled, |el| {
-                                            el.opacity(0.45)
-                                        })
-                                        .rounded(px(6.0))
-                                        .bg(theme.accent.opacity(0.12))
-                                        .px(px(10.0))
-                                        .py(px(6.0))
-                                        .text_size(px(11.0))
-                                        .text_color(theme.accent)
-                                        .on_click(cx.listener({
-                                            let id = automation.id.clone();
-                                            move |this, _, _, cx| this.run_now(id.clone(), cx)
-                                        }))
-                                        .child("Run now"),
-                                )
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "automation-toggle-{}",
-                                            automation.id
-                                        )))
-                                        .cursor_pointer()
-                                        .when(self.loading, |el| el.opacity(0.45))
-                                        .px(px(8.0))
-                                        .py(px(6.0))
-                                        .text_size(px(11.0))
-                                        .text_color(theme.text_muted)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.set_enabled(
-                                                automation_id.clone(),
-                                                enabled_next,
-                                                cx,
+                        div()
+                            .rounded(px(9.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .p(px(14.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(14.0))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme.text)
+                                                    .child(automation.name.clone()),
                                             )
-                                        }))
-                                        .child(if automation.enabled {
-                                            "Pause"
-                                        } else {
-                                            "Resume"
-                                        }),
-                                ),
-                        ),
+                                            .child(
+                                                div()
+                                                    .rounded(px(10.0))
+                                                    .bg(if automation.enabled {
+                                                        theme.success.opacity(0.12)
+                                                    } else {
+                                                        theme.surface
+                                                    })
+                                                    .px(px(7.0))
+                                                    .py(px(3.0))
+                                                    .text_size(px(10.0))
+                                                    .text_color(if automation.enabled {
+                                                        theme.success_muted
+                                                    } else {
+                                                        theme.text_muted
+                                                    })
+                                                    .child(if automation.enabled {
+                                                        "Enabled"
+                                                    } else {
+                                                        "Paused"
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .mt(px(5.0))
+                                            .text_size(px(12.0))
+                                            .text_color(theme.text_muted)
+                                            .child(format!(
+                                                "Manual · {} · {} project(s) · {latest_summary}",
+                                                mode_label(automation.mode),
+                                                automation.targets.len()
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "automation-run-{}",
+                                        automation.id
+                                    )))
+                                    .cursor_pointer()
+                                    .when(self.loading || !automation.enabled, |el| {
+                                        el.opacity(0.45)
+                                    })
+                                    .rounded(px(6.0))
+                                    .bg(theme.accent.opacity(0.12))
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .text_size(px(11.0))
+                                    .text_color(theme.accent)
+                                    .on_click(cx.listener({
+                                        let id = automation.id.clone();
+                                        move |this, _, _, cx| this.run_now(id.clone(), cx)
+                                    }))
+                                    .child("Run now"),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "automation-toggle-{}",
+                                        automation.id
+                                    )))
+                                    .cursor_pointer()
+                                    .when(self.loading, |el| el.opacity(0.45))
+                                    .px(px(8.0))
+                                    .py(px(6.0))
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_muted)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_enabled(automation_id.clone(), enabled_next, cx)
+                                    }))
+                                    .child(if automation.enabled {
+                                        "Pause"
+                                    } else {
+                                        "Resume"
+                                    }),
+                            ),
+                    ),
                 );
             }
         }

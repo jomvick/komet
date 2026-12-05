@@ -15,6 +15,7 @@ use komet_rpc::{RpcError, RpcReply, RpcService, methods};
 
 pub mod agent_accounts;
 pub mod auth;
+pub mod automation_monitor;
 pub mod automation_store;
 pub mod browser_bridge;
 pub mod chat2_host;

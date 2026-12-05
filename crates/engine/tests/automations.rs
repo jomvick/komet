@@ -4,8 +4,11 @@ use std::sync::Arc;
 
 use komet_engine::{EngineCore, HarnessRegistry};
 use komet_proto::{
-    HarnessId,
-    automation::{Automation, AutomationTarget, AutomationTrigger},
+    AgentEvent, DoneStatus, HarnessId,
+    automation::{
+        Automation, AutomationMode, AutomationRun, AutomationRunStatus, AutomationTarget,
+        AutomationTargetRunStatus, AutomationTrigger,
+    },
 };
 use komet_rpc::{memory_client, methods};
 
@@ -47,6 +50,7 @@ async fn automations_are_durable_and_run_requests_are_idempotent() {
             at: chrono::Utc::now() + chrono::Duration::hours(1),
         },
         enabled: true,
+        mode: Default::default(),
     };
     let saved: Automation = rpc
         .call_as(
@@ -85,8 +89,6 @@ async fn automations_are_durable_and_run_requests_are_idempotent() {
         .await
         .expect("read dispatched run");
     assert_eq!(first_run[0]["id"], run_id);
-    assert_eq!(first_run[0]["status"], "running");
-    assert_eq!(first_run[0]["targets"][0]["status"], "running");
     let chat_id = first_run[0]["targets"][0]["chatId"]
         .as_str()
         .expect("session chat link");
@@ -121,4 +123,127 @@ async fn automations_are_durable_and_run_requests_are_idempotent() {
     let reloaded = assemble(&dirs.path().join("engine"));
     assert_eq!(reloaded.automations.automations(), vec![saved]);
     assert_eq!(reloaded.automations.runs(None, None).len(), 1);
+}
+
+fn assemble_with_mock(dir: &std::path::Path, script: Vec<AgentEvent>) -> EngineCore {
+    std::fs::create_dir_all(dir).expect("create data dir");
+    let registry = Arc::new(HarnessRegistry::new());
+    registry.register(Arc::new(komet_harness::mock::MockHarness { script }));
+    EngineCore::assemble(dir, registry, HarnessId::Mock, None).expect("engine assembles")
+}
+
+fn done(status: DoneStatus, error: Option<&str>) -> AgentEvent {
+    AgentEvent::Done {
+        status,
+        result: None,
+        error: error.map(str::to_owned),
+        session_id: None,
+        reason: None,
+    }
+}
+
+/// Saves a read-only manual automation on one project, runs it and waits for
+/// the run record to settle.
+async fn run_to_completion(script: Vec<AgentEvent>) -> (AutomationRun, Automation) {
+    let dirs = tempfile::tempdir().expect("tempdir");
+    let core = assemble_with_mock(&dirs.path().join("engine"), script);
+    let project_dir = dirs.path().join("project");
+    std::fs::create_dir_all(&project_dir).expect("project dir");
+    core.workspace
+        .create_space(
+            "space-1",
+            &core.device_id,
+            project_dir.to_str().unwrap(),
+            Some("Project One".into()),
+            false,
+        )
+        .expect("register project");
+    let rpc = memory_client(core.rpc_service());
+    let automation = Automation {
+        id: "automation-1".into(),
+        version: 1,
+        name: "Review".into(),
+        instructions: "Summarize the project.".into(),
+        owner_environment_id: "local".into(),
+        harness: HarnessId::Mock,
+        model: None,
+        targets: vec![AutomationTarget {
+            environment_id: "local".into(),
+            space_id: "space-1".into(),
+        }],
+        trigger: AutomationTrigger::Manual,
+        enabled: true,
+        mode: AutomationMode::ReadOnly,
+    };
+    let _: Automation = rpc
+        .call_as(
+            methods::SAVE_AUTOMATION,
+            serde_json::json!({ "automation": automation }),
+        )
+        .await
+        .expect("save automation");
+    let started: AutomationRun = rpc
+        .call_as(
+            methods::RUN_AUTOMATION_NOW,
+            serde_json::json!({ "id": "automation-1" }),
+        )
+        .await
+        .expect("run automation");
+
+    let chat_id = started.targets[0].chat_id.clone().expect("session link");
+    let doc = core.doc_host.open(&chat_id).expect("open run doc");
+    let queued = doc.doc().read_commands().expect("queued commands");
+    assert!(queued.iter().any(|cmd| matches!(
+        &cmd.payload,
+        komet_doc::SessionCommandPayload::Run { request, .. }
+            if request.auto_approve
+                && request.sandbox == komet_proto::SandboxLevel::ReadOnly
+                && request.permission_timeout_ms.is_some()
+    )));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let run = core.automations.run(&started.id).expect("run record");
+        if run.status.is_terminal() {
+            core.shutdown().await;
+            return (run, automation);
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "run never settled: {run:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn completed_session_marks_run_succeeded() {
+    let (run, _) = run_to_completion(vec![
+        AgentEvent::TextDelta {
+            text: "All good.".into(),
+        },
+        done(DoneStatus::Completed, None),
+    ])
+    .await;
+    assert_eq!(run.status, AutomationRunStatus::Succeeded);
+    assert_eq!(run.targets[0].status, AutomationTargetRunStatus::Succeeded);
+    assert!(run.finished_at.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn errored_session_marks_run_failed_with_reason() {
+    let (run, _) = run_to_completion(vec![done(
+        DoneStatus::Errored,
+        Some("model quota exceeded"),
+    )])
+    .await;
+    assert_eq!(run.status, AutomationRunStatus::Failed);
+    assert_eq!(run.targets[0].status, AutomationTargetRunStatus::Failed);
+    assert!(
+        run.targets[0]
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("quota")),
+        "{run:?}"
+    );
 }
