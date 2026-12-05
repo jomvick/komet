@@ -122,6 +122,8 @@ pub enum RunRequestOutcome {
 pub enum TargetClaim {
     /// The target row moved `Scheduled → Running`; dispatch may proceed.
     Claimed,
+    /// A sibling run already owns this target; the new run remains scheduled.
+    WaitingForActiveRun { run_id: String },
     /// Some other dispatch — possibly from a process that is gone — already
     /// claimed this target; it must not run again.
     AlreadyClaimed {
@@ -239,8 +241,23 @@ impl AutomationStore {
                     stored: existing.version,
                 });
             }
+            let definition_changed = automation.name != existing.name
+                || automation.instructions != existing.instructions
+                || automation.owner_environment_id != existing.owner_environment_id
+                || automation.harness != existing.harness
+                || automation.model != existing.model
+                || automation.targets != existing.targets
+                || automation.trigger != existing.trigger
+                || automation.enabled != existing.enabled
+                || automation.mode != existing.mode;
+            let now = chrono::Utc::now();
             let updated = Automation {
                 version: existing.version + 1,
+                schedule_start_at: if definition_changed {
+                    Some(now)
+                } else {
+                    existing.schedule_start_at
+                },
                 ..automation
             };
             let idx = self
@@ -249,6 +266,19 @@ impl AutomationStore {
                 .position(|a| a.id == updated.id)
                 .expect("existing automation");
             self.automations[idx] = updated.clone();
+            if definition_changed {
+                for run in self
+                    .runs
+                    .iter_mut()
+                    .filter(|run| run.automation_id == updated.id)
+                {
+                    cancel_scheduled_targets(
+                        run,
+                        "cancelled: automation definition changed before dispatch",
+                        now,
+                    );
+                }
+            }
             Ok(updated)
         } else {
             if automation.version != 1 {
@@ -257,6 +287,8 @@ impl AutomationStore {
             if self.automations.len() >= AUTOMATION_LIMIT {
                 return Err(AutomationStoreError::TooManyDefinitions);
             }
+            let mut automation = automation;
+            automation.schedule_start_at = Some(chrono::Utc::now());
             self.automations.push(automation.clone());
             Ok(automation)
         }
@@ -273,9 +305,26 @@ impl AutomationStore {
             .iter_mut()
             .find(|a| a.id == id)
             .ok_or(AutomationStoreError::NotFound)?;
+        let was_enabled = existing.enabled;
         existing.enabled = enabled;
+        if enabled
+            && !was_enabled
+            && matches!(
+                existing.trigger,
+                komet_proto::automation::AutomationTrigger::Recurring { .. }
+            )
+        {
+            existing.schedule_start_at = Some(chrono::Utc::now());
+        }
         existing.version += 1;
-        Ok(existing.clone())
+        let updated = existing.clone();
+        if !enabled {
+            let now = chrono::Utc::now();
+            for run in self.runs.iter_mut().filter(|run| run.automation_id == id) {
+                cancel_scheduled_targets(run, "cancelled: automation paused before dispatch", now);
+            }
+        }
+        Ok(updated)
     }
 
     /// Delete a definition and its whole run history: dangling records would
@@ -324,6 +373,38 @@ impl AutomationStore {
         Ok(RunRequestOutcome::Recorded(run))
     }
 
+    /// Persist a one-time occurrence that was already past when this engine
+    /// started. The source key is the same stable schedule key used by normal
+    /// dispatch, so a later scheduler tick cannot turn it into a run.
+    pub fn mark_missed(
+        &mut self,
+        automation_id: &str,
+        source_id: &str,
+    ) -> Result<RunRequestOutcome, AutomationStoreError> {
+        let automation = self
+            .get(automation_id)
+            .ok_or(AutomationStoreError::NotFound)?;
+        if let Some(index) = self
+            .runs
+            .iter()
+            .position(|run| run.automation_id == automation_id && run.source_id == source_id)
+        {
+            let existing = &mut self.runs[index];
+            if existing
+                .targets
+                .iter()
+                .any(|target| target.status == AutomationTargetRunStatus::Scheduled)
+            {
+                mark_run_missed(existing);
+            }
+            return Ok(RunRequestOutcome::Existing(existing.clone()));
+        }
+        let mut run = new_run(&automation, source_id);
+        mark_run_missed(&mut run);
+        self.runs.push(run.clone());
+        Ok(RunRequestOutcome::Recorded(run))
+    }
+
     /// Atomically claim one `(automation_id, source_id, target)` triple: the
     /// claim ledger is the run record itself, so claims survive restarts. A
     /// stand-alone claim (no recorded run yet) creates the run first — its
@@ -333,6 +414,28 @@ impl AutomationStore {
         automation_id: &str,
         source_id: &str,
         target: &AutomationTarget,
+    ) -> Result<TargetClaim, AutomationStoreError> {
+        self.claim_target_inner(automation_id, source_id, target, false)
+    }
+
+    /// Claim with the active-run check in the same store transaction. The
+    /// mutex-backed service serializes this check with the durable transition,
+    /// so simultaneous occurrences cannot both enter the same project.
+    pub fn claim_target_exclusive(
+        &mut self,
+        automation_id: &str,
+        source_id: &str,
+        target: &AutomationTarget,
+    ) -> Result<TargetClaim, AutomationStoreError> {
+        self.claim_target_inner(automation_id, source_id, target, true)
+    }
+
+    fn claim_target_inner(
+        &mut self,
+        automation_id: &str,
+        source_id: &str,
+        target: &AutomationTarget,
+        exclusive: bool,
     ) -> Result<TargetClaim, AutomationStoreError> {
         let automation = self
             .get(automation_id)
@@ -349,23 +452,39 @@ impl AutomationStore {
             self.runs.push(run);
             id
         };
-        let row_status = || -> Option<AutomationTargetRunStatus> {
-            self.runs
-                .iter()
-                .find(|run| run.id == run_id)
-                .and_then(|run| {
-                    run.targets
-                        .iter()
-                        .find(|row| row.target == *target)
-                        .map(|row| row.status)
-                })
-        };
-        let current = row_status().ok_or(AutomationStoreError::NotFound)?;
+        let current = self
+            .runs
+            .iter()
+            .find(|run| run.id == run_id)
+            .and_then(|run| {
+                run.targets
+                    .iter()
+                    .find(|row| row.target == *target)
+                    .map(|row| row.status)
+            })
+            .ok_or(AutomationStoreError::NotFound)?;
         if current != AutomationTargetRunStatus::Scheduled {
             return Ok(TargetClaim::AlreadyClaimed {
                 run_id,
                 status: current,
             });
+        }
+        if exclusive
+            && self.runs.iter().any(|run| {
+                run.automation_id == automation_id
+                    && run.source_id != source_id
+                    && run.targets.iter().any(|row| {
+                        row.target == *target
+                            && matches!(
+                                row.status,
+                                AutomationTargetRunStatus::Running
+                                    | AutomationTargetRunStatus::Waiting
+                                    | AutomationTargetRunStatus::NeedsAttention
+                            )
+                    })
+            })
+        {
+            return Ok(TargetClaim::WaitingForActiveRun { run_id });
         }
         let Some(run) = self.runs.iter_mut().find(|run| run.id == run_id) else {
             return Err(AutomationStoreError::NotFound);
@@ -475,12 +594,44 @@ fn new_run(automation: &Automation, source_id: &str) -> AutomationRun {
     }
 }
 
+fn cancel_scheduled_targets(
+    run: &mut AutomationRun,
+    reason: &str,
+    cancelled_at: chrono::DateTime<chrono::Utc>,
+) {
+    for target in &mut run.targets {
+        if target.status == AutomationTargetRunStatus::Scheduled {
+            target.status = AutomationTargetRunStatus::Cancelled;
+            target.detail = Some(reason.into());
+        }
+    }
+    run.status = komet_proto::automation::aggregate_run_status(&run.targets);
+    if run.status.is_terminal() {
+        run.finished_at.get_or_insert(cancelled_at);
+    } else {
+        run.finished_at = None;
+    }
+}
+
+fn mark_run_missed(run: &mut AutomationRun) {
+    for target in &mut run.targets {
+        if target.status == AutomationTargetRunStatus::Scheduled {
+            target.status = AutomationTargetRunStatus::Missed;
+            target.detail = Some("missed: schedule occurrence elapsed before dispatch".into());
+        }
+    }
+    run.status = komet_proto::automation::aggregate_run_status(&run.targets);
+    run.finished_at = run.status.is_terminal().then(chrono::Utc::now);
+}
+
 fn recover_interrupted(run: &mut AutomationRun, recovered_at: chrono::DateTime<chrono::Utc>) {
     let mut touched = false;
     for row in &mut run.targets {
         if matches!(
             row.status,
-            AutomationTargetRunStatus::Running | AutomationTargetRunStatus::Waiting
+            AutomationTargetRunStatus::Running
+                | AutomationTargetRunStatus::Waiting
+                | AutomationTargetRunStatus::NeedsAttention
         ) {
             row.status = AutomationTargetRunStatus::Interrupted;
             row.detail = Some("interrupted: engine restarted mid-run".into());
@@ -490,7 +641,9 @@ fn recover_interrupted(run: &mut AutomationRun, recovered_at: chrono::DateTime<c
     if touched
         || matches!(
             run.status,
-            AutomationRunStatus::Running | AutomationRunStatus::Waiting
+            AutomationRunStatus::Running
+                | AutomationRunStatus::Waiting
+                | AutomationRunStatus::NeedsAttention
         )
     {
         run.status = AutomationRunStatus::Interrupted;
@@ -573,6 +726,27 @@ impl AutomationService {
         self.runs_tx.subscribe()
     }
 
+    /// Wait for every already-started automation target to reach a terminal
+    /// state. Scheduled work is intentionally left durable for the next engine.
+    pub async fn wait_for_idle(&self) {
+        let mut runs = self.watch_runs();
+        loop {
+            let active = runs.borrow_and_update().iter().any(|run| {
+                run.targets.iter().any(|target| {
+                    matches!(
+                        target.status,
+                        AutomationTargetRunStatus::Running
+                            | AutomationTargetRunStatus::Waiting
+                            | AutomationTargetRunStatus::NeedsAttention
+                    )
+                })
+            });
+            if !active || runs.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
     // -- Reads ---------------------------------------------------------------
     pub fn automations(&self) -> Vec<Automation> {
         self.store
@@ -625,6 +799,14 @@ impl AutomationService {
         self.with_store(|store| store.request_run(automation_id, source_id))
     }
 
+    pub fn mark_missed(
+        &self,
+        automation_id: &str,
+        source_id: &str,
+    ) -> Result<RunRequestOutcome, AutomationStoreError> {
+        self.with_store(|store| store.mark_missed(automation_id, source_id))
+    }
+
     pub fn claim_target(
         &self,
         automation_id: &str,
@@ -632,6 +814,15 @@ impl AutomationService {
         target: &AutomationTarget,
     ) -> Result<TargetClaim, AutomationStoreError> {
         self.with_store(|store| store.claim_target(automation_id, source_id, target))
+    }
+
+    pub fn claim_target_exclusive(
+        &self,
+        automation_id: &str,
+        source_id: &str,
+        target: &AutomationTarget,
+    ) -> Result<TargetClaim, AutomationStoreError> {
+        self.with_store(|store| store.claim_target_exclusive(automation_id, source_id, target))
     }
 
     pub fn record_target(
@@ -689,6 +880,7 @@ mod tests {
             },
             enabled: true,
             mode: Default::default(),
+            schedule_start_at: None,
         }
     }
 
@@ -819,10 +1011,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let service = AutomationService::open(dir.path()).unwrap();
         service.upsert(definition("a-4")).unwrap();
+        service
+            .request_run("a-4", "schedule:2030-01-01T10:00:00+00:00")
+            .unwrap();
 
         let paused = service.set_enabled("a-4", false).unwrap();
         assert!(!paused.enabled);
         assert_eq!(paused.version, 2, "pause bumps the definition version");
+        let cancelled = service.runs(Some("a-4"), None);
+        assert_eq!(cancelled[0].status, AutomationRunStatus::Paused);
+        assert_eq!(
+            cancelled[0].targets[0].status,
+            AutomationTargetRunStatus::Cancelled
+        );
 
         let resumed_store = AutomationStore::load(dir.path()).unwrap();
         assert!(
@@ -886,6 +1087,256 @@ mod tests {
             untouched.status,
             AutomationRunStatus::Scheduled,
             "a never-dispatched scheduled record stays durable, not recovered"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_idle_blocks_until_active_target_settles() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = std::sync::Arc::new(AutomationService::open(dir.path()).unwrap());
+        service.upsert(definition("a-drain")).unwrap();
+        let RunRequestOutcome::Recorded(run) =
+            service.request_run("a-drain", "manual:drain").unwrap()
+        else {
+            unreachable!()
+        };
+        service
+            .claim_target_exclusive("a-drain", "manual:drain", &target())
+            .unwrap();
+
+        let mut wait = {
+            let service = service.clone();
+            tokio::spawn(async move { service.wait_for_idle().await })
+        };
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut wait)
+                .await
+                .is_err()
+        );
+        assert!(
+            service
+                .runs(Some("a-drain"), None)
+                .iter()
+                .any(|run| run.status == AutomationRunStatus::Running)
+        );
+
+        service
+            .settle_target(
+                &run.id,
+                &target(),
+                AutomationTargetRunStatus::Succeeded,
+                None,
+                None,
+            )
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), wait)
+            .await
+            .expect("waiter wakes after the final target settles")
+            .unwrap();
+    }
+
+    #[test]
+    fn exclusive_claim_is_atomic_across_overlapping_occurrences() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = std::sync::Arc::new(AutomationService::open(dir.path()).unwrap());
+        service.upsert(definition("a-exclusive")).unwrap();
+        service.request_run("a-exclusive", "occurrence-a").unwrap();
+        service.request_run("a-exclusive", "occurrence-b").unwrap();
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+        let workers = ["occurrence-a", "occurrence-b"].map(|source| {
+            let service = service.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                service
+                    .claim_target_exclusive("a-exclusive", source, &target())
+                    .unwrap()
+            })
+        });
+        barrier.wait();
+        let claims = workers.map(|worker| worker.join().unwrap());
+
+        assert_eq!(
+            claims
+                .iter()
+                .filter(|claim| **claim == TargetClaim::Claimed)
+                .count(),
+            1,
+            "only one occurrence can claim a target at a time"
+        );
+        assert_eq!(
+            claims
+                .iter()
+                .filter(|claim| matches!(claim, TargetClaim::WaitingForActiveRun { .. }))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn missed_one_time_run_settles_only_unstarted_sibling_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = AutomationStore::load(dir.path()).unwrap();
+        let second = AutomationTarget {
+            environment_id: "local".into(),
+            space_id: "space-2".into(),
+        };
+        let mut automation = definition("a-partial-missed");
+        automation.targets.push(second);
+        store.upsert(automation).unwrap();
+        let RunRequestOutcome::Recorded(run) = store
+            .request_run("a-partial-missed", "schedule:2030-01-01T09:00:00+00:00")
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        store
+            .claim_target(
+                "a-partial-missed",
+                "schedule:2030-01-01T09:00:00+00:00",
+                &target(),
+            )
+            .unwrap();
+        store.save().unwrap();
+
+        let mut recovered = AutomationStore::load(dir.path()).unwrap();
+        recovered
+            .mark_missed("a-partial-missed", "schedule:2030-01-01T09:00:00+00:00")
+            .unwrap();
+        let settled = recovered.run(&run.id).unwrap();
+        assert_eq!(
+            settled.targets[0].status,
+            AutomationTargetRunStatus::Interrupted
+        );
+        assert_eq!(settled.targets[1].status, AutomationTargetRunStatus::Missed);
+        assert_eq!(settled.status, AutomationRunStatus::Interrupted);
+        assert!(settled.finished_at.is_some());
+        assert!(
+            settled
+                .targets
+                .iter()
+                .all(|row| row.status != AutomationTargetRunStatus::Scheduled)
+        );
+    }
+
+    #[test]
+    fn pausing_mixed_run_cancels_pending_siblings_and_settles_after_active_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = AutomationStore::load(dir.path()).unwrap();
+        let second = AutomationTarget {
+            environment_id: "local".into(),
+            space_id: "space-2".into(),
+        };
+        let mut automation = definition("a-pause-mixed");
+        automation.targets.push(second);
+        store.upsert(automation).unwrap();
+        let RunRequestOutcome::Recorded(run) =
+            store.request_run("a-pause-mixed", "manual:1").unwrap()
+        else {
+            unreachable!()
+        };
+        store
+            .claim_target("a-pause-mixed", "manual:1", &target())
+            .unwrap();
+
+        store.set_enabled("a-pause-mixed", false).unwrap();
+        let paused = store.run(&run.id).unwrap();
+        assert_eq!(paused.status, AutomationRunStatus::Running);
+        assert_eq!(
+            paused.targets[1].status,
+            AutomationTargetRunStatus::Cancelled
+        );
+
+        let settled = store
+            .settle_target(
+                &run.id,
+                &target(),
+                AutomationTargetRunStatus::Succeeded,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(settled.status, AutomationRunStatus::Paused);
+        assert!(settled.finished_at.is_some());
+    }
+
+    #[test]
+    fn editing_targets_cancels_pending_rows_and_new_runs_use_new_target_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = AutomationService::open(dir.path()).unwrap();
+        service.upsert(definition("a-edit-targets")).unwrap();
+        let RunRequestOutcome::Recorded(old_run) = service
+            .request_run("a-edit-targets", "schedule:2030-01-01T09:00:00+00:00")
+            .unwrap()
+        else {
+            unreachable!()
+        };
+
+        let mut edited = service.get("a-edit-targets").unwrap();
+        edited.targets.push(AutomationTarget {
+            environment_id: "local".into(),
+            space_id: "space-2".into(),
+        });
+        service.upsert(edited).unwrap();
+
+        let old_run = service.run(&old_run.id).unwrap();
+        assert_eq!(old_run.status, AutomationRunStatus::Paused);
+        assert_eq!(old_run.targets.len(), 1);
+        assert_eq!(
+            old_run.targets[0].status,
+            AutomationTargetRunStatus::Cancelled
+        );
+        assert!(
+            old_run.targets[0]
+                .detail
+                .as_deref()
+                .unwrap()
+                .contains("definition changed")
+        );
+
+        let RunRequestOutcome::Recorded(new_run) = service
+            .request_run("a-edit-targets", "manual:after-edit")
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(new_run.targets.len(), 2);
+    }
+
+    #[test]
+    fn changing_trigger_cancels_pending_occurrences_from_the_old_schedule() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = AutomationService::open(dir.path()).unwrap();
+        let mut initial = definition("a-edit-trigger");
+        initial.trigger = komet_proto::automation::AutomationTrigger::Recurring {
+            cadence: komet_proto::automation::RecurrenceCadence::EveryHours(1),
+            timezone: "UTC".into(),
+        };
+        service.upsert(initial).unwrap();
+        let RunRequestOutcome::Recorded(old_run) = service
+            .request_run("a-edit-trigger", "schedule:2030-01-01T09:00:00+00:00")
+            .unwrap()
+        else {
+            unreachable!()
+        };
+
+        let mut edited = service.get("a-edit-trigger").unwrap();
+        edited.trigger = komet_proto::automation::AutomationTrigger::Once {
+            at: chrono::Utc::now() + chrono::Duration::hours(1),
+        };
+        let expected_trigger = edited.trigger.clone();
+        service.upsert(edited).unwrap();
+
+        let old_run = service.run(&old_run.id).unwrap();
+        assert_eq!(old_run.status, AutomationRunStatus::Paused);
+        assert_eq!(
+            old_run.targets[0].status,
+            AutomationTargetRunStatus::Cancelled
+        );
+        assert_eq!(
+            service.get("a-edit-trigger").unwrap().trigger,
+            expected_trigger
         );
     }
 

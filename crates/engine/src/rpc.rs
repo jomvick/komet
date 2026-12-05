@@ -896,7 +896,7 @@ impl EngineRpc {
             ));
         }
         let run_id = match service
-            .claim_target(&automation.id, source_id, target)
+            .claim_target_exclusive(&automation.id, source_id, target)
             .map_err(|error| RpcError::Failed(error.to_string()))?
         {
             crate::TargetClaim::Claimed => service
@@ -905,7 +905,8 @@ impl EngineRpc {
                 .find(|run| run.source_id == source_id)
                 .map(|run| run.id)
                 .ok_or_else(|| RpcError::Failed("automation run record disappeared".into()))?,
-            crate::TargetClaim::AlreadyClaimed { run_id, .. } => {
+            crate::TargetClaim::WaitingForActiveRun { run_id }
+            | crate::TargetClaim::AlreadyClaimed { run_id, .. } => {
                 return service
                     .run(&run_id)
                     .ok_or_else(|| RpcError::Failed("automation run record disappeared".into()));

@@ -35,6 +35,10 @@ pub struct Automation {
     pub enabled: bool,
     #[serde(default)]
     pub mode: AutomationMode,
+    /// Durable activation boundary for recurring schedules. Set by the engine
+    /// when a definition is created, its trigger changes, or it is resumed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_start_at: Option<DateTime<Utc>>,
 }
 
 fn default_enabled() -> bool {
@@ -156,12 +160,23 @@ impl AutomationTrigger {
     /// Calculate the first occurrence strictly after `after`; missed occurrences
     /// are skipped rather than returned as a backlog.
     pub fn next_occurrence(&self, after: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        self.next_occurrence_after(after, after)
+    }
+
+    /// Calculate the first occurrence after `after` while retaining the cadence
+    /// phase established at `anchor`. Calendar recurrences already have a fixed
+    /// wall-clock phase; this matters for elapsed-hour recurrences.
+    pub fn next_occurrence_after(
+        &self,
+        anchor: DateTime<Utc>,
+        after: DateTime<Utc>,
+    ) -> Option<DateTime<Utc>> {
         match self {
             Self::Manual => None,
             Self::Once { at } => (*at > after).then_some(*at),
             Self::Recurring { cadence, timezone } => {
                 let tz = Tz::from_str(timezone).ok()?;
-                cadence.next_after(after, tz)
+                cadence.next_after(anchor, after, tz)
             }
             Self::Event { .. } => None,
         }
@@ -194,10 +209,22 @@ impl RecurrenceCadence {
         }
     }
 
-    fn next_after(self, after: DateTime<Utc>, timezone: Tz) -> Option<DateTime<Utc>> {
+    fn next_after(
+        self,
+        anchor: DateTime<Utc>,
+        after: DateTime<Utc>,
+        timezone: Tz,
+    ) -> Option<DateTime<Utc>> {
         match self {
             Self::EveryHours(hours) => {
-                after.checked_add_signed(chrono::Duration::hours(i64::from(hours)))
+                let interval_ms = chrono::Duration::hours(i64::from(hours)).num_milliseconds();
+                if interval_ms <= 0 {
+                    return None;
+                }
+                let elapsed_ms = after.signed_duration_since(anchor).num_milliseconds();
+                let intervals = elapsed_ms.div_euclid(interval_ms).checked_add(1)?.max(1);
+                let offset_ms = interval_ms.checked_mul(intervals)?;
+                anchor.checked_add_signed(chrono::Duration::milliseconds(offset_ms))
             }
             Self::Daily { hour, minute } => {
                 self.next_calendar_time(after, timezone, hour, minute, None)
@@ -288,6 +315,7 @@ pub enum AutomationTargetRunStatus {
     Succeeded,
     Failed,
     Interrupted,
+    Missed,
     Unavailable,
     Cancelled,
 }
@@ -310,6 +338,7 @@ impl AutomationTargetRunStatus {
             Self::Succeeded
                 | Self::Failed
                 | Self::Interrupted
+                | Self::Missed
                 | Self::Unavailable
                 | Self::Cancelled
         )
@@ -320,7 +349,7 @@ impl AutomationRunStatus {
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
-            Self::Succeeded | Self::Failed | Self::Interrupted | Self::Missed
+            Self::Succeeded | Self::Failed | Self::Interrupted | Self::Missed | Self::Paused
         )
     }
 }
@@ -339,13 +368,22 @@ pub fn aggregate_run_status(targets: &[AutomationTargetRun]) -> AutomationRunSta
         AutomationRunStatus::Waiting
     } else if any(T::Scheduled) {
         AutomationRunStatus::Scheduled
+    } else if targets.iter().all(|t| t.status == T::Missed) {
+        AutomationRunStatus::Missed
     } else if targets.iter().all(|t| t.status == T::Succeeded) {
         AutomationRunStatus::Succeeded
     } else if targets
         .iter()
-        .all(|t| matches!(t.status, T::Interrupted | T::Cancelled))
+        .all(|t| matches!(t.status, T::Interrupted | T::Missed | T::Cancelled))
+        && any(T::Interrupted)
     {
         AutomationRunStatus::Interrupted
+    } else if targets
+        .iter()
+        .all(|t| matches!(t.status, T::Succeeded | T::Cancelled))
+        && any(T::Cancelled)
+    {
+        AutomationRunStatus::Paused
     } else {
         AutomationRunStatus::Failed
     }
@@ -418,6 +456,7 @@ mod tests {
             },
             enabled: true,
             mode: AutomationMode::ReadOnly,
+            schedule_start_at: None,
         }
     }
 
@@ -464,6 +503,14 @@ mod tests {
             agg(&[T::Cancelled, T::Interrupted]),
             AutomationRunStatus::Interrupted
         );
+        assert_eq!(agg(&[T::Missed, T::Missed]), AutomationRunStatus::Missed);
+        assert_eq!(
+            agg(&[T::Succeeded, T::Cancelled]),
+            AutomationRunStatus::Paused
+        );
+        assert_eq!(agg(&[T::Failed, T::Cancelled]), AutomationRunStatus::Failed);
+        assert!(T::Missed.is_terminal());
+        assert!(AutomationRunStatus::Paused.is_terminal());
         assert_eq!(
             agg(&[T::Succeeded, T::Scheduled]),
             AutomationRunStatus::Scheduled

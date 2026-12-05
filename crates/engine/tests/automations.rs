@@ -51,6 +51,7 @@ async fn automations_are_durable_and_run_requests_are_idempotent() {
         },
         enabled: true,
         mode: Default::default(),
+        schedule_start_at: None,
     };
     let saved: Automation = rpc
         .call_as(
@@ -146,6 +147,117 @@ async fn automations_are_durable_and_run_requests_are_idempotent() {
     assert_eq!(reloaded.automations.runs(None, None).len(), 1);
 }
 
+#[tokio::test]
+async fn active_target_run_blocks_scheduled_overlap_until_it_finishes() {
+    let dirs = tempfile::tempdir().expect("tempdir");
+    let core = assemble(&dirs.path().join("engine"));
+    let project_dir = dirs.path().join("project");
+    std::fs::create_dir_all(&project_dir).expect("project dir");
+    core.workspace
+        .create_space(
+            "space-1",
+            &core.device_id,
+            project_dir.to_str().unwrap(),
+            Some("Project One".into()),
+            false,
+        )
+        .expect("register project");
+    let automation = Automation {
+        id: "automation-overlap".into(),
+        version: 1,
+        name: "Overlap test".into(),
+        instructions: "Review the project.".into(),
+        owner_environment_id: "local".into(),
+        harness: HarnessId::Mock,
+        model: None,
+        targets: vec![AutomationTarget {
+            environment_id: "local".into(),
+            space_id: "space-1".into(),
+        }],
+        trigger: AutomationTrigger::Manual,
+        enabled: true,
+        mode: AutomationMode::ReadOnly,
+        schedule_start_at: None,
+    };
+    core.automations.upsert(automation).unwrap();
+    let target = core.automations.get("automation-overlap").unwrap().targets[0].clone();
+    let active = match core
+        .automations
+        .request_run("automation-overlap", "manual:active")
+        .unwrap()
+    {
+        komet_engine::RunRequestOutcome::Recorded(run) => run,
+        _ => panic!("first run should be recorded"),
+    };
+    core.automations
+        .claim_target("automation-overlap", "manual:active", &target)
+        .unwrap();
+    let pending = match core
+        .automations
+        .request_run("automation-overlap", "schedule:2030-01-01T11:00:00+00:00")
+        .unwrap()
+    {
+        komet_engine::RunRequestOutcome::Recorded(run) => run,
+        _ => panic!("second run should be recorded"),
+    };
+    let rpc = memory_client(core.rpc_service());
+
+    let blocked: AutomationRun = rpc
+        .call_as(
+            methods::DISPATCH_AUTOMATION_TARGET,
+            serde_json::json!({
+                "automationId": "automation-overlap",
+                "sourceId": "schedule:2030-01-01T11:00:00+00:00",
+                "target": target,
+            }),
+        )
+        .await
+        .expect("active run coalesces the scheduled target");
+    assert_eq!(blocked.id, pending.id);
+    assert_eq!(
+        blocked.targets[0].status,
+        AutomationTargetRunStatus::Scheduled
+    );
+    assert!(blocked.targets[0].chat_id.is_none());
+
+    core.automations
+        .record_target(
+            &active.id,
+            &target,
+            AutomationTargetRunStatus::Succeeded,
+            None,
+            None,
+        )
+        .unwrap();
+    core.automations
+        .set_run_status(
+            &active.id,
+            AutomationRunStatus::Succeeded,
+            Some(chrono::Utc::now()),
+        )
+        .unwrap();
+    let started: AutomationRun = rpc
+        .call_as(
+            methods::DISPATCH_AUTOMATION_TARGET,
+            serde_json::json!({
+                "automationId": "automation-overlap",
+                "sourceId": "schedule:2030-01-01T11:00:00+00:00",
+                "target": target,
+            }),
+        )
+        .await
+        .expect("pending target starts after the active run settles");
+    assert_eq!(started.id, pending.id);
+    assert_eq!(
+        started.targets[0].status,
+        AutomationTargetRunStatus::Running
+    );
+    assert!(started.targets[0].chat_id.is_some());
+
+    drop(rpc);
+    core.shutdown().await;
+}
+
 fn assemble_with_mock(dir: &std::path::Path, script: Vec<AgentEvent>) -> EngineCore {
     std::fs::create_dir_all(dir).expect("create data dir");
     let registry = Arc::new(HarnessRegistry::new());
@@ -195,6 +307,7 @@ async fn run_to_completion(script: Vec<AgentEvent>) -> (AutomationRun, Automatio
         trigger: AutomationTrigger::Manual,
         enabled: true,
         mode: AutomationMode::ReadOnly,
+        schedule_start_at: None,
     };
     let _: Automation = rpc
         .call_as(

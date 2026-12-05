@@ -246,6 +246,7 @@ impl AutomationsPage {
             trigger: AutomationTrigger::Manual,
             mode: self.mode,
             enabled: true,
+            schedule_start_at: None,
         };
         self.error = None;
         self.loading = true;
