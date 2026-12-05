@@ -58,6 +58,30 @@ Explicit `sandbox_options` are validated by the engine (`validate_run_request`) 
 - **OpenCode:** the access chip always produces an `OPENCODE_CONFIG_CONTENT` overlay (`SandboxOptions.opencode` when set, otherwise `from_level(sandbox)`). Komet generates a minimal `opencode.json` and passes its CONTENT through the env var (final-precedence), so the user's own config is not touched. Configured native MCP servers are disabled in that child process only; Komet-injected servers remain opt-in per prompt. The bare per-tool fields `read`, `edit`, `external_directory`, `webfetch`, `websearch` are emitted alongside the `bash` pattern map; a bare field set AND present in `unscoped_actions` wins (no duplicate key). **Merge semantics validated live against opencode CLI 1.18.23** (`opencode debug config`, 2026-08-28): (1) `OPENCODE_CONFIG_CONTENT` wins over a project `opencode.json` for the `"*"` fallback — the old `OPENCODE_CONFIG` file mechanism LOST to project config (a project `allow` overrode the overlay's `ask`, silently weakening it); (2) the merge is deep — project-specific pattern entries (e.g. `git commit: allow`) survive the overlay, so komet's AllowAlways pattern updates still compose with user config. Residual: a live behavioral check that an `ask` pattern actually prompts through the ACP session (config-level precedence is verified; the ACP permission-bridge covers the runtime side and is integration-tested against the harness fixture).
 - **Sandbox `ask` (Paseo parity):** when an agent requests a tool permission at runtime (`session/request_permission`), komet surfaces it as a blocking `PermissionRequested` panel and only answers the agent after the user's decision; Deny also interrupts the run. Harnesses without an interactive permission surface (and decision races with a dead run) degrade to **Deny/cancelled — never a silent allow**.
 
+### Automation runs in Claude read-only mode
+
+Claude automations configured as read-only use a dedicated `automation_read_only`
+permission policy: read/search tools and shell commands are approved without a
+permission prompt, while file-writing tools are denied immediately with an
+`Automation is read-only` explanation. This changes only Claude `can_use_tool`
+requests for automation runs; interactive Claude sessions keep the normal
+permission bridge. `AskUserQuestion` still reaches the user input bridge, and
+unknown or mutating tools (including MCP tools) still require the normal
+permission decision. The automation also enables Claude's sandbox, configures
+its filesystem `denyWrite` for `/`, disables unsandboxed-command fallback, and
+fails closed if Claude cannot provide the sandbox. This is still a CLI-level
+sandbox, not an OS isolation boundary (see above).
+
+### Automation runs in edit mode
+
+Automations set to "Can edit" run with `auto_approve` and no `SandboxOptions`,
+in a fresh `komet/<name>` git worktree created off the project's current branch.
+The worktree keeps the user's own checkout untouched, but it is **not** a write
+boundary: for harnesses where auto-approve bypasses permissions (Claude gets
+`--dangerously-skip-permissions`), the agent can reach anything your user can.
+Use edit mode only on projects and machines you would trust an unattended agent
+with; prefer read-only otherwise.
+
 ### External MCP integrations
 
 - Composio uses its current Platform REST API v3.1 session endpoints from the Rust engine; the official SDKs are Python and TypeScript, with no Rust SDK. Each user supplies a Composio Platform project API key. Komet validates it, stores it only in the device OS credential store, and scopes Composio sessions to the stable Komet device ID. The key is never serialized into sync documents, the MCP secret file, agent process arguments, logs, or RPC replies.

@@ -426,6 +426,32 @@ impl AutomationStore {
         run.finished_at = finished_at;
         Ok(run.clone())
     }
+
+    /// Record one target's status and derive the run's status from all of its
+    /// targets in the same write, so concurrent target settlements can't
+    /// leave a stale run-level status behind.
+    pub fn settle_target(
+        &mut self,
+        run_id: &str,
+        target: &AutomationTarget,
+        status: AutomationTargetRunStatus,
+        chat_id: Option<String>,
+        detail: Option<String>,
+    ) -> Result<AutomationRun, AutomationStoreError> {
+        self.record_target(run_id, target, status, chat_id, detail)?;
+        let run = self
+            .runs
+            .iter_mut()
+            .find(|run| run.id == run_id)
+            .ok_or(AutomationStoreError::NotFound)?;
+        run.status = komet_proto::automation::aggregate_run_status(&run.targets);
+        run.finished_at = if run.status.is_terminal() {
+            run.finished_at.or_else(|| Some(chrono::Utc::now()))
+        } else {
+            None
+        };
+        Ok(run.clone())
+    }
 }
 
 fn new_run(automation: &Automation, source_id: &str) -> AutomationRun {
@@ -627,6 +653,17 @@ impl AutomationService {
     ) -> Result<AutomationRun, AutomationStoreError> {
         self.with_store(|store| store.set_run_status(run_id, status, finished_at))
     }
+
+    pub fn settle_target(
+        &self,
+        run_id: &str,
+        target: &AutomationTarget,
+        status: AutomationTargetRunStatus,
+        chat_id: Option<String>,
+        detail: Option<String>,
+    ) -> Result<AutomationRun, AutomationStoreError> {
+        self.with_store(|store| store.settle_target(run_id, target, status, chat_id, detail))
+    }
 }
 
 #[cfg(test)]
@@ -651,6 +688,7 @@ mod tests {
                 at: chrono::Utc::now() + chrono::Duration::hours(1),
             },
             enabled: true,
+            mode: Default::default(),
         }
     }
 

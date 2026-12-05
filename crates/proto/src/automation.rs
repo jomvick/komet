@@ -33,10 +33,23 @@ pub struct Automation {
     pub trigger: AutomationTrigger,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+    #[serde(default)]
+    pub mode: AutomationMode,
 }
 
 fn default_enabled() -> bool {
     true
+}
+
+/// What an unattended run may do. `ReadOnly` keeps the agent sandboxed to
+/// reads; `Edit` writes only inside a fresh git worktree so the user's
+/// checkout is never touched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AutomationMode {
+    #[default]
+    ReadOnly,
+    Edit,
 }
 
 impl Automation {
@@ -290,6 +303,54 @@ pub struct AutomationTargetRun {
     pub detail: Option<String>,
 }
 
+impl AutomationTargetRunStatus {
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Succeeded
+                | Self::Failed
+                | Self::Interrupted
+                | Self::Unavailable
+                | Self::Cancelled
+        )
+    }
+}
+
+impl AutomationRunStatus {
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Succeeded | Self::Failed | Self::Interrupted | Self::Missed
+        )
+    }
+}
+
+/// Run-level status derived from its targets: attention first, then any
+/// in-flight target keeps the run open; once all settle, any non-success
+/// fails the run.
+pub fn aggregate_run_status(targets: &[AutomationTargetRun]) -> AutomationRunStatus {
+    use AutomationTargetRunStatus as T;
+    let any = |status: T| targets.iter().any(|t| t.status == status);
+    if any(T::NeedsAttention) {
+        AutomationRunStatus::NeedsAttention
+    } else if any(T::Running) {
+        AutomationRunStatus::Running
+    } else if any(T::Waiting) {
+        AutomationRunStatus::Waiting
+    } else if any(T::Scheduled) {
+        AutomationRunStatus::Scheduled
+    } else if targets.iter().all(|t| t.status == T::Succeeded) {
+        AutomationRunStatus::Succeeded
+    } else if targets
+        .iter()
+        .all(|t| matches!(t.status, T::Interrupted | T::Cancelled))
+    {
+        AutomationRunStatus::Interrupted
+    } else {
+        AutomationRunStatus::Failed
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutomationRun {
@@ -356,7 +417,57 @@ mod tests {
                 at: Utc.with_ymd_and_hms(2030, 1, 1, 10, 0, 0).unwrap(),
             },
             enabled: true,
+            mode: AutomationMode::ReadOnly,
         }
+    }
+
+    #[test]
+    fn mode_defaults_to_read_only_for_older_records() {
+        let mut json = serde_json::to_value(definition()).unwrap();
+        json.as_object_mut().unwrap().remove("mode");
+        let parsed: Automation = serde_json::from_value(json).unwrap();
+        assert_eq!(parsed.mode, AutomationMode::ReadOnly);
+    }
+
+    #[test]
+    fn run_status_aggregates_targets() {
+        use AutomationTargetRunStatus as T;
+        let agg = |statuses: &[T]| {
+            let rows: Vec<_> = statuses
+                .iter()
+                .map(|&status| AutomationTargetRun {
+                    target: AutomationTarget {
+                        environment_id: "local".into(),
+                        space_id: "s".into(),
+                    },
+                    status,
+                    chat_id: None,
+                    detail: None,
+                })
+                .collect();
+            aggregate_run_status(&rows)
+        };
+        assert_eq!(
+            agg(&[T::Succeeded, T::Running]),
+            AutomationRunStatus::Running
+        );
+        assert_eq!(
+            agg(&[T::Running, T::NeedsAttention]),
+            AutomationRunStatus::NeedsAttention
+        );
+        assert_eq!(
+            agg(&[T::Succeeded, T::Succeeded]),
+            AutomationRunStatus::Succeeded
+        );
+        assert_eq!(agg(&[T::Succeeded, T::Failed]), AutomationRunStatus::Failed);
+        assert_eq!(
+            agg(&[T::Cancelled, T::Interrupted]),
+            AutomationRunStatus::Interrupted
+        );
+        assert_eq!(
+            agg(&[T::Succeeded, T::Scheduled]),
+            AutomationRunStatus::Scheduled
+        );
     }
 
     #[test]

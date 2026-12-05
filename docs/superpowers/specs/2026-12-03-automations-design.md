@@ -55,7 +55,12 @@ The existing screenshot establishes the visual direction: compact Automations si
 - A target run creates a normal Komet session/transcript so existing activity, output, and history views remain reusable. Automation details link to each resulting session.
 - Offline target at dispatch: retain the due run as Waiting for environment and dispatch when that paired environment reconnects; never fall back to another machine or project path. Manual pause/delete cancels not-yet-dispatched items.
 - Concurrent triggers for the same automation/target coalesce while a run is active; no overlapping runs for the same target. Other targets can run independently.
-- Permission/question requests pause the run in Needs attention for user action. Do not auto-approve tools, prompts, or access. A run that fails on one target does not prevent other target runs and is reported per target.
+- Runs are unattended and pick an access mode per automation (decision 2026-12-05, supersedes "never auto-approve"):
+  - **Read-only** (default): `ReadOnly` sandbox with the provider read-only tables, `auto_approve` on. Restricted harnesses (Claude) still route prompts to the permission bridge rather than bypassing the sandbox.
+  - **Can edit**: a fresh `komet/<name>` worktree off the project's current branch, `WorkspaceWrite`, `auto_approve` on. The user's checkout is never written.
+  - Any prompt or question that still reaches the user shows the run as Needs attention; unanswered permission prompts auto-deny after 10 minutes so a run can't hang forever.
+  - A run that fails on one target does not prevent other target runs and is reported per target.
+- Run outcome comes from the session: `Done` Completed → Succeeded, Errored → Failed (with the error as detail), Interrupted → Interrupted; a rejected/expired run command → Failed. The run status is derived from its targets in the same store write.
 
 ## Architecture direction
 

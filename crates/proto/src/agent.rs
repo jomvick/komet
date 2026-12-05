@@ -736,6 +736,10 @@ pub struct ClaudeSandboxSettings {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ClaudeSandbox {
+    /// Automation-only permission policy: allow read/search/shell tool calls
+    /// without prompting, while immediately denying file writes.
+    #[serde(default)]
+    pub automation_read_only: bool,
     /// Paseo `enabled`: explicit sandbox on/off switch. `Some(false)` turns the
     /// whole Claude sandbox translation OFF (no permission table, no settings
     /// sandbox) — the other fields become no-ops. Absent/`true` = enabled.

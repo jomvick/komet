@@ -82,6 +82,23 @@ case "$first" in
   emit '{"type":"result","subtype":"success","result":"wrapped up","errors":[],"usage":{"input_tokens":3,"output_tokens":3},"session_id":"sess-wake"}'
   ;;
 
+*scenario:automation-read-only*)
+  emit '{"type":"system","subtype":"init","model":"claude-fable-5","tools":["Read","Bash","Edit"],"cwd":"/tmp","session_id":"sess-automation"}'
+  emit '{"type":"control_request","request_id":"auto-read","request":{"subtype":"can_use_tool","tool_name":"Read","input":{"file_path":"README.md"}}}'
+  read -r read_resp || exit 1
+  case "$read_resp" in *'"request_id":"auto-read"'*'"behavior":"allow"'*) ;; *) exit 2 ;; esac
+  emit '{"type":"control_request","request_id":"auto-shell","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"git status --short"}}}'
+  read -r shell_resp || exit 1
+  case "$shell_resp" in *'"request_id":"auto-shell"'*'"behavior":"allow"'*) ;; *) exit 3 ;; esac
+  emit '{"type":"control_request","request_id":"auto-write","request":{"subtype":"can_use_tool","tool_name":"Edit","input":{"file_path":"src/lib.rs","new_string":"bad"}}}'
+  read -r write_resp || exit 1
+  case "$write_resp" in *'"request_id":"auto-write"'*'"behavior":"deny"'*'Automation is read-only'*) ;; *) exit 4 ;; esac
+  emit '{"type":"control_request","request_id":"auto-question","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"header":"Choice","question":"Pick one","options":["A","B"]}]}}}'
+  read -r question_resp || exit 1
+  case "$question_resp" in *'"behavior":"allow"'*'"Pick one":"B"'*) ;; *) exit 5 ;; esac
+  emit '{"type":"result","subtype":"success","result":"read-only automation completed","errors":[],"usage":{"input_tokens":1,"output_tokens":1},"session_id":"sess-automation"}'
+  ;;
+
 *scenario:askuser*)
   emit '{"type":"system","subtype":"init","model":"claude-fable-5","tools":["Bash"],"cwd":"/tmp","session_id":"sess-ask"}'
   # A plain tool permission request: must be auto-allowed.
