@@ -72,6 +72,16 @@ its filesystem `denyWrite` for `/`, disables unsandboxed-command fallback, and
 fails closed if Claude cannot provide the sandbox. This is still a CLI-level
 sandbox, not an OS isolation boundary (see above).
 
+### Automation runs in edit mode
+
+Automations set to "Can edit" run with `auto_approve` and no `SandboxOptions`,
+in a fresh `komet/<name>` git worktree created off the project's current branch.
+The worktree keeps the user's own checkout untouched, but it is **not** a write
+boundary: for harnesses where auto-approve bypasses permissions (Claude gets
+`--dangerously-skip-permissions`), the agent can reach anything your user can.
+Use edit mode only on projects and machines you would trust an unattended agent
+with; prefer read-only otherwise.
+
 ### External MCP integrations
 
 - Composio uses its current Platform REST API v3.1 session endpoints from the Rust engine; the official SDKs are Python and TypeScript, with no Rust SDK. Each user supplies a Composio Platform project API key. Komet validates it, stores it only in the device OS credential store, and scopes Composio sessions to the stable Komet device ID. The key is never serialized into sync documents, the MCP secret file, agent process arguments, logs, or RPC replies.
