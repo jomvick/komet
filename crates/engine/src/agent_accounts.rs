@@ -5543,7 +5543,7 @@ impl AgentAccounts {
                 {
                     let mut windows = parse_antigravity_quota_response(&body);
                     if !windows.is_empty() {
-                        if !has_all_antigravity_groups(&windows) {
+                        if !has_gemini_quota(&windows) {
                             let flat_url = format!(
                                 "http://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/RetrieveUserQuota"
                             );
@@ -5564,7 +5564,7 @@ impl AgentAccounts {
                                 );
                             }
                         }
-                        if has_all_antigravity_groups(&windows) {
+                        if has_gemini_quota(&windows) {
                             return Some(windows);
                         }
                         ls_windows = windows;
@@ -5721,7 +5721,7 @@ impl AgentAccounts {
         body: &serde_json::Value,
         windows: &mut Vec<AgentUsageWindow>,
     ) {
-        if has_all_antigravity_groups(windows) {
+        if has_gemini_quota(windows) {
             return;
         }
         let flat = endpoint.replace("retrieveUserQuotaSummary", "retrieveUserQuota");
@@ -7539,10 +7539,8 @@ fn scan_google_url(output: &str) -> Option<String> {
     None
 }
 
-fn has_all_antigravity_groups(windows: &[AgentUsageWindow]) -> bool {
-    ["Gemini", "Claude/GPT"]
-        .iter()
-        .all(|label| windows.iter().any(|window| window.label == *label))
+fn has_gemini_quota(windows: &[AgentUsageWindow]) -> bool {
+    windows.iter().any(|window| window.label == "Gemini")
 }
 
 fn merge_missing_windows(
@@ -7566,10 +7564,12 @@ fn parse_antigravity_quota_response(body: &serde_json::Value) -> Vec<AgentUsageW
     if let Some(groups) = resp.get("groups").and_then(|g| g.as_array()) {
         for group in groups {
             let group_name = str_field(group, "displayName").unwrap_or_default();
-            let short_label = if group_name.contains("Gemini") {
+            let normalized_name = group_name.to_ascii_lowercase();
+            if normalized_name.contains("claude") || normalized_name.contains("gpt") {
+                continue;
+            }
+            let short_label = if normalized_name.contains("gemini") {
                 "Gemini"
-            } else if group_name.contains("Claude") || group_name.contains("GPT") {
-                "Claude/GPT"
             } else if !group_name.is_empty() {
                 &group_name
             } else {
@@ -7618,6 +7618,10 @@ fn parse_antigravity_quota_response(body: &serde_json::Value) -> Vec<AgentUsageW
                 let name = str_field(bucket, "displayName")
                     .or_else(|| str_field(bucket, "modelId"))
                     .unwrap_or_else(|| "Quota".to_string());
+                let normalized_name = name.to_ascii_lowercase();
+                if normalized_name.contains("claude") || normalized_name.contains("gpt") {
+                    continue;
+                }
                 let resets_at = parse_when(bucket.get("resetTime"))
                     .or_else(|| parse_when(bucket.get("reset_time")));
                 windows.push(AgentUsageWindow {
@@ -7633,8 +7637,8 @@ fn parse_antigravity_quota_response(body: &serde_json::Value) -> Vec<AgentUsageW
     windows
 }
 
-/// Group the flat `retrieveUserQuota` buckets (one per model) into the family
-/// labels the summary endpoint uses. `chat_*` buckets carry no quota window.
+/// Keep only supported Gemini quotas from flat `retrieveUserQuota` buckets.
+/// `chat_*` buckets and retired model families carry no displayed quota.
 fn parse_antigravity_flat_quota(body: &serde_json::Value) -> Vec<AgentUsageWindow> {
     let resp = body.get("response").unwrap_or(body);
     let mut groups: Vec<AgentUsageWindow> = Vec::new();
@@ -7653,8 +7657,6 @@ fn parse_antigravity_flat_quota(body: &serde_json::Value) -> Vec<AgentUsageWindo
         let model = model.to_ascii_lowercase();
         let label = if model.contains("gemini") {
             "Gemini"
-        } else if model.contains("claude") || model.contains("gpt") {
-            "Claude/GPT"
         } else {
             continue;
         };
@@ -9280,15 +9282,13 @@ mod tests {
         });
 
         let windows = parse_antigravity_quota_response(&json);
-        assert_eq!(windows.len(), 2);
+        assert_eq!(windows.len(), 1);
+        assert!(has_gemini_quota(&windows));
         assert_eq!(windows[0].label, "Gemini");
         assert!((windows[0].used_fraction - 0.0).abs() < 0.01);
         assert!(windows[0].resets_at.is_some());
         assert_eq!(windows[0].window_seconds, Some(604_800));
-
-        assert_eq!(windows[1].label, "Claude/GPT");
-        assert!((windows[1].used_fraction - 0.84).abs() < 0.01);
-        assert!(windows[1].resets_at.is_some());
+        assert!(!windows.iter().any(|window| window.label == "Claude/GPT"));
     }
 
     #[test]
@@ -9319,12 +9319,11 @@ mod tests {
             }
         });
         let windows = parse_antigravity_quota_response(&json);
-        assert_eq!(windows.len(), 2);
+        assert_eq!(windows.len(), 1);
         assert_eq!(windows[0].label, "Gemini");
         assert!((windows[0].used_fraction - 0.75).abs() < 0.01);
         assert!(windows[0].resets_at.is_some());
-        assert_eq!(windows[1].label, "Claude/GPT");
-        assert!((windows[1].used_fraction - 0.4).abs() < 0.01);
+        assert!(!windows.iter().any(|window| window.label == "Claude/GPT"));
     }
 
     #[test]
@@ -9340,13 +9339,29 @@ mod tests {
             ]
         });
         let windows = parse_antigravity_flat_quota(&json);
-        assert_eq!(windows.len(), 2);
-        assert_eq!(windows[0].label, "Claude/GPT");
-        assert!((windows[0].used_fraction - 1.0).abs() < 0.01);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].label, "Gemini");
+        assert!((windows[0].used_fraction - 0.7).abs() < 0.01);
         assert!(windows[0].resets_at.is_some());
-        assert_eq!(windows[1].label, "Gemini");
-        assert!((windows[1].used_fraction - 0.7).abs() < 0.01);
-        assert!(windows[1].resets_at.is_some());
+    }
+
+    #[test]
+    fn antigravity_quota_hides_retired_providers_even_in_bucket_fallback() {
+        let response = serde_json::json!({
+            "response": {
+                "groups": [{
+                    "displayName": "Claude and GPT models",
+                    "buckets": [{ "usedFraction": 1.0 }]
+                }],
+                "buckets": [{
+                    "displayName": "Claude/GPT",
+                    "modelId": "claude-sonnet-4-6",
+                    "remainingFraction": 0.0
+                }]
+            }
+        });
+        assert!(parse_antigravity_quota_response(&response).is_empty());
+        assert!(!has_gemini_quota(&[]));
     }
 
     #[test]

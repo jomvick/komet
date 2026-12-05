@@ -16,7 +16,7 @@ use std::path::PathBuf;
 
 use gpui::{
     AnyElement, App, Context, Entity, FocusHandle, Focusable as _, KeyDownEvent, SharedString,
-    Subscription, Task, Window, div, prelude::*, px,
+    Subscription, Task, Window, div, prelude::*, px, relative,
 };
 
 use komet_engine::registry::HarnessDescriptor;
@@ -3397,6 +3397,7 @@ impl Pickers {
         let rail: Option<AnyElement> = Some({
             let mut column = div()
                 .w(px(44.0))
+                .h(px(HEIGHT))
                 .flex_none()
                 .p(px(4.0))
                 .flex()
@@ -3709,6 +3710,7 @@ impl Pickers {
         };
 
         let pane = div()
+            .h(px(HEIGHT))
             .flex_1()
             .min_w_0()
             .flex()
@@ -3743,12 +3745,13 @@ impl Pickers {
             div()
                 .w(px(TRAITS_PANE_WIDTH))
                 .flex_none()
+                .self_start()
                 .border_l_1()
                 .border_color(crate::theme::hairline(0.07))
                 .child(
                     div()
                         .id("traits-pane-scroll")
-                        .size_full()
+                        .max_h(px(HEIGHT))
                         .overflow_y_scroll()
                         .track_scroll(&scroll)
                         .child(body),
@@ -3760,7 +3763,7 @@ impl Pickers {
             .h(px(HEIGHT))
             .flex()
             .flex_row()
-            .items_stretch()
+            .items_start()
             .children(rail)
             .child(pane)
             .children(traits_pane)
@@ -3801,8 +3804,8 @@ impl Pickers {
                 .flex_col()
                 .gap(px(1.0))
                 .px(px(10.0))
-                .pt(px(8.0))
-                .pb(px(7.0))
+                .pt(px(6.0))
+                .pb(px(4.0))
                 .border_b_1()
                 .border_color(crate::theme::hairline(0.07))
                 .child(
@@ -3826,37 +3829,104 @@ impl Pickers {
         );
         if !levels.is_empty() {
             let default_level = default_reasoning(&levels);
+            let current_index = current
+                .or(default_level)
+                .and_then(|current| levels.iter().position(|level| *level == current))
+                .unwrap_or(0);
+            let position = reasoning_slider_position(current_index, levels.len());
+            let current_label = SharedString::from(reasoning_label(levels[current_index]));
             sections.push(
                 div()
                     .flex()
                     .flex_col()
-                    // 2px row gap — the menu-column rhythm everywhere else
-                    // (model list, device switcher); without it adjacent
-                    // hover/selected washes fuse into one blob (user report).
                     .gap(px(2.0))
-                    .child(popover::menu_heading(&theme, "Reasoning"))
-                    .children(levels.into_iter().enumerate().map(|(ix, level)| {
-                        let is_active = current == Some(level);
-                        let is_default = default_level == Some(level);
-                        let row_model = model_id.clone();
-                        let mut row = popover::menu_row(
-                            &theme,
-                            is_active,
-                            format!("trait-reasoning-{model_id}-{ix}"),
-                            cx.entity_id(),
-                        )
-                        .id(SharedString::from(format!("reasoning-row-{model_id}-{ix}")))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.ensure_trait_target(harness, &row_model, cx);
-                            this.pick_reasoning(level, cx);
-                        }))
-                        .child(SharedString::from(reasoning_label(level)));
-                        row = row.child(div().flex_1());
-                        if is_default {
-                            row = row.child(default_badge(&theme));
-                        }
-                        row
-                    }))
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .pt(px(4.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .text_size(px(11.5))
+                            .child(div().text_color(theme.text_muted).child("Reasoning"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .text_color(theme.text)
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .child(current_label)
+                                    .when(current.is_none() || current == default_level, |el| {
+                                        el.child(default_badge(&theme))
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div().px(px(8.0)).pb(px(2.0)).child(
+                            div()
+                                .relative()
+                                .h(px(20.0))
+                                .flex()
+                                .flex_row()
+                                .items_stretch()
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .right_0()
+                                        .top(px(7.0))
+                                        .h(px(6.0))
+                                        .rounded_full()
+                                        .bg(theme.text_muted.opacity(0.28)),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left(relative(position))
+                                        .ml(px(-7.0))
+                                        .top(px(3.0))
+                                        .w(px(14.0))
+                                        .h(px(14.0))
+                                        .rounded(px(4.0))
+                                        .bg(theme.text)
+                                        .border_1()
+                                        .border_color(theme.text.opacity(0.12))
+                                        .shadow_sm(),
+                                )
+                                .children(levels.iter().enumerate().map(|(ix, level)| {
+                                    let row_model = model_id.clone();
+                                    let level = *level;
+                                    div()
+                                        .id(("reasoning-stop", ix))
+                                        .relative()
+                                        .flex_1()
+                                        .h_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.ensure_trait_target(harness, &row_model, cx);
+                                            this.pick_reasoning(level, cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .w(px(1.0))
+                                                .h(px(if ix == current_index { 6.0 } else { 8.0 }))
+                                                .rounded_full()
+                                                .bg(if ix == current_index {
+                                                    theme.text.opacity(0.45)
+                                                } else {
+                                                    theme.text_muted.opacity(0.45)
+                                                }),
+                                        )
+                                })),
+                        ),
+                    )
                     .into_any_element(),
             );
         }
@@ -3935,6 +4005,16 @@ impl Pickers {
             .pb(px(2.0))
             .children(sections)
             .into_any_element()
+    }
+}
+
+/// Position discrete reasoning choices at the center of their equal-width
+/// slider stops. A single available level stays centered.
+fn reasoning_slider_position(index: usize, count: usize) -> f32 {
+    if count <= 1 {
+        0.5
+    } else {
+        (index as f32 + 0.5) / count as f32
     }
 }
 
@@ -4516,6 +4596,14 @@ mod tests {
             reasoning_levels: Vec::new(),
             options: Vec::new(),
         }
+    }
+
+    #[test]
+    fn reasoning_slider_positions_follow_discrete_levels() {
+        assert!((reasoning_slider_position(0, 5) - 0.1).abs() < 1e-6);
+        assert!((reasoning_slider_position(2, 5) - 0.5).abs() < 1e-6);
+        assert!((reasoning_slider_position(4, 5) - 0.9).abs() < 1e-6);
+        assert!((reasoning_slider_position(0, 1) - 0.5).abs() < 1e-6);
     }
 
     #[test]

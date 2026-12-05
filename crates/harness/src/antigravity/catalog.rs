@@ -50,9 +50,14 @@ fn model(id: &str, label: &str, description: &str, options: Vec<ModelOption>) ->
     }
 }
 
-/// Effort already encoded in the model id (`gemini-3.8-flash-high`,
-/// `gpt-oss-120b-medium`, …). `agy` rejects a *different* `--effort` as a
+/// Effort already encoded in the model id (`gemini-3.8-flash-high`, …).
+/// `agy` rejects a *different* `--effort` as a
 /// conflict (`--model gemini-3.8-flash-high conflicts with --effort=medium`).
+fn retired_model(id: &str) -> bool {
+    let id = id.to_ascii_lowercase();
+    id.contains("claude") || id.contains("gpt")
+}
+
 fn baked_effort(model: &str) -> Option<&'static str> {
     if model.ends_with("-high") {
         Some("high")
@@ -65,11 +70,10 @@ fn baked_effort(model: &str) -> Option<&'static str> {
     }
 }
 
-/// Reasoning ladder advertised for a model. Claude rejects `--effort`
-/// outright, so it has no picker; suffixed Gemini/GPT ids expose the single
-/// baked tier (switching effort means picking a different model).
+/// Reasoning ladder advertised for a model. Suffixed Gemini ids expose the
+/// single baked tier (switching effort means picking a different model).
 pub(crate) fn ladder_for(id: &str) -> &'static [ReasoningLevel] {
-    if id.contains("claude") {
+    if retired_model(id) {
         return &[];
     }
     match baked_effort(id) {
@@ -84,14 +88,13 @@ pub(crate) fn ladder_for(id: &str) -> &'static [ReasoningLevel] {
 /// Map the reasoning level to the `--effort` flag value accepted by `agy`.
 ///
 /// `agy` only accepts `low`/`medium`/`high`, and only for models that neither
-/// bake effort into the id nor reject the flag (Claude: `--effort is not
-/// supported for model "claude-sonnet-4-6"`).
+/// bake effort into the id nor belong to a retired provider family.
 pub fn to_effort(level: Option<ReasoningLevel>, model: Option<&str>) -> Option<&'static str> {
     let model = match model {
         Some(m) if !m.is_empty() => m,
         _ => default_model(),
     };
-    if model.contains("claude") || baked_effort(model).is_some() {
+    if retired_model(model) || baked_effort(model).is_some() {
         return None;
     }
     match level? {
@@ -156,6 +159,7 @@ pub fn parse_models(output: &str) -> Vec<Model> {
         if !id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+            || retired_model(id)
         {
             continue;
         }
@@ -257,24 +261,6 @@ pub fn static_models() -> Vec<Model> {
             "Advanced reasoning and deep code analysis (fast)",
             vec![context_window()],
         ),
-        model(
-            "claude-sonnet-4-6",
-            "Claude Sonnet 4.6 (Thinking)",
-            "Anthropic hybrid reasoning model via Antigravity",
-            Vec::new(),
-        ),
-        model(
-            "claude-opus-4-6-thinking",
-            "Claude Opus 4.6 (Thinking)",
-            "Anthropic deep reasoning model via Antigravity",
-            Vec::new(),
-        ),
-        model(
-            "gpt-oss-120b-medium",
-            "GPT-OSS 120B (Medium)",
-            "Open-weights frontier model via Antigravity",
-            Vec::new(),
-        ),
     ]
 }
 
@@ -306,7 +292,7 @@ mod tests {
             to_effort(Some(ReasoningLevel::Ultra), Some("gemini-future")),
             Some("high")
         );
-        // Claude rejects --effort outright.
+        // Retired model families never receive an --effort flag.
         assert_eq!(
             to_effort(Some(ReasoningLevel::High), Some("claude-sonnet-4-6")),
             None
@@ -346,18 +332,38 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_models_exclude_retired_claude_and_gpt_entries() {
+        let parsed = parse_models(
+            "claude-sonnet-4-6 Claude Sonnet\nclaude-opus-4-6-thinking Claude Opus\ngpt-oss-120b-medium GPT OSS\ngemini-3.8-flash-high Gemini Flash\n",
+        );
+        assert_eq!(
+            parsed
+                .iter()
+                .map(|model| model.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["gemini-3.8-flash-high"]
+        );
+
+        let static_ids: Vec<String> = static_models().into_iter().map(|model| model.id).collect();
+        assert!(!static_ids.iter().any(|id| id.contains("claude")));
+        assert!(!static_ids.iter().any(|id| id.contains("gpt")));
+        assert!(ladder_for("claude-sonnet-4-6").is_empty());
+        assert!(ladder_for("gpt-oss-120b-medium").is_empty());
+    }
+
+    #[test]
     fn static_models_contain_defaults_and_flash() {
         let models = static_models();
         assert!(models.iter().any(|m| m.id == "gemini-3.8-flash-high"));
         assert!(models.iter().any(|m| m.id == "gemini-3.7-flash-high"));
         assert!(models.iter().any(|m| m.id == "gemini-3.1-pro-high"));
-        assert!(models.iter().any(|m| m.id == "claude-sonnet-4-6"));
+        assert!(!models.iter().any(|m| retired_model(&m.id)));
         assert!(models.iter().any(|m| m.id == default_model()));
     }
 
     #[test]
     fn parse_models_handles_carriage_returns_and_spinners() {
-        let sample = "⠋ Fetching available models...\r⠙ Fetching available models...\r\x1b[32mgemini-3.8-flash-high     Gemini 3.8 Flash (High)\x1b[0m\ngemini-3.8-flash-medium   Gemini 3.8 Flash (Medium)\nclaude-sonnet-4-6         Claude Sonnet 4.6 (Thinking)\n";
+        let sample = "⠋ Fetching available models...\r⠙ Fetching available models...\r\x1b[32mgemini-3.8-flash-high     Gemini 3.8 Flash (High)\x1b[0m\ngemini-3.8-flash-medium   Gemini 3.8 Flash (Medium)\n";
         let parsed = parse_models(sample);
         assert!(
             parsed
@@ -365,13 +371,7 @@ mod tests {
                 .any(|m| m.id == "gemini-3.8-flash-high" && m.label == "Gemini 3.8 Flash (High)")
         );
         assert!(parsed.iter().any(|m| m.id == "gemini-3.8-flash-medium"));
-        assert!(parsed.iter().any(|m| m.id == "claude-sonnet-4-6"));
         assert!(parsed.iter().any(|m| m.id == default_model()));
-        let claude = parsed.iter().find(|m| m.id == "claude-sonnet-4-6").unwrap();
-        assert!(
-            claude.reasoning_levels.is_empty(),
-            "Claude rejects --effort; no picker"
-        );
         let flash_high = parsed
             .iter()
             .find(|m| m.id == "gemini-3.8-flash-high")
@@ -380,15 +380,8 @@ mod tests {
     }
 
     #[test]
-    fn static_claude_has_no_effort_ladder() {
+    fn static_gemini_models_have_baked_effort_ladders() {
         let models = static_models();
-        let claude = models.iter().find(|m| m.id == "claude-sonnet-4-6").unwrap();
-        assert!(claude.reasoning_levels.is_empty());
-        let opus = models
-            .iter()
-            .find(|m| m.id == "claude-opus-4-6-thinking")
-            .unwrap();
-        assert!(opus.reasoning_levels.is_empty());
         let pro_high = models
             .iter()
             .find(|m| m.id == "gemini-3.1-pro-high")

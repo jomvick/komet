@@ -190,6 +190,21 @@ fn bar_key(harness: HarnessId, label: &str) -> String {
     format!("{}|{label}", harness.as_str())
 }
 
+/// Retired provider families may remain in persisted Antigravity account
+/// snapshots, so hide them here as well as filtering fresh quota responses.
+fn visible_quota_windows<'a>(
+    harness: HarnessId,
+    windows: &'a [AgentUsageWindow],
+) -> impl Iterator<Item = &'a AgentUsageWindow> + 'a {
+    windows.iter().filter(move |window| {
+        if harness != HarnessId::Antigravity {
+            return true;
+        }
+        let label = window.label.to_ascii_lowercase();
+        !label.contains("claude") && !label.contains("gpt")
+    })
+}
+
 impl EventEmitter<UsageEvent> for UsagePage {}
 
 impl UsagePage {
@@ -285,7 +300,7 @@ impl UsagePage {
             let Some(account) = agent.account.as_ref() else {
                 continue;
             };
-            for window in &account.usage_windows {
+            for window in visible_quota_windows(agent.harness, &account.usage_windows) {
                 let key = bar_key(agent.harness, &window.label);
                 let to = window.used_fraction.clamp(0.0, 1.0);
                 let from = self
@@ -507,8 +522,10 @@ impl UsagePage {
         let report = self.report_for(harness);
         let account = report.and_then(|report| report.account.as_ref());
         let windows = account
-            .map(|account| account.usage_windows.as_slice())
-            .unwrap_or(&[]);
+            .map(|account| {
+                visible_quota_windows(harness, &account.usage_windows).collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         let previous = report.and_then(|report| report.previous_quota.as_ref());
         let mut body = div()
             .px(px(20.0))
@@ -1705,6 +1722,24 @@ mod tests {
         assert!(time_to_exhaustion(&current, Some(previous), now).is_none());
         // No previous point at all.
         assert!(time_to_exhaustion(&current, None, now).is_none());
+    }
+
+    #[test]
+    fn antigravity_quota_display_hides_retired_families_in_cached_samples() {
+        let mut gemini = window(0.5, Some(604_800), Some(100_000));
+        gemini.label = "Gemini".into();
+        let mut retired = window(0.5, Some(604_800), Some(100_000));
+        retired.label = "Claude/GPT".into();
+        let windows = vec![gemini, retired];
+
+        let antigravity = visible_quota_windows(HarnessId::Antigravity, &windows)
+            .map(|window| window.label.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(antigravity, vec!["Gemini"]);
+        assert_eq!(
+            visible_quota_windows(HarnessId::ClaudeCode, &windows).count(),
+            2
+        );
     }
 
     #[test]

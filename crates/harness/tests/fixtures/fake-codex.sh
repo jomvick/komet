@@ -129,6 +129,7 @@ case "$turnline" in
   # Unknown notification methods must be tolerated.
   emit '{"method":"some/unknownNotification","params":{"x":1}}'
   emit '{"method":"thread/tokenUsage/updated","params":{"tokenUsage":{"total":{"totalTokens":49,"inputTokens":42,"outputTokens":7},"last":{"inputTokens":42,"outputTokens":7},"modelContextWindow":128000}}}'
+  emit '{"method":"thread/tokenUsage/updated","params":{"tokenUsage":{"total":{"totalTokens":62,"inputTokens":54,"outputTokens":8},"last":{"inputTokens":12,"outputTokens":1},"modelContextWindow":128000}}}'
   emit '{"method":"turn/completed","params":{"turn":{"id":"t-1"}}}'
   ;;
 

@@ -45,6 +45,7 @@ struct GitView {
 
 /// The dialog's live state.
 pub(crate) struct ImportDialog {
+    id: uuid::Uuid,
     /// Workspace the project is copied FROM (an env id, `local` included).
     source_env: String,
     /// Device picked in the canvas project picker, when it differs from that
@@ -64,7 +65,6 @@ pub(crate) struct ImportDialog {
     /// Bytes moved / total while the archive streams.
     progress: Option<(u64, u64)>,
     error: Option<String>,
-    done: Option<String>,
 }
 
 impl ImportDialog {
@@ -107,6 +107,7 @@ impl Shell {
         let dest_input = cx.new(|cx| ComposerInput::new("Destination folder", cx));
         dest_input.update(cx, |input, cx| input.set_text(String::new(), cx));
         self.import_dialog = Some(ImportDialog {
+            id: uuid::Uuid::new_v4(),
             source_env,
             source_device,
             source_input,
@@ -118,7 +119,6 @@ impl Shell {
             busy: false,
             progress: None,
             error: None,
-            done: None,
         });
         cx.notify();
     }
@@ -160,21 +160,20 @@ impl Shell {
                 multiple: false,
                 prompt: Some("Choose import destination folder".into()),
             });
-            cx.spawn(async move |this, cx| match receiver.await {
-                Ok(Ok(Some(paths))) => {
-                    if let Some(path) = paths.first() {
-                        let path = path.to_string_lossy().into_owned();
-                        let _ = this.update(cx, |shell, cx| {
-                            if let Some(dialog) = shell.import_dialog.as_ref() {
-                                dialog
-                                    .dest_input
-                                    .update(cx, |input, cx| input.set_text(path, cx));
-                            }
-                            cx.notify();
-                        });
-                    }
+            cx.spawn(async move |this, cx| {
+                if let Ok(Ok(Some(paths))) = receiver.await
+                    && let Some(path) = paths.first()
+                {
+                    let path = path.to_string_lossy().into_owned();
+                    let _ = this.update(cx, |shell, cx| {
+                        if let Some(dialog) = shell.import_dialog.as_ref() {
+                            dialog
+                                .dest_input
+                                .update(cx, |input, cx| input.set_text(path, cx));
+                        }
+                        cx.notify();
+                    });
                 }
-                Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {}
             })
             .detach();
             return;
@@ -199,6 +198,22 @@ impl Shell {
     /// the paired workspace's home device otherwise.
     fn workspace_device(&self, env_id: &str, cx: &App) -> Option<String> {
         self.state.read(cx).workspace_device_for(env_id)
+    }
+
+    fn workspace_display_label(&self, env_id: &str, cx: &App) -> String {
+        self.state
+            .read(cx)
+            .workspace_switcher()
+            .into_iter()
+            .find(|row| row.id == env_id)
+            .map(|row| {
+                if row.host.is_empty() {
+                    row.label
+                } else {
+                    format!("{} · {}", row.label, row.host)
+                }
+            })
+            .unwrap_or_else(|| env_id.to_string())
     }
 
     /// A project picked on a machine that is not its workspace's own needs an
@@ -232,6 +247,9 @@ impl Shell {
             cx.notify();
             return;
         };
+        let source_label = self.workspace_display_label(&source_env, cx);
+        let destination_env = self.state.read(cx).active_workspace.clone();
+        let destination_label = self.workspace_display_label(&destination_env, cx);
         let Some(device) = self.dialog_source_device(&source_env, cx) else {
             if let Some(dialog) = self.import_dialog.as_mut() {
                 dialog.error = Some("That workspace has no reachable device.".into());
@@ -243,7 +261,6 @@ impl Shell {
             dialog.busy = true;
             dialog.error = None;
             dialog.plan = None;
-            dialog.done = None;
         }
         cx.notify();
         let target_device = self
@@ -282,7 +299,15 @@ impl Shell {
                         },
                         Err(err) => {
                             dialog.import_after_plan = false;
-                            dialog.error = Some(err.to_string());
+                            let message = err.to_string();
+                            dialog.error = Some(
+                                project_transfer_compat_error(
+                                    &message,
+                                    &source_label,
+                                    &destination_label,
+                                )
+                                .unwrap_or(message),
+                            );
                         }
                     }
                 }
@@ -325,6 +350,7 @@ impl Shell {
         let Some(plan) = dialog.plan.clone() else {
             return;
         };
+        let dialog_id = dialog.id;
         let source_env = dialog.source_env.clone();
         let include_secrets = dialog.include_secrets;
         let git_mode = dialog.git_mode && dialog.git_allowed();
@@ -388,7 +414,6 @@ impl Shell {
         if let Some(dialog) = self.import_dialog.as_mut() {
             dialog.busy = true;
             dialog.error = None;
-            dialog.done = None;
             dialog.progress = Some((0, 1));
         }
         cx.notify();
@@ -400,6 +425,8 @@ impl Shell {
                 state.rpc_target_for_workspace_device(&dest_env, &dest_dev),
             )
         };
+        let source_label = self.workspace_display_label(&source_env, cx);
+        let dest_label = self.workspace_display_label(&dest_env, cx);
         let source_path = plan.path.clone();
         let name = plan.name.clone();
         let remote = plan.git.as_ref().and_then(|git| git.remote.clone());
@@ -469,17 +496,35 @@ impl Shell {
                     ));
                 }
             }
+            let transfer_error = transfer_error.map(|message| {
+                project_transfer_compat_error(&message, &source_label, &dest_label)
+                    .unwrap_or(message)
+            });
             this.update(cx, |shell, cx| {
+                let is_current_dialog = shell
+                    .import_dialog
+                    .as_ref()
+                    .is_some_and(|dialog| dialog.id == dialog_id);
+                if !is_current_dialog {
+                    return;
+                }
+                if should_close_import_dialog(
+                    created_path.as_deref(),
+                    error.as_deref(),
+                    transfer_error.as_deref(),
+                ) {
+                    shell.close_import_dialog(cx);
+                    return;
+                }
                 if let Some(dialog) = shell.import_dialog.as_mut() {
                     dialog.busy = false;
                     if let Some(progress) = progress {
                         dialog.progress = Some(progress);
                     }
                     match (created_path, error, transfer_error) {
-                        (Some(path), None, _) => {
-                            dialog.done = Some(format!("Imported {name} to {path}."));
-                        }
+                        (Some(_), None, None) => {}
                         (Some(_), Some(err), _) => dialog.error = Some(err),
+                        (Some(_), None, Some(err)) => dialog.error = Some(err),
                         (None, _, Some(err)) => dialog.error = Some(err),
                         (None, _, None) => {
                             dialog.error =
@@ -527,7 +572,6 @@ impl Shell {
             .unwrap_or_else(|| destination_env.clone());
         let plan = dialog.plan.clone();
         let error = dialog.error.clone();
-        let done = dialog.done.clone();
         let progress = dialog.progress;
         let source_input = dialog.source_input.clone();
         let dest_input = dialog.dest_input.clone();
@@ -702,15 +746,6 @@ impl Shell {
                     .child(SharedString::from(error)),
             );
         }
-        if let Some(done) = done {
-            card = card.child(
-                div()
-                    .mt(px(10.0))
-                    .text_size(px(12.0))
-                    .text_color(theme.success)
-                    .child(SharedString::from(done)),
-            );
-        }
         if let Some((moved, total)) = progress
             && busy
         {
@@ -814,6 +849,50 @@ fn git_mode_allowed(plan: &PlanView, include_secrets: bool) -> bool {
     plan.git_ready && (plan.secrets.is_empty() || include_secrets)
 }
 
+fn should_close_import_dialog(
+    created_path: Option<&str>,
+    registration_error: Option<&str>,
+    transfer_error: Option<&str>,
+) -> bool {
+    created_path.is_some() && registration_error.is_none() && transfer_error.is_none()
+}
+
+/// Turn an unsupported project-transfer RPC into an actionable cross-device
+/// compatibility message. Project-transfer handlers were added after the
+/// original device RPC surface, so a stale paired engine otherwise reports a
+/// raw `unknown method` and gives no clue which device needs an update.
+fn project_transfer_compat_error(
+    error: &str,
+    source_label: &str,
+    destination_label: &str,
+) -> Option<String> {
+    let source_methods = [
+        methods::PROJECT_TRANSFER_PLAN,
+        methods::PROJECT_EXPORT_OPEN,
+        methods::PROJECT_EXPORT_CHUNK,
+    ];
+    let destination_methods = [
+        methods::PROJECT_IMPORT_BEGIN,
+        methods::PROJECT_IMPORT_CHUNK,
+        methods::PROJECT_IMPORT_COMMIT,
+        methods::PROJECT_CLONE,
+    ];
+    let unsupported = source_methods
+        .iter()
+        .find(|method| error.contains(&format!("unknown method: {method}")))
+        .map(|method| (*method, source_label))
+        .or_else(|| {
+            destination_methods
+                .iter()
+                .find(|method| error.contains(&format!("unknown method: {method}")))
+                .map(|method| (*method, destination_label))
+        })?;
+    Some(format!(
+        "{} is running an older Komet engine that does not support {}. Update Komet on that device, then retry the import.",
+        unsupported.1, unsupported.0,
+    ))
+}
+
 /// Git mode: the destination device clones the remote itself. Nothing but the
 /// URL/branch metadata crosses the wire.
 async fn clone_project(
@@ -857,13 +936,13 @@ fn human_bytes(bytes: u64) -> String {
 
 /// Stream one archive from `source_dev` to `dest_dev` and extract it into
 /// `dest_base`. Returns the number of chunks moved (for the dialog's progress).
-#[allow(clippy::too_many_arguments)]
 struct TransferDone {
     created_path: String,
     chunks: u64,
     total_chunks: u64,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn transfer_archive(
     source_client: std::sync::Arc<komet_rpc::RpcClient>,
     dest_client: std::sync::Arc<komet_rpc::RpcClient>,
@@ -1047,6 +1126,57 @@ mod tests {
         // cannot skip them the way the archive does.
         assert!(!git_mode_allowed(&plan(true, 2), false));
         assert!(git_mode_allowed(&plan(true, 2), true));
+    }
+
+    #[test]
+    fn import_dialog_closes_only_after_copy_and_registration_succeed() {
+        assert!(should_close_import_dialog(
+            Some("/dest/project"),
+            None,
+            None
+        ));
+        assert!(!should_close_import_dialog(
+            Some("/dest/project"),
+            Some("register failed"),
+            None
+        ));
+        assert!(!should_close_import_dialog(
+            None,
+            None,
+            Some("transfer failed")
+        ));
+    }
+
+    #[test]
+    fn outdated_source_engine_error_names_the_device_to_update() {
+        let message = project_transfer_compat_error(
+            "unknown method: ProjectTransferPlan",
+            "fedora",
+            "komet VPS",
+        )
+        .unwrap();
+        assert!(message.contains("fedora"));
+        assert!(message.contains("older Komet engine"));
+        assert!(message.contains("ProjectTransferPlan"));
+    }
+
+    #[test]
+    fn outdated_destination_engine_error_is_detected_when_wrapped() {
+        let message = project_transfer_compat_error(
+            "git clone failed: unknown method: ProjectClone",
+            "fedora",
+            "komet VPS",
+        )
+        .unwrap();
+        assert!(message.contains("komet VPS"));
+        assert!(message.contains("ProjectClone"));
+    }
+
+    #[test]
+    fn ordinary_transfer_errors_are_not_rewritten_as_version_errors() {
+        assert!(
+            project_transfer_compat_error("permission denied", "fedora", "komet VPS").is_none()
+        );
     }
 
     #[test]

@@ -7,7 +7,9 @@ if [ "$1" = "models" ]; then
     emit "gemini-3.8-flash-high     Gemini 3.8 Flash (High)"
     emit "gemini-3.7-flash-high     Gemini 3.7 Flash (High)"
     emit "gemini-3.1-pro-high       Gemini 3.1 Pro (High)"
+    # Simulate a stale CLI listing; Komet must not surface retired providers.
     emit "claude-sonnet-4-6         Claude Sonnet 4.6 (Thinking)"
+    emit "gpt-oss-120b-medium       GPT-OSS 120B (Medium)"
     exit 0
 fi
 

@@ -240,10 +240,6 @@ pub struct Shell {
     /// corresponding editor surface on this frame.
     pending_workspace_file: Option<(String, Option<u32>)>,
     composer: Entity<Composer>,
-    /// Second chat hosted in the right pane: its own composer and transcript,
-    /// pinned to a chat id that never becomes the main view's selection.
-    right_home_composer: Entity<Composer>,
-    right_home_transcript: Entity<Transcript>,
     /// External file drag hovering the conversation column — shows the
     /// "Drop files or images to attach" veil; a drop stages them in the composer.
     file_drag_active: bool,
@@ -341,6 +337,8 @@ pub struct Shell {
     /// Surface-tab strip scroll (the strip overflows horizontally, t3
     /// ScrollArea-style; drag drop-math reads the offset back out).
     right_tab_scroll: gpui::ScrollHandle,
+    /// Horizontal scrolling for the compact provider usage gauges.
+    usage_rings_scroll: gpui::ScrollHandle,
     /// Chat outlet vs settings pages.
     route: Route,
     /// Route history behind the titlebar back/forward buttons (§ nav history).
@@ -571,14 +569,6 @@ impl Shell {
         });
         let transcript = cx.new(|cx| Transcript::new(state.clone(), cx));
         let composer = cx.new(|cx| Composer::new(state.clone(), cx));
-        let right_home_composer = cx.new(|cx| Composer::new(state.clone(), cx));
-        let right_home_transcript = cx.new(|cx| Transcript::new(state.clone(), cx));
-        right_home_transcript.update(cx, |transcript, cx| {
-            transcript.bind_composer(right_home_composer.downgrade());
-            transcript.pin_side_chat(cx);
-            transcript.set_rail_enabled(false, cx);
-        });
-        right_home_composer.update(cx, |composer, cx| composer.set_side_chat(cx));
         transcript.update(cx, |t, _| t.bind_composer(composer.downgrade()));
         let transcript_events = cx.subscribe(
             &transcript,
@@ -625,19 +615,6 @@ impl Shell {
                 }
             }
         });
-        // The right pane's second chat: pin its own transcript to whatever the
-        // side composer just sent to, without touching the main selection.
-        cx.subscribe(&right_home_composer, {
-            let transcript = right_home_transcript.clone();
-            let composer = right_home_composer.clone();
-            move |this: &mut Shell, _, event: &ComposerEvent, cx| {
-                let ComposerEvent::Sent { chat_id, .. } = event;
-                let echoes = this.state.read(cx).echoes_for(chat_id).to_vec();
-                composer.update(cx, |c, cx| c.set_side_chat_id(chat_id.clone(), cx));
-                transcript.update(cx, |t, cx| t.attach_side_chat(chat_id.clone(), echoes, cx));
-            }
-        })
-        .detach();
         let pickers = composer.read(cx).pickers().clone();
         let pickers_observation = cx.observe(&pickers, |_, _, cx| cx.notify());
         // Working-indicator heartbeat: notify once a second while a session is
@@ -763,8 +740,6 @@ impl Shell {
             transcript,
             pending_workspace_file: None,
             composer,
-            right_home_composer,
-            right_home_transcript,
             file_drag_active: false,
             file_drag_bounds: Bounds::default(),
             drop_confirm: None,
@@ -806,6 +781,7 @@ impl Shell {
             right_tabs: std::collections::HashMap::new(),
             right_tab_drag: None,
             right_tab_scroll: gpui::ScrollHandle::new(),
+            usage_rings_scroll: gpui::ScrollHandle::new(),
             route,
             nav,
             general_page: None,

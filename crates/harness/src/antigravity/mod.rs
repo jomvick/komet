@@ -91,12 +91,20 @@ impl Default for AntigravityHarness {
     }
 }
 
-fn usage_events(usage: &Value, model: &str) -> Vec<AgentEvent> {
+fn usage_counts(usage: &Value) -> (u64, u64, u64, u64) {
     let count = |key| usage.get(key).and_then(Value::as_u64).unwrap_or_default();
-    let input = count("input_tokens");
-    let cached = count("cache_read_tokens");
-    let output = count("output_tokens");
-    let reasoning = count("thinking_tokens");
+    (
+        count("input_tokens"),
+        count("cache_read_tokens"),
+        count("output_tokens"),
+        count("thinking_tokens"),
+    )
+}
+
+fn usage_events_from_counts(
+    (input, cached, output, reasoning): (u64, u64, u64, u64),
+    model: &str,
+) -> Vec<AgentEvent> {
     let limit = komet_proto::default_context_limit_for_model(model);
     vec![
         AgentEvent::Usage {
@@ -348,6 +356,11 @@ impl Harness for AntigravityHarness {
             let mut session_id: Option<String> = None;
             let mut finished = false;
             let mut seen_tools = std::collections::HashSet::new();
+            // `step_update.usage` is per-step, while `result.usage` is the
+            // cumulative conversation total (including resumed turns). Keep
+            // the latest completed snapshot per step and persist their sum
+            // once at result, never the cumulative session counter.
+            let mut step_usage = std::collections::HashMap::<u64, (u64, u64, u64, u64)>::new();
             let mut last_diagnostic: Option<String> = None;
             loop {
                 tokio::select! {
@@ -487,10 +500,11 @@ impl Harness for AntigravityHarness {
                                             if tx.send(Ok(AgentEvent::ToolResult { id, is_error, output, diff })).await.is_err() { break; }
                                         }
                                     }
-                                    if let Some(usage) = step.get("usage") {
-                                        for ev in usage_events(usage, &model) {
-                                            if tx.send(Ok(ev)).await.is_err() { break; }
-                                        }
+                                    if step.get("state").and_then(Value::as_str) == Some("DONE")
+                                        && let Some(usage) = step.get("usage")
+                                    {
+                                        let step_idx = step.get("step_index").and_then(Value::as_u64).unwrap_or_default();
+                                        step_usage.insert(step_idx, usage_counts(usage));
                                     }
                                 }
                                 Some("result") => {
@@ -500,8 +514,19 @@ impl Harness for AntigravityHarness {
                                     if !saw_text
                                         && let Some(text) = response_text.filter(|text| !text.is_empty())
                                         && tx.send(Ok(AgentEvent::TextDelta { text: text.to_owned() })).await.is_err() { break; }
-                                    if let Some(usage) = result.get("usage") {
-                                        for ev in usage_events(usage, &model) {
+                                    if !step_usage.is_empty() {
+                                        let totals = step_usage.values().fold(
+                                            (0u64, 0u64, 0u64, 0u64),
+                                            |(input, cached, output, reasoning), usage| {
+                                                (
+                                                    input.saturating_add(usage.0),
+                                                    cached.saturating_add(usage.1),
+                                                    output.saturating_add(usage.2),
+                                                    reasoning.saturating_add(usage.3),
+                                                )
+                                            },
+                                        );
+                                        for ev in usage_events_from_counts(totals, &model) {
                                             if tx.send(Ok(ev)).await.is_err() { break; }
                                         }
                                     }
@@ -586,13 +611,13 @@ mod tests {
 
     #[test]
     fn usage_overshoot_is_capped_to_the_model_window() {
-        let events = usage_events(
-            &json!({
+        let events = usage_events_from_counts(
+            usage_counts(&json!({
                 "input_tokens": 3_000_000,
                 "output_tokens": 18_000,
                 "cache_read_tokens": 0,
                 "thinking_tokens": 0
-            }),
+            })),
             "gemini-2.5-pro",
         );
         let Some(AgentEvent::ContextWindow { stats }) = events

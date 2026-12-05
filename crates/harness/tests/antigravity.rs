@@ -105,14 +105,29 @@ async fn happy_path_streams_deltas_and_completes() {
     assert!(events.iter().any(
         |e| matches!(e, AgentEvent::TextDelta { text } if text.contains("Hello from Antigravity"))
     ));
-    assert!(events.iter().any(|e| matches!(
-        e,
-        AgentEvent::Usage {
-            input_tokens: 100,
-            output_tokens: 20,
-            ..
-        }
-    )));
+    let usages: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::Usage {
+                input_tokens,
+                cached_input_tokens,
+                output_tokens,
+                reasoning_tokens,
+                ..
+            } => Some((
+                *input_tokens,
+                *cached_input_tokens,
+                *output_tokens,
+                *reasoning_tokens,
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        usages,
+        vec![(100, 50, 20, 10)],
+        "per-step usage plus cumulative result usage must count once"
+    );
     assert!(events.iter().any(|e| matches!(
         e,
         AgentEvent::Done {
@@ -383,7 +398,8 @@ async fn dynamic_model_discovery() {
     let h = harness();
     let models = h.models().await.expect("models query succeeds");
     assert!(models.iter().any(|m| m.id == "gemini-3.8-flash-high"));
-    assert!(models.iter().any(|m| m.id == "claude-sonnet-4-6"));
+    assert!(!models.iter().any(|m| m.id.contains("claude")));
+    assert!(!models.iter().any(|m| m.id.contains("gpt")));
 }
 
 #[tokio::test]
@@ -424,29 +440,6 @@ async fn commands_come_from_the_antigravity_catalog() {
     assert!(commands.iter().any(|c| c.name == "goal"));
     assert!(commands.iter().any(|c| c.name == "schedule"));
     assert!(commands.iter().any(|c| c.name == "learn"));
-}
-
-#[tokio::test]
-async fn claude_does_not_forward_unsupported_effort() {
-    let h = harness();
-    let (ctrls, _steer, _tok) = controls();
-    let mut req = request("scenario:happy");
-    req.model = Some("claude-sonnet-4-6".into());
-    req.reasoning = Some(ReasoningLevel::Medium);
-    let events = collect_events(&h, req, ctrls).await;
-    let ok = events.iter().any(|e| {
-        matches!(
-            e,
-            AgentEvent::Done {
-                status: DoneStatus::Completed,
-                ..
-            }
-        )
-    });
-    assert!(
-        ok,
-        "claude-sonnet-4-6 must not receive --effort: {events:?}"
-    );
 }
 
 #[tokio::test]

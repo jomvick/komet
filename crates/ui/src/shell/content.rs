@@ -1149,7 +1149,7 @@ impl Shell {
     /// terminal, or the "Open a surface" picker when no tabs exist.
     pub(super) fn render_right_pane(
         &mut self,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         // Park/unpark des sessions CDP selon l'affichage réel : seule la
@@ -1174,34 +1174,6 @@ impl Shell {
                         browser.into_any_element()
                     } else {
                         self.render_surface_picker(cx)
-                    }
-                }
-                RightSurface::NewSession => {
-                    let composer = self.right_home_composer.clone();
-                    let has_chat = self.right_home_transcript.read(cx).has_side_chat();
-                    composer.update(cx, |composer, cx| composer.set_home_canvas(!has_chat, cx));
-                    // Before the first send it IS the home page (the useful
-                    // part of it); afterwards the agents' conversation fills
-                    // the pane, with the same strip + prompt stack below.
-                    if has_chat {
-                        div()
-                            .size_full()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div().flex_1().min_h_0().child(
-                                    self.right_home_transcript
-                                        .clone()
-                                        .cached(StyleRefinement::default().size_full()),
-                                ),
-                            )
-                            .child(self.render_widget_strip(cx))
-                            .child(composer)
-                            .into_any_element()
-                    } else {
-                        let pane_width = self.eval_tween(self.right_tween, self.right_target(cx));
-                        self.render_home_canvas(&composer, window, cx, pane_width < 520.0)
                     }
                 }
                 RightSurface::Files => {
@@ -1421,13 +1393,6 @@ impl Shell {
                                     }),
                                 ),
                             )
-                            .child(
-                                row("surface-card-chat", icons::CHAT_ROUND_LINE, "Chat").on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.add_new_session_surface(cx);
-                                    }),
-                                ),
-                            )
                             // Review only where there IS git — the pane itself
                             // no longer gates on it (terminals work anywhere).
                             .when(self.space_git_detected(cx), |el| {
@@ -1528,7 +1493,6 @@ impl Shell {
             let is_active = surface == active;
             let icon_path = match surface {
                 RightSurface::Browser => icons::GLOBAL,
-                RightSurface::NewSession => icons::CHAT_ROUND_LINE,
                 RightSurface::Files => icons::FOLDER_WITH_FILES,
                 RightSurface::File(_) => icons::DOCUMENT,
                 RightSurface::Diff(_) => icons::GIT_BRANCH,

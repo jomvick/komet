@@ -123,9 +123,6 @@ impl Shell {
                     .browsers
                     .get(&key)
                     .map(|browser| (*surface, browser.read(cx).tab_title(), false, None)),
-                RightSurface::NewSession => {
-                    Some((*surface, SharedString::from("New session"), false, None))
-                }
                 RightSurface::Files => self.files.get(&key).map(|files| {
                     let files = files.read(cx);
                     (
@@ -348,29 +345,8 @@ impl Shell {
                     panel.update(cx, |panel, cx| panel.ensure_started(cx));
                 }
             }
-            RightSurface::Browser | RightSurface::NewSession | RightSurface::Picker => {}
+            RightSurface::Browser | RightSurface::Picker => {}
         }
-        cx.notify();
-    }
-
-    /// Open the independent new-session canvas as a right-pane tab. The main
-    /// route and its currently selected chat stay untouched.
-    pub(super) fn add_new_session_surface(&mut self, cx: &mut Context<Self>) {
-        // Reopening the card starts a fresh second chat; an existing one is
-        // never allowed to steal the main view's selection.
-        self.right_home_composer
-            .update(cx, |composer, cx| composer.set_side_chat(cx));
-        self.right_home_transcript
-            .update(cx, |transcript, cx| transcript.reset_side_chat(cx));
-        let from = self.right_target(cx);
-        let key = self.panel_key(cx);
-        push_unique_right_surface(
-            self.right_tabs.entry(key.clone()).or_default(),
-            RightSurface::NewSession,
-        );
-        self.panels.update(&key, |panel| panel.changes_open = true);
-        self.set_right_active(RightSurface::NewSession, cx);
-        self.right_tween = Some(WidthTween::new(from, self.right_target(cx)));
         cx.notify();
     }
 
@@ -551,7 +527,6 @@ impl Shell {
                 .and_then(|files| files.read(cx).attachment_path().map(str::to_string))?,
             RightSurface::File(id) => self.file_surface_paths.get(&id).cloned()?,
             RightSurface::Browser
-            | RightSurface::NewSession
             | RightSurface::Diff(_)
             | RightSurface::Picker
             | RightSurface::Terminal(_)
@@ -748,7 +723,7 @@ impl Shell {
                 self.subagent_tabs.remove(&id);
                 self.subagent_subs.remove(&id);
             }
-            RightSurface::Picker | RightSurface::NewSession => {}
+            RightSurface::Picker => {}
         }
         self.panels.update(&key, |p| {
             if p.right_active == surface {

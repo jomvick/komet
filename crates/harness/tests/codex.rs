@@ -264,19 +264,23 @@ async fn happy_path_maps_deltas_items_usage_and_done() {
         2
     );
 
-    // Usage rides just before the terminal Done.
+    // The two model responses in this turn are summed once each into one
+    // persisted usage record; ContextWindow is the latest cumulative gauge.
+    let usage: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::Usage {
+                input_tokens,
+                output_tokens,
+                ..
+            } => Some((*input_tokens, *output_tokens)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(usage, vec![(54, 8)]);
     let usage_pos = events
         .iter()
-        .position(|e| {
-            matches!(
-                e,
-                AgentEvent::Usage {
-                    input_tokens: 42,
-                    output_tokens: 7,
-                    ..
-                }
-            )
-        })
+        .position(|e| matches!(e, AgentEvent::Usage { .. }))
         .expect("usage emitted");
     let done_pos = events
         .iter()
@@ -286,7 +290,7 @@ async fn happy_path_maps_deltas_items_usage_and_done() {
     assert!(events.iter().any(|e| matches!(
         e,
         AgentEvent::ContextWindow { stats }
-            if stats.used() == 49 && stats.context_limit == 128_000
+            if stats.used() == 62 && stats.context_limit == 128_000
     )));
     assert_eq!(
         events.last(),

@@ -336,8 +336,8 @@ pub struct UiSettings {
     pub files_editor_font_size: f32,
     /// Include hidden and ignored entries in workspace file trees.
     pub files_show_all: bool,
-    /// Agents shown on Settings › Usage (harness slugs). Starts with the two
-    /// providers whose quotas Komet reads first.
+    /// Agents shown on Settings › Usage (harness slugs). Starts with the
+    /// providers whose quotas Komet can read.
     #[serde(default = "default_usage_agents")]
     pub usage_agents: Vec<String>,
     /// Réglages du navigateur intégré (Settings → Browser).
@@ -433,7 +433,7 @@ pub fn remember_browser_url(urls: &mut Vec<String>, url: &str) {
 }
 
 fn default_usage_agents() -> Vec<String> {
-    vec!["claude-code".into(), "codex".into()]
+    vec!["claude-code".into(), "codex".into(), "antigravity".into()]
 }
 
 impl Default for UiSettings {
@@ -681,6 +681,11 @@ impl UiSettings {
     /// sauvegardé, le fichier reste tel quel.
     pub fn migrate(&mut self) {
         self.browser.migrate();
+        // Antigravity quotas are now available in the sidebar and Usage page.
+        // Expand only the untouched old default; preserve explicit selections.
+        if self.usage_agents == ["claude-code".to_string(), "codex".to_string()] {
+            self.usage_agents.push("antigravity".into());
+        }
     }
 
     pub fn clamped(mut self) -> Self {
@@ -920,6 +925,37 @@ mod tests {
         }
         assert_eq!(urls.len(), 10);
         assert_eq!(urls[0], "https://h14.example");
+    }
+
+    #[test]
+    fn legacy_usage_defaults_add_antigravity_without_overwriting_custom_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            UiSettings::path(dir.path()),
+            r#"{"usageAgents": ["claude-code", "codex"]}"#,
+        )
+        .unwrap();
+
+        let loaded = UiSettings::load(dir.path());
+        assert_eq!(
+            loaded.usage_agents,
+            vec!["claude-code", "codex", "antigravity"]
+        );
+
+        std::fs::write(
+            UiSettings::path(dir.path()),
+            r#"{"usageAgents": ["codex"]}"#,
+        )
+        .unwrap();
+        assert_eq!(UiSettings::load(dir.path()).usage_agents, vec!["codex"]);
+    }
+
+    #[test]
+    fn default_usage_agents_include_antigravity() {
+        assert_eq!(
+            UiSettings::default().usage_agents,
+            vec!["claude-code", "codex", "antigravity"]
+        );
     }
 
     #[test]

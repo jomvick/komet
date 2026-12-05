@@ -906,7 +906,11 @@ async fn run_session(session: Session) {
     // (item/completed only) still emits its text exactly once.
     let mut streamed_text: HashSet<String> = HashSet::new();
     // Token usage is held until the turn ends, emitted just before Done.
-    let mut pending_usage: Vec<AgentEvent> = Vec::new();
+    // Each notification's `last` describes the latest model response while
+    // `total` is cumulative for the thread. Sum the response-level usage once
+    // per notification and retain only the latest context gauge.
+    let mut pending_usage = (0u64, 0u64, 0u64, 0u64);
+    let mut pending_context: Option<AgentEvent> = None;
     // Steers whose `turn/steer` lost the turn-completed race; delivered as the
     // next `turn/start` when the expected turn's end notification arrives.
     let mut queued_steers: VecDeque<String> = VecDeque::new();
@@ -1198,7 +1202,25 @@ async fn run_session(session: Session) {
                             }
 
                             "thread/tokenUsage/updated" => {
-                                pending_usage = usage_events(&params);
+                                let mut events = usage_events(&params);
+                                for event in &events {
+                                    if let AgentEvent::Usage {
+                                        input_tokens,
+                                        cached_input_tokens,
+                                        output_tokens,
+                                        reasoning_tokens,
+                                        ..
+                                    } = event
+                                    {
+                                        pending_usage.0 = pending_usage.0.saturating_add(*input_tokens);
+                                        pending_usage.1 = pending_usage.1.saturating_add(*cached_input_tokens);
+                                        pending_usage.2 = pending_usage.2.saturating_add(*output_tokens);
+                                        pending_usage.3 = pending_usage.3.saturating_add(*reasoning_tokens);
+                                    }
+                                }
+                                pending_context = events
+                                    .drain(..)
+                                    .find(|event| matches!(event, AgentEvent::ContextWindow { .. }));
                             }
 
                             // Live tool stdout: ephemeral by contract, the
@@ -1236,11 +1258,26 @@ async fn run_session(session: Session) {
                                 // Item ids never span turns; without this the set grew
                                 // one entry per message for a persistent session's life.
                                 streamed_text.clear();
-                                for usage in pending_usage.drain(..) {
-                                    if !send(&event_tx, usage).await {
-                                        break 'main;
-                                    }
+                                if pending_usage != (0, 0, 0, 0)
+                                    && !send(&event_tx, AgentEvent::Usage {
+                                        input_tokens: pending_usage.0,
+                                        cached_input_tokens: pending_usage.1,
+                                        output_tokens: pending_usage.2,
+                                        reasoning_tokens: pending_usage.3,
+                                        context_limit: pending_context.as_ref().and_then(|event| match event {
+                                            AgentEvent::ContextWindow { stats } => Some(stats.context_limit),
+                                            _ => None,
+                                        }),
+                                    }).await
+                                {
+                                    break 'main;
                                 }
+                                if let Some(context) = pending_context.take()
+                                    && !send(&event_tx, context).await
+                                {
+                                    break 'main;
+                                }
+                                pending_usage = (0, 0, 0, 0);
                                 let error = turn_error_message(&params).or_else(|| {
                                     (params
                                         .pointer("/turn/status")
@@ -1310,10 +1347,24 @@ async fn run_session(session: Session) {
 
                             "turn/failed" => {
                                 router.note_completed(&turn_id(&params));
-                                for usage in pending_usage.drain(..) {
-                                    if !send(&event_tx, usage).await {
-                                        break 'main;
-                                    }
+                                if pending_usage != (0, 0, 0, 0)
+                                    && !send(&event_tx, AgentEvent::Usage {
+                                        input_tokens: pending_usage.0,
+                                        cached_input_tokens: pending_usage.1,
+                                        output_tokens: pending_usage.2,
+                                        reasoning_tokens: pending_usage.3,
+                                        context_limit: pending_context.as_ref().and_then(|event| match event {
+                                            AgentEvent::ContextWindow { stats } => Some(stats.context_limit),
+                                            _ => None,
+                                        }),
+                                    }).await
+                                {
+                                    break 'main;
+                                }
+                                if let Some(context) = pending_context.take()
+                                    && !send(&event_tx, context).await
+                                {
+                                    break 'main;
                                 }
                                 done_current = true;
                                 if interrupted {

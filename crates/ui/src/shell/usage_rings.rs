@@ -27,14 +27,14 @@ use crate::settings::usage;
 use crate::state::GatePhase;
 use crate::theme::Theme;
 
-const RING_SIZE: f32 = 32.0;
-const OUTER_RADIUS: f32 = 13.5;
-const OUTER_STROKE: f32 = 2.0;
-const INNER_RADIUS: f32 = 10.0;
-const INNER_STROKE: f32 = 2.0;
-const SINGLE_RADIUS: f32 = 13.0;
-const SINGLE_STROKE: f32 = 2.0;
-const NO_QUOTA_STROKE: f32 = 1.5;
+const RING_SIZE: f32 = 36.0;
+const OUTER_RADIUS: f32 = 15.4;
+const OUTER_STROKE: f32 = 2.2;
+const INNER_RADIUS: f32 = 10.8;
+const INNER_STROKE: f32 = 2.2;
+const SINGLE_RADIUS: f32 = 14.4;
+const SINGLE_STROKE: f32 = 2.3;
+const NO_QUOTA_STROKE: f32 = 1.6;
 const ARC_SEGMENTS: u32 = 96;
 const AUTO_REFRESH_AFTER: Duration = Duration::from_secs(120);
 const DONE_REFRESH_COOLDOWN: Duration = Duration::from_secs(15);
@@ -320,17 +320,22 @@ impl Shell {
             items.push(self.render_agent_usage_ring(harness, live, now, theme, cx));
         }
         div()
+            .w_full()
             .px(px(Theme::SPACE_SM))
+            .pt(px(2.0))
             .pb(px(Theme::SPACE_XS))
             .flex_none()
             .child(
                 div()
+                    .id("sidebar-usage-ring-list")
+                    .w_full()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(gap))
                     .px(px(4.0))
-                    .overflow_hidden()
+                    .overflow_x_scroll()
+                    .track_scroll(&self.usage_rings_scroll)
                     .children(items),
             )
             .into_any_element()
