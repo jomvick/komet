@@ -40,7 +40,7 @@ async fn automations_are_durable_and_run_requests_are_idempotent() {
         name: "Daily review".into(),
         instructions: "Review the project tasks.".into(),
         owner_environment_id: "local".into(),
-        harness: HarnessId::Mock,
+        harness: HarnessId::ClaudeCode,
         model: None,
         targets: vec![AutomationTarget {
             environment_id: "local".into(),
@@ -99,10 +99,31 @@ async fn automations_are_durable_and_run_requests_are_idempotent() {
         .expect("automation chat");
     assert_eq!(chat.space_id.as_deref(), Some("space-1"));
     let doc = core.doc_host.open(chat_id).expect("open run doc");
-    assert!(doc.doc().read_commands().expect("queued commands").iter().any(|cmd|
-        matches!(&cmd.payload, komet_doc::SessionCommandPayload::Run { request, .. }
-            if request.prompt == "Review the project tasks." && request.harness == Some(HarnessId::Mock))
-    ));
+    assert!(
+        doc.doc()
+            .read_commands()
+            .expect("queued commands")
+            .iter()
+            .any(
+                |cmd| matches!(&cmd.payload, komet_doc::SessionCommandPayload::Run { request, .. }
+                    if request.prompt == "Review the project tasks."
+                        && request.harness == Some(HarnessId::ClaudeCode)
+                        && request.sandbox == komet_proto::SandboxLevel::ReadOnly
+                        && request.sandbox_options.as_ref()
+                            .and_then(|options| options.claude.as_ref())
+                            .is_some_and(|claude| {
+                        claude.automation_read_only
+                            && claude.enabled == Some(true)
+                            && !claude.allow_unsandboxed_commands
+                            && claude.fail_if_unavailable
+                            && claude.settings.sandbox.as_ref()
+                                == Some(&serde_json::json!({
+                                    "filesystem": { "denyWrite": ["/"] }
+                                }))
+                    })
+                )
+            )
+    );
 
     let listed: Vec<Automation> = rpc
         .call_as(methods::LIST_AUTOMATIONS, serde_json::Value::Null)

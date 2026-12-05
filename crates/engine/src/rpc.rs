@@ -918,7 +918,7 @@ impl EngineRpc {
             // sandboxed, edit runs get a throwaway worktree, and any prompt the
             // harness still raises is auto-denied after this window.
             const UNATTENDED_PERMISSION_TIMEOUT_MS: u64 = 10 * 60 * 1000;
-            let (sandbox, sandbox_options, cwd, worktree_branch) = match automation.mode {
+            let (sandbox, mut sandbox_options, cwd, worktree_branch) = match automation.mode {
                 AutomationMode::ReadOnly => (
                     komet_proto::SandboxLevel::ReadOnly,
                     Some(komet_proto::SandboxOptions::from_level(
@@ -952,6 +952,20 @@ impl EngineRpc {
                     )
                 }
             };
+            if automation.mode == AutomationMode::ReadOnly
+                && automation.harness == komet_proto::HarnessId::ClaudeCode
+                && let Some(claude) = sandbox_options
+                    .as_mut()
+                    .and_then(|options| options.claude.as_mut())
+            {
+                claude.automation_read_only = true;
+                claude.enabled = Some(true);
+                claude.allow_unsandboxed_commands = false;
+                claude.fail_if_unavailable = true;
+                claude.settings.sandbox = Some(serde_json::json!({
+                    "filesystem": { "denyWrite": ["/"] }
+                }));
+            }
             let detail = worktree_branch.map(|branch| format!("Worktree branch {branch}"));
             let chat_id = crate::new_id();
             let config = komet_proto::ChatConfig {
