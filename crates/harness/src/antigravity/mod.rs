@@ -49,6 +49,10 @@ impl AntigravityHarness {
         self
     }
 
+    pub fn resolve_cli_executable() -> Option<PathBuf> {
+        Self::new().resolve_executable().ok()
+    }
+
     fn resolve_executable(&self) -> Result<PathBuf, HarnessError> {
         if let Some(path) = &self.executable {
             return Ok(path.clone());

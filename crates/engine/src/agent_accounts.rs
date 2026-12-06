@@ -5516,11 +5516,16 @@ impl AgentAccounts {
         const ENDPOINT: &str =
             "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary";
 
-        // Active login: language_server first, then the live keyring token.
+        // Active login: `agy usage --json` first (official CLI subcommand that
+        // reports the live frontier-model quota such as Gemini 4 Hydrogen),
+        // then local language_server, then the live keyring token + Cloud Code PA.
         // NEVER refresh via the slot file alone for the active account — Google
         // often rotates refresh tokens, and writing only the slot leaves the
         // keyring with a dead token so the next `agy` run opens a login page.
         if is_active {
+            if let Some(windows) = self.antigravity_cli_usage().await {
+                return Some(windows);
+            }
             // Local language_server (fast, no token exchange). Every candidate
             // is tried: the port recorded in `language_server.log` survives
             // restarts and is regularly stale, so the process's own listening
@@ -5666,6 +5671,57 @@ impl AgentAccounts {
         None
     }
 
+    /// Query the active Antigravity account's live quota via `agy usage --json`.
+    async fn antigravity_cli_usage(&self) -> Option<Vec<AgentUsageWindow>> {
+        let Some(executable) =
+            komet_harness::antigravity::AntigravityHarness::resolve_cli_executable()
+        else {
+            tracing::debug!("antigravity CLI executable not found for `agy usage --json`");
+            return None;
+        };
+        let mut cmd = tokio::process::Command::new(&executable);
+        cmd.args(["usage", "--json"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let output =
+            match tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output()).await {
+                Ok(Ok(output)) => output,
+                Ok(Err(err)) => {
+                    tracing::warn!(?executable, error = %err, "failed to spawn `agy usage --json`");
+                    return None;
+                }
+                Err(_) => {
+                    tracing::warn!(?executable, "timed out waiting for `agy usage --json`");
+                    return None;
+                }
+            };
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            tracing::warn!(
+                status = %output.status,
+                stderr = %stderr.trim(),
+                "`agy usage --json` failed"
+            );
+            return None;
+        }
+        let body: serde_json::Value =
+            serde_json::from_slice(&output.stdout).ok().or_else(|| {
+                std::str::from_utf8(&output.stdout).ok().and_then(|text| {
+                    text.lines()
+                        .rev()
+                        .find_map(|line| serde_json::from_str(line.trim()).ok())
+                })
+            })?;
+        let windows = parse_antigravity_quota_response(&body);
+        if !has_gemini_quota(&windows) {
+            tracing::debug!(%body, "`agy usage --json` returned no Gemini quota window");
+            return None;
+        }
+        Some(windows)
+    }
+
     async fn antigravity_slot_usage(
         &self,
         endpoint: &str,
@@ -5739,10 +5795,10 @@ impl AgentAccounts {
         else {
             return;
         };
-        let Ok(body) = response.json::<serde_json::Value>().await else {
+        let Ok(flat_body) = response.json::<serde_json::Value>().await else {
             return;
         };
-        merge_missing_windows(windows, parse_antigravity_flat_quota(&body));
+        merge_missing_windows(windows, parse_antigravity_flat_quota(&flat_body));
     }
 
     async fn query_antigravity_pa_once(
@@ -7554,16 +7610,20 @@ fn merge_missing_windows(
     }
 }
 
-/// Parse Connect-RPC or REST quota summary responses into [`AgentUsageWindow`]s.
+/// Parse Connect-RPC, REST, or `agy usage --json` quota summary responses into
+/// [`AgentUsageWindow`]s.
 fn parse_antigravity_quota_response(body: &serde_json::Value) -> Vec<AgentUsageWindow> {
     let mut windows = Vec::new();
     let resp = body
         .get("response")
         .or_else(|| body.get("userQuotaSummary"))
+        .or_else(|| body.get("command").and_then(|c| c.get("data")))
         .unwrap_or(body);
     if let Some(groups) = resp.get("groups").and_then(|g| g.as_array()) {
         for group in groups {
-            let group_name = str_field(group, "displayName").unwrap_or_default();
+            let group_name = str_field(group, "displayName")
+                .or_else(|| str_field(group, "name"))
+                .unwrap_or_default();
             let normalized_name = group_name.to_ascii_lowercase();
             if normalized_name.contains("claude") || normalized_name.contains("gpt") {
                 continue;
@@ -7616,6 +7676,7 @@ fn parse_antigravity_quota_response(body: &serde_json::Value) -> Vec<AgentUsageW
         {
             if let Some(used) = bucket_used_fraction(bucket) {
                 let name = str_field(bucket, "displayName")
+                    .or_else(|| str_field(bucket, "name"))
                     .or_else(|| str_field(bucket, "modelId"))
                     .unwrap_or_else(|| "Quota".to_string());
                 let normalized_name = name.to_ascii_lowercase();
@@ -9362,6 +9423,40 @@ mod tests {
         });
         assert!(parse_antigravity_quota_response(&response).is_empty());
         assert!(!has_gemini_quota(&[]));
+    }
+
+    #[test]
+    fn parse_antigravity_cli_usage_json_extracts_gemini_quota() {
+        let json = serde_json::json!({
+            "conversation_id": "",
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "description": "Models within this group: Gemini 4 Hydrogen",
+                            "buckets": [
+                                {
+                                    "id": "gemini-weekly",
+                                    "name": "Weekly Limit Remaining",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.3873952,
+                                    "reset_time": "2026-12-13T08:57:19Z"
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        });
+        let windows = parse_antigravity_quota_response(&json);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].label, "Gemini");
+        assert!((windows[0].used_fraction - (1.0 - 0.3873952)).abs() < 0.001);
+        assert!(windows[0].resets_at.is_some());
+        assert_eq!(windows[0].window_seconds, Some(604_800));
     }
 
     #[test]
