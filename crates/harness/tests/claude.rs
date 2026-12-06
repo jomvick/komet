@@ -488,6 +488,30 @@ async fn error_codes_map_to_readable_messages() {
 }
 
 #[tokio::test]
+async fn automation_read_only_allows_shell_and_reads_denies_writes_and_keeps_questions() {
+    let mut req = request("scenario:automation-read-only");
+    req.auto_approve = false;
+    req.sandbox = SandboxLevel::ReadOnly;
+    req.sandbox_options = Some(komet_proto::SandboxOptions {
+        claude: Some(komet_proto::ClaudeSandbox {
+            automation_read_only: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let (controls, _steer, _token) = controls("B");
+    let events = run_to_end(&harness(), req, controls).await;
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            AgentEvent::Done { status: DoneStatus::Completed, result: Some(result), .. }
+                if result == "read-only automation completed"
+        )),
+        "automation should continue after immediate read/write decisions and user input: {events:?}"
+    );
+}
+
+#[tokio::test]
 async fn missing_binary_is_not_installed() {
     let harness = ClaudeHarness::new().with_executable("/nonexistent/claude-nowhere");
     let (controls, _steer, _token) = controls("A");

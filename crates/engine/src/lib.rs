@@ -15,7 +15,9 @@ use komet_rpc::{RpcError, RpcReply, RpcService, methods};
 
 pub mod agent_accounts;
 pub mod auth;
+pub mod automation_monitor;
 pub mod automation_store;
+pub mod automations;
 pub mod browser_bridge;
 pub mod chat2_host;
 pub mod composio;
@@ -465,6 +467,31 @@ impl EngineCore {
         let spaces_sync = SpacesSync::start(repos.clone(), workspace.clone(), &device_id);
         let workspace_files =
             WorkspaceFiles::new(repos.clone(), workspace.clone(), device_id.clone());
+        let automations = Arc::new(AutomationService::open(data_dir)?);
+        let completion_automations = automations.clone();
+        let completion_workspace = workspace.clone();
+        sessions.set_session_completed_listener(Arc::new(move |chat_id, journal_sequence, origin| {
+            let Ok(Some(chat)) = completion_workspace.chat(chat_id) else {
+                return;
+            };
+            let Some(space_id) = chat.space_id else {
+                return;
+            };
+            let target = komet_proto::automation::AutomationTarget {
+                environment_id: crate::environments::LOCAL_ENV_ID.to_string(),
+                space_id,
+            };
+            let event_id = format!("session:{chat_id}:{journal_sequence}");
+            if let Err(error) = completion_automations.ingest_event(
+                &event_id,
+                komet_proto::automation::AutomationEventKind::SessionCompleted,
+                &target,
+                origin.as_deref(),
+                chrono::Utc::now(),
+            ) {
+                tracing::warn!(chat = %chat_id, %error, "could not persist session-completion automation event");
+            }
+        }));
         let harness_cli_checker = harness_cli::HarnessCliChecker::new(
             registry
                 .descriptors()
@@ -502,7 +529,7 @@ impl EngineCore {
             device_id,
             harness_cli_checker,
             transfers: Arc::new(project_transfer::TransferStore::open(data_dir)?),
-            automations: Arc::new(AutomationService::open(data_dir)?),
+            automations,
             local_import,
             workspace_scope: profile.scope(),
             auth: std::sync::Mutex::new(None),
@@ -747,6 +774,7 @@ pub struct Engine {
 pub struct EngineRuntime {
     core: Arc<EngineCore>,
     host_relay: std::sync::Mutex<Option<komet_rpc::HostRelay>>,
+    automation_scheduler: std::sync::Mutex<Option<crate::automations::SchedulerHandle>>,
 }
 
 /// Routes each IPC connection to the service for its `?env=`, and keeps the
@@ -824,6 +852,18 @@ impl EngineRuntime {
 
     pub async fn shutdown(&self) {
         self.disconnect_edge();
+        let scheduler = self
+            .automation_scheduler
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(mut scheduler) = scheduler {
+            scheduler.shutdown().await;
+        }
+        // The headless server stops accepting new RPCs before runtime drain.
+        // Let active unattended runs settle before sessions/harnesses are shut
+        // down; only still-scheduled occurrences are left for restart recovery.
+        self.core.automations.wait_for_idle().await;
         self.core.shutdown().await;
     }
 }
@@ -834,6 +874,14 @@ impl Drop for EngineRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
+        if let Some(mut scheduler) = self
+            .automation_scheduler
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            scheduler.abort();
+        }
     }
 }
 
@@ -1027,9 +1075,12 @@ impl Engine {
             core.start_host_relay(&edge.url)
         });
 
+        let core = Arc::new(core);
+        let automation_scheduler = crate::automations::spawn(Arc::downgrade(&core));
         Ok(EngineRuntime {
-            core: Arc::new(core),
+            core,
             host_relay: std::sync::Mutex::new(host_relay),
+            automation_scheduler: std::sync::Mutex::new(Some(automation_scheduler)),
         })
     }
 

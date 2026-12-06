@@ -449,6 +449,20 @@ impl Shell {
         if self.automations_page.is_none() {
             let state = self.state.clone();
             let page = cx.new(|cx| AutomationsPage::new(state, cx));
+            self.automations_sub = Some(cx.subscribe(
+                &page,
+                |this: &mut Shell, _, event: &AutomationsEvent, cx| {
+                    let AutomationsEvent::OpenSession(chat_id) = event;
+                    this.route = Route::Chat;
+                    this.nav.push(NavEntry::Chat(chat_id.clone()));
+                    this.state.update(cx, |state, cx| {
+                        state.select_chat(Some(chat_id.clone()), cx);
+                    });
+                    this.close_user_menu(cx);
+                    this.close_chat_menu(cx);
+                    cx.notify();
+                },
+            ));
             page.update(cx, |page, cx| page.on_shown(cx));
             self.automations_page = Some(page);
         }

@@ -67,6 +67,7 @@ struct CheckoutWatch {
     checkout_id: String,
     root: PathBuf,
     sequence: AtomicU64,
+    repair_only: bool,
     subscribers: AtomicUsize,
     changes_tx: broadcast::Sender<WorkspaceFileChanges>,
     cancel: CancellationToken,
@@ -540,6 +541,7 @@ impl CheckoutWatch {
             checkout_id,
             root,
             sequence: AtomicU64::new(0),
+            repair_only,
             subscribers: AtomicUsize::new(0),
             changes_tx,
             cancel,
@@ -559,7 +561,7 @@ impl CheckoutWatch {
 
     fn subscribe(self: &Arc<Self>, owner: Weak<WorkspaceFilesInner>) -> WorkspaceFileSubscription {
         self.subscribers.fetch_add(1, Ordering::AcqRel);
-        let initial = self.resync();
+        let initial = self.resync(self.repair_only);
         WorkspaceFileSubscription {
             receiver: self.changes_tx.subscribe(),
             watch: self.clone(),
@@ -568,26 +570,34 @@ impl CheckoutWatch {
         }
     }
 
-    fn resync(&self) -> WorkspaceFileChanges {
+    fn resync(&self, coverage_gap: bool) -> WorkspaceFileChanges {
         WorkspaceFileChanges {
             sequence: self.sequence.fetch_add(1, Ordering::AcqRel) + 1,
             resync_required: true,
+            coverage_gap,
             changes: Vec::new(),
         }
     }
 
-    fn publish(&self, resync_required: bool, changes: Vec<WorkspaceFileChange>) {
+    fn publish(
+        &self,
+        resync_required: bool,
+        coverage_gap: bool,
+        changes: Vec<WorkspaceFileChange>,
+    ) {
         let sequence = self.sequence.fetch_add(1, Ordering::AcqRel) + 1;
         tracing::trace!(
             checkout_id = %self.checkout_id,
             sequence,
             resync_required,
+            coverage_gap,
             change_count = changes.len(),
             "workspace file watcher publishing changes"
         );
         let _ = self.changes_tx.send(WorkspaceFileChanges {
             sequence,
             resync_required,
+            coverage_gap,
             changes,
         });
     }
@@ -607,7 +617,7 @@ impl WorkspaceFileSubscription {
         };
         match received {
             Ok(changes) => Some(changes),
-            Err(broadcast::error::RecvError::Lagged(_)) => Some(self.watch.resync()),
+            Err(broadcast::error::RecvError::Lagged(_)) => Some(self.watch.resync(true)),
             Err(broadcast::error::RecvError::Closed) => None,
         }
     }
@@ -684,7 +694,7 @@ async fn watch_task(
                     checkout_id = %watch.checkout_id,
                     "workspace file watcher overflow requested resync"
                 );
-                watch.publish(true, Vec::new());
+                watch.publish(true, true, Vec::new());
             }
             Wake::Repair => {
                 overflow.store(false, Ordering::Release);
@@ -692,7 +702,7 @@ async fn watch_task(
                     checkout_id = %watch.checkout_id,
                     "workspace file watcher repair requested resync"
                 );
-                watch.publish(true, Vec::new());
+                watch.publish(true, repair_only, Vec::new());
             }
             Wake::Event(first) => {
                 let burst_started = first.received_at;
@@ -711,18 +721,21 @@ async fn watch_task(
                 }
                 let overflowed = overflow.swap(false, Ordering::AcqRel);
                 let event_count = events.len();
-                let (mut resync_required, changes) = normalize_watch_events(&watch.root, events);
+                let (mut resync_required, mut coverage_gap, changes) =
+                    normalize_watch_events(&watch.root, events);
                 resync_required |= overflowed;
+                coverage_gap |= overflowed;
                 tracing::trace!(
                     checkout_id = %watch.checkout_id,
                     event_count,
                     change_count = changes.len(),
                     resync_required,
+                    coverage_gap,
                     burst_ms = burst_started.elapsed().as_millis(),
                     "workspace file watcher normalized event burst"
                 );
                 if resync_required || !changes.is_empty() {
-                    watch.publish(resync_required, changes);
+                    watch.publish(resync_required, coverage_gap, changes);
                 }
             }
         }
@@ -732,17 +745,19 @@ async fn watch_task(
 fn normalize_watch_events(
     root: &Path,
     events: Vec<Result<notify::Event, notify::Error>>,
-) -> (bool, Vec<WorkspaceFileChange>) {
+) -> (bool, bool, Vec<WorkspaceFileChange>) {
     use notify::EventKind;
     use notify::event::{ModifyKind, RenameMode};
 
     let mut resync_required = false;
+    let mut coverage_gap = false;
     let mut changes: HashMap<String, WorkspaceFileChange> = HashMap::new();
     for event in events {
         let event = match event {
             Ok(event) => event,
             Err(_) => {
                 resync_required = true;
+                coverage_gap = true;
                 continue;
             }
         };
@@ -820,7 +835,7 @@ fn normalize_watch_events(
     }
     let mut changes: Vec<_> = changes.into_values().collect();
     changes.sort_by(|left, right| left.path.cmp(&right.path));
-    (resync_required, changes)
+    (resync_required, coverage_gap, changes)
 }
 
 fn watch_change_priority(kind: WorkspaceFileChangeKind) -> u8 {
@@ -2447,7 +2462,7 @@ mod tests {
                     .add_path(root.join("saved.rs")),
             ),
         ];
-        let (resync, changes) = normalize_watch_events(root, events);
+        let (resync, _coverage_gap, changes) = normalize_watch_events(root, events);
         assert!(!resync);
         assert_eq!(changes.len(), 3);
         assert!(changes.iter().any(|change| {
@@ -2466,6 +2481,16 @@ mod tests {
     }
 
     #[test]
+    fn watcher_errors_are_reported_as_coverage_gaps_not_file_changes() {
+        let root = Path::new("/workspace");
+        let (resync, coverage_gap, changes) =
+            normalize_watch_events(root, vec![Err(notify::Error::generic("watch failed"))]);
+        assert!(resync);
+        assert!(coverage_gap);
+        assert!(changes.is_empty());
+    }
+
+    #[test]
     fn watch_preserves_the_final_state_of_remove_and_create_sequences() {
         use notify::EventKind;
         use notify::event::{CreateKind, RemoveKind};
@@ -2477,7 +2502,7 @@ mod tests {
             Ok(notify::Event::new(EventKind::Create(CreateKind::File))
                 .add_path(root.join("recreated.rs"))),
         ];
-        let (_, changes) = normalize_watch_events(root, recreated);
+        let (_, _, changes) = normalize_watch_events(root, recreated);
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].path, "recreated.rs");
         assert_eq!(changes[0].kind, WorkspaceFileChangeKind::Created);
@@ -2488,7 +2513,7 @@ mod tests {
             Ok(notify::Event::new(EventKind::Remove(RemoveKind::File))
                 .add_path(root.join("removed.rs"))),
         ];
-        let (_, changes) = normalize_watch_events(root, removed);
+        let (_, _, changes) = normalize_watch_events(root, removed);
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].path, "removed.rs");
         assert_eq!(changes[0].kind, WorkspaceFileChangeKind::Removed);

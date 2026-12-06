@@ -58,6 +58,8 @@ not built yet).
 | 3.5 Repos/diffs | done | list/add/clone/create, branches, worktrees, checkout identity; CheckoutDiffSync (fs watchers + repair pass, name-status+numstat+patch incl. untracked, 3MiB cap, sha256, sidecar publish); chat.branch upkeep from HEAD watch; folder listing with timeout. |
 | 3.6 Browser tools for agents | done (v1) | Typed MCP tools drive the **visible** Browser surface (spec `2026-11-24-browser-agent-tools-design.md`): `browser_navigate/snapshot/click/fill/press_key/wait/screenshot/console/annotations` on the internal `komet` server, routed through a job bridge in the engine (`browser_bridge.rs`, awaited with a 30 s timeout) to the UI executor (`shell/browser_agent.rs`, polls `PollBrowserJobs` only while a surface is open, posts `BrowserJobResult`). Snapshot uids are valid for one generation (`elements_seq`); clicks use real CDP mouse events at the element box; `fill` runs a JSON-escaped focus+value+events script. Writes are gated by the existing MCP policy (`Decision::Ask`); no surface → explicit error, never a spawned browser; `PollBrowserJobs`/`BrowserJobResult` are IPC-only `LOCAL_ONLY` and never relay-forwarded; the `agent:` profile namespace (`process::agent_profile_key`) is reserved for agent-only sessions. Phase 4 annotation loop: elements the user picks in select mode ("Add to chat") are also queued as annotations; `browser_annotations` drains them with a fresh screenshot path (empty reply = nothing pending, never invented). Deferred: request/response bodies over the tools. |
 | 3.7 Sync / uploads / agent accounts / device-room | done | Shared bearer + self-hosted sync; chunked uploads; host relay (virtual sockets over `{s,k,to,from}` frames) + peer link cache. Account swap covers Claude, Codex, Antigravity, Cursor, Qoder, Devin, Grok, Muse, Cline and Hermes; Copilot is replace-only; OpenCode/Pi are CLI-managed mono. Usage has three explicit states per agent (`Available` with source+date, `NotReported` with reason, `RetrievalError` with retry) — provider quota, CLI local logs and Komet-measured turns stay labeled and separate. |
+| 3.8 Automations | done (local scope) | Settings → Automations configures manual, one-time UTC, recurring IANA-timezone, session-completion and project-file-change triggers; definitions and run history persist locally in the owning engine. The local harness and model catalogs power explicit agent/model cycling (or the agent default); unavailable models are surfaced instead of silently substituted. Durable occurrence/event ids, debounce/coalescing, per-target claims/outcomes, session links, watcher coverage-gap reporting, and explicit automation-origin tracking prevent duplicate or recursive runs. Target routability is validated on save and dispatch; each project gets its own normal Komet session. Graceful engine shutdown drains active automation runs, and interrupting a linked session settles its target. Deferred: remote owner selection and cross-environment routing/waiting. |
+
 
 ## §4 Harness
 
@@ -131,7 +133,8 @@ filesystem blobs, bearer auth; `docs/self-hosted-sync.md`).
 
 ## Summary
 
-Table rows above: **61 done · 4 partial**, 1 removed, plus the cross-cutting deferrals (mobile,
-E2EE, macOS packaging execution, browser annotations/network bodies, engine hardening) — the last
-overlaps the named gaps in the partial rows. The "done" bucket includes the
-qualified variants ("done (human surface)", "done, one intentional deferral", …).
+Table rows above: **62 done · 4 partial**, 1 removed, plus the cross-cutting deferrals (mobile,
+E2EE, macOS packaging execution, browser annotations/network bodies, engine hardening, and the
+remaining automation remote-routing gaps) — the last overlaps the named gaps in the partial rows.
+The "done" bucket includes the qualified variants ("done (human surface)", "done, one intentional
+deferral", …).

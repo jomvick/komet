@@ -38,7 +38,7 @@ use crate::popover;
 use crate::rail;
 use crate::settings::appearance::AppearancePage;
 use crate::settings::archived::ArchivedPage;
-use crate::settings::automations::AutomationsPage;
+use crate::settings::automations::{AutomationsEvent, AutomationsPage};
 use crate::settings::browser::BrowserPage;
 use crate::settings::devices::DevicesPage;
 use crate::settings::extensions::ExtensionsPage;
@@ -368,6 +368,7 @@ pub struct Shell {
     notifications_sub: Option<Subscription>,
     /// Settings → Browser page events (prefs persist + clear-data actions).
     browser_page_sub: Option<Subscription>,
+    automations_sub: Option<Subscription>,
     /// Files settings events → persist + propagate to open surfaces. Must be
     /// a field: a `Subscription` dropped at end of scope unsubscribes.
     files_settings_sub: Option<Subscription>,
@@ -804,6 +805,7 @@ impl Shell {
             shortcuts_sub: None,
             notifications_sub: None,
             browser_page_sub: None,
+            automations_sub: None,
             files_settings_sub: None,
             security_sub: None,
             sync_sub: None,

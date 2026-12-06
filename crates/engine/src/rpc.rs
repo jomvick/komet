@@ -852,33 +852,29 @@ impl EngineRpc {
             .ok_or_else(|| RpcError::Failed("automations unavailable".into()))
     }
 
-    fn dispatch_automation_target(
+    /// Prove an automation target is available to this owner engine. Do not
+    /// infer reachability from a stored path or silently route to another host.
+    fn validate_automation_target(
         &self,
-        automation: &komet_proto::automation::Automation,
-        source_id: &str,
+        owner_environment_id: &str,
         target: &komet_proto::automation::AutomationTarget,
-    ) -> Result<komet_proto::automation::AutomationRun, RpcError> {
-        use komet_proto::automation::{AutomationRunStatus, AutomationTargetRunStatus};
-
-        let service = self.automations()?;
-        if !automation
-            .targets
-            .iter()
-            .any(|configured| configured == target)
-        {
-            return Err(RpcError::Failed(
-                "target is not configured for this automation".into(),
-            ));
+    ) -> Result<(), RpcError> {
+        if owner_environment_id != crate::environments::LOCAL_ENV_ID {
+            return Err(RpcError::Failed(format!(
+                "owner environment {owner_environment_id} is not hosted by this engine"
+            )));
         }
-        if automation.owner_environment_id != crate::environments::LOCAL_ENV_ID
-            || target.environment_id != crate::environments::LOCAL_ENV_ID
-        {
-            return Err(RpcError::Failed(
-                "automation owner and target must be the local engine; no safe remote route is available".into(),
-            ));
+        if target.environment_id != owner_environment_id {
+            return Err(RpcError::Failed(format!(
+                "target project {} belongs to unreachable environment {}; no safe route is available",
+                target.space_id, target.environment_id
+            )));
         }
-        if !automation.enabled {
-            return Err(RpcError::Failed("automation is paused".into()));
+        if target.environment_id != crate::environments::LOCAL_ENV_ID {
+            return Err(RpcError::Failed(format!(
+                "target project {} environment {} is not routable by this engine",
+                target.space_id, target.environment_id
+            )));
         }
         let space = self
             .workspace
@@ -891,12 +887,37 @@ impl EngineRpc {
                 ))
             })?;
         if space.device_id != self.engine_info.device_id {
+            return Err(RpcError::Failed(format!(
+                "target project {} is hosted by device {}; no safe route is available",
+                target.space_id, space.device_id
+            )));
+        }
+        Ok(())
+    }
+
+    async fn dispatch_automation_target(
+        &self,
+        automation: &komet_proto::automation::Automation,
+        source_id: &str,
+        target: &komet_proto::automation::AutomationTarget,
+    ) -> Result<komet_proto::automation::AutomationRun, RpcError> {
+        use komet_proto::automation::AutomationTargetRunStatus;
+
+        let service = self.automations()?;
+        if !automation
+            .targets
+            .iter()
+            .any(|configured| configured == target)
+        {
             return Err(RpcError::Failed(
-                "target project is hosted by another device; no safe route is available".into(),
+                "target is not configured for this automation".into(),
             ));
         }
+        if !automation.enabled {
+            return Err(RpcError::Failed("automation is paused".into()));
+        }
         let run_id = match service
-            .claim_target(&automation.id, source_id, target)
+            .claim_target_exclusive(&automation.id, source_id, target)
             .map_err(|error| RpcError::Failed(error.to_string()))?
         {
             crate::TargetClaim::Claimed => service
@@ -905,25 +926,92 @@ impl EngineRpc {
                 .find(|run| run.source_id == source_id)
                 .map(|run| run.id)
                 .ok_or_else(|| RpcError::Failed("automation run record disappeared".into()))?,
-            crate::TargetClaim::AlreadyClaimed { run_id, .. } => {
+            crate::TargetClaim::WaitingForActiveRun { run_id }
+            | crate::TargetClaim::AlreadyClaimed { run_id, .. } => {
                 return service
                     .run(&run_id)
                     .ok_or_else(|| RpcError::Failed("automation run record disappeared".into()));
             }
         };
 
-        let dispatch = (|| {
+        let dispatch = async {
+            use komet_proto::automation::AutomationMode;
+            self.validate_automation_target(&automation.owner_environment_id, target)?;
+            let space = self
+                .workspace
+                .space(&target.space_id)
+                .map_err(|error| RpcError::Failed(error.to_string()))?
+                .ok_or_else(|| {
+                    RpcError::Failed(format!(
+                        "target project {} no longer exists",
+                        target.space_id
+                    ))
+                })?;
+            // Unattended runs never sit on an approval: read-only runs stay
+            // sandboxed, edit runs get a throwaway worktree, and any prompt the
+            // harness still raises is auto-denied after this window.
+            const UNATTENDED_PERMISSION_TIMEOUT_MS: u64 = 10 * 60 * 1000;
+            let (sandbox, mut sandbox_options, cwd, worktree_branch) = match automation.mode {
+                AutomationMode::ReadOnly => (
+                    komet_proto::SandboxLevel::ReadOnly,
+                    Some(komet_proto::SandboxOptions::from_level(
+                        komet_proto::SandboxLevel::ReadOnly,
+                    )),
+                    space.path.clone(),
+                    None,
+                ),
+                AutomationMode::Edit => {
+                    let repo = std::path::Path::new(&space.path);
+                    let base = self.repos.current_branch(repo).await.map_err(|error| {
+                        RpcError::Failed(format!("edit mode needs a git repository: {error}"))
+                    })?;
+                    if base == "HEAD" {
+                        return Err(RpcError::Failed(
+                            "edit mode needs the project to be on a branch (detached HEAD)".into(),
+                        ));
+                    }
+                    let worktree =
+                        self.repos
+                            .create_worktree(repo, &base)
+                            .await
+                            .map_err(|error| {
+                                RpcError::Failed(format!("could not create a worktree: {error}"))
+                            })?;
+                    (
+                        komet_proto::SandboxLevel::WorkspaceWrite,
+                        None,
+                        worktree.path,
+                        Some(worktree.branch),
+                    )
+                }
+            };
+            if automation.mode == AutomationMode::ReadOnly
+                && automation.harness == komet_proto::HarnessId::ClaudeCode
+                && let Some(claude) = sandbox_options
+                    .as_mut()
+                    .and_then(|options| options.claude.as_mut())
+            {
+                claude.automation_read_only = true;
+                claude.enabled = Some(true);
+                claude.allow_unsandboxed_commands = false;
+                claude.fail_if_unavailable = true;
+                claude.settings.sandbox = Some(serde_json::json!({
+                    "filesystem": { "denyWrite": ["/"] }
+                }));
+            }
+            let detail = worktree_branch.map(|branch| format!("Worktree branch {branch}"));
             let chat_id = crate::new_id();
             let config = komet_proto::ChatConfig {
                 harness: automation.harness,
                 model: automation.model.clone(),
                 reasoning: None,
                 model_options: serde_json::Map::new(),
-                sandbox: komet_proto::SandboxLevel::WorkspaceWrite,
+                sandbox,
                 mcp_server_ids: Vec::new(),
             };
+            let chat_cwd = (cwd != space.path).then(|| cwd.clone());
             self.workspace
-                .create_chat(&chat_id, Some(&space.id), None, Some(config), None)
+                .create_chat(&chat_id, Some(&space.id), None, Some(config), chat_cwd)
                 .map_err(|error| RpcError::Failed(error.to_string()))?;
             let request = komet_proto::RunRequest {
                 prompt: automation.instructions.clone(),
@@ -931,58 +1019,72 @@ impl EngineRpc {
                 model: automation.model.clone(),
                 reasoning: None,
                 model_options: serde_json::Map::new(),
-                cwd: space.path.clone(),
-                sandbox: komet_proto::SandboxLevel::WorkspaceWrite,
-                sandbox_options: None,
-                auto_approve: false,
+                cwd,
+                sandbox,
+                sandbox_options,
+                auto_approve: true,
                 resume: None,
                 attachments: Vec::new(),
                 worktree: None,
-                permission_timeout_ms: None,
+                permission_timeout_ms: Some(UNATTENDED_PERMISSION_TIMEOUT_MS),
                 use_mcp: false,
                 mcp: None,
                 mcp_external: Vec::new(),
             };
             let message_id = crate::new_id();
-            self.doc_host
-                .queue_command(
-                    &chat_id,
-                    SessionCommandPayload::Run {
-                        request,
-                        message_id,
-                    },
-                )
-                .map_err(|error| RpcError::Failed(error.to_string()))?;
-            service
-                .record_target(
+            let live = self.sessions.subscribe_live(&chat_id);
+            // Record run provenance before queueing so its Done hook can
+            // suppress self-triggering even if the monitor settles first.
+            let run = service
+                .settle_target(
                     &run_id,
                     target,
                     AutomationTargetRunStatus::Running,
-                    Some(chat_id),
-                    None,
+                    Some(chat_id.clone()),
+                    detail.clone(),
                 )
                 .map_err(|error| RpcError::Failed(error.to_string()))?;
-            service
-                .set_run_status(&run_id, AutomationRunStatus::Running, None)
-                .map_err(|error| RpcError::Failed(error.to_string()))?;
-            service
-                .run(&run_id)
-                .ok_or_else(|| RpcError::Failed("automation run record disappeared".into()))
-        })();
-        if let Err(error) = dispatch {
-            let _ = service.record_target(
+            self.sessions
+                .set_automation_origin(&chat_id, &automation.id);
+            let command_id = match self.doc_host.queue_command(
+                &chat_id,
+                SessionCommandPayload::Run {
+                    request,
+                    message_id,
+                },
+            ) {
+                Ok(command_id) => command_id,
+                Err(error) => {
+                    self.sessions.clear_automation_origin(&chat_id);
+                    return Err(RpcError::Failed(error.to_string()));
+                }
+            };
+            if let Some(service) = self.automations.clone() {
+                crate::automation_monitor::spawn(
+                    service,
+                    self.sessions.clone(),
+                    self.doc_host.clone(),
+                    crate::automation_monitor::TargetWatch {
+                        run_id: run_id.clone(),
+                        target: target.clone(),
+                        chat_id,
+                        command_id,
+                        detail,
+                    },
+                    live,
+                );
+            }
+            Ok(run)
+        }
+        .await;
+        if let Err(error) = &dispatch {
+            let _ = service.settle_target(
                 &run_id,
                 target,
                 AutomationTargetRunStatus::Failed,
                 None,
                 Some(error.to_string()),
             );
-            let _ = service.set_run_status(
-                &run_id,
-                AutomationRunStatus::Failed,
-                Some(chrono::Utc::now()),
-            );
-            return Err(error);
         }
         dispatch
     }
@@ -2454,8 +2556,14 @@ impl RpcService for EngineRpc {
             }
             methods::SAVE_AUTOMATION => {
                 let p: SaveAutomationParams = parse_params(params)?;
-                let automation = self
-                    .automations()?
+                let automations = self.automations()?;
+                p.automation
+                    .validate()
+                    .map_err(|error| RpcError::Failed(error.to_string()))?;
+                for target in &p.automation.targets {
+                    self.validate_automation_target(&p.automation.owner_environment_id, target)?;
+                }
+                let automation = automations
                     .upsert(p.automation)
                     .map_err(|error| RpcError::Failed(error.to_string()))?;
                 RpcReply::value(&automation)
@@ -2487,22 +2595,26 @@ impl RpcService for EngineRpc {
                 if !automation.enabled {
                     return Err(RpcError::Failed("automation is paused".into()));
                 }
-                let remote_targets = automation
-                    .targets
-                    .iter()
-                    .filter(|target| target.environment_id != automation.owner_environment_id)
-                    .collect::<Vec<_>>();
-                if !remote_targets.is_empty() {
-                    return Err(RpcError::Failed(
-                        "one or more targets are outside the owning engine; no safe route is available".into(),
-                    ));
-                }
-                let _ = self
+                let requested = self
                     .automations()?
                     .request_run(&p.id, &source_id)
                     .map_err(|error| RpcError::Failed(error.to_string()))?;
-                for target in &automation.targets {
-                    self.dispatch_automation_target(&automation, &source_id, target)?;
+                let requested_run = match requested {
+                    crate::RunRequestOutcome::Recorded(run)
+                    | crate::RunRequestOutcome::Existing(run) => run,
+                };
+                for target_run in requested_run.targets.into_iter().filter(|target_run| {
+                    target_run.status
+                        == komet_proto::automation::AutomationTargetRunStatus::Scheduled
+                }) {
+                    // Dispatch only persisted target rows. Event batches may
+                    // intentionally contain a single project from a larger definition.
+                    if let Err(error) = self
+                        .dispatch_automation_target(&automation, &source_id, &target_run.target)
+                        .await
+                    {
+                        tracing::warn!(automation = %automation.id, space = %target_run.target.space_id, %error, "automation target dispatch failed");
+                    }
                 }
                 let run = self
                     .automations()?
@@ -2518,7 +2630,9 @@ impl RpcService for EngineRpc {
                     .automations()?
                     .get(&p.automation_id)
                     .ok_or_else(|| RpcError::Failed("no such automation".into()))?;
-                let run = self.dispatch_automation_target(&automation, &p.source_id, &p.target)?;
+                let run = self
+                    .dispatch_automation_target(&automation, &p.source_id, &p.target)
+                    .await?;
                 RpcReply::value(&run)
             }
             methods::LIST_AUTOMATION_RUNS => {

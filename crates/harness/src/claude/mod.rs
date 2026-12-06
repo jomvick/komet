@@ -1055,6 +1055,11 @@ impl Harness for ClaudeHarness {
         let _ = stdin_tx.send(StdinMsg::Line(first));
 
         let auto_approve = request.auto_approve;
+        let automation_read_only = request
+            .sandbox_options
+            .as_ref()
+            .and_then(|options| options.claude.as_ref())
+            .is_some_and(|claude| claude.automation_read_only);
         let unrestricted = match request.sandbox_options.as_ref() {
             None => true,
             Some(o) => match &o.claude {
@@ -1072,6 +1077,7 @@ impl Harness for ClaudeHarness {
             reasoning: request.reasoning,
             auto_approve,
             unrestricted,
+            automation_read_only,
             interrupt_grace: self.interrupt_grace,
             kill_grace: self.kill_grace,
             stderr_tail,
@@ -1221,6 +1227,7 @@ struct Session {
     reasoning: Option<ReasoningLevel>,
     auto_approve: bool,
     unrestricted: bool,
+    automation_read_only: bool,
     interrupt_grace: Duration,
     kill_grace: Duration,
     /// Rolling stderr tail for the crash message on an unexpected exit.
@@ -1239,6 +1246,7 @@ async fn run_session(session: Session) {
         reasoning,
         auto_approve,
         unrestricted,
+        automation_read_only,
         interrupt_grace,
         kill_grace,
         stderr_tail,
@@ -1283,6 +1291,7 @@ async fn run_session(session: Session) {
                             &request_permission,
                             auto_approve,
                             unrestricted,
+                            automation_read_only,
                             &stdin_tx,
                         );
                         continue;
@@ -1418,15 +1427,17 @@ type RequestInputFn = Box<
 >;
 
 /// Serve one `can_use_tool` control request. Unattended/auto_approve runs
-/// auto-allow immediately; `AskUserQuestion` is intercepted and routed
-/// to the engine's input bridge; other tool requests route to the permission
-/// bridge when not auto-approved.
+/// auto-allow immediately; read-only automation runs allow read/search/shell
+/// tools and immediately deny file-writing tools. `AskUserQuestion` is
+/// intercepted and routed to the engine's input bridge; other tool requests
+/// route to the permission bridge.
 fn handle_control_request(
     req: ControlRequestFrame,
     request_input: &Arc<RequestInputFn>,
     request_permission: &Arc<crate::RequestPermissionFn>,
     auto_approve: bool,
     unrestricted: bool,
+    automation_read_only: bool,
     stdin_tx: &mpsc::UnboundedSender<StdinMsg>,
 ) {
     if req.request.subtype != "can_use_tool" {
@@ -1450,6 +1461,14 @@ fn handle_control_request(
             let line = control_response_line(&request_id, allow_response(updated));
             let _ = stdin_tx.send(StdinMsg::Line(line));
         });
+        return;
+    }
+
+    if automation_read_only
+        && let Some(response) = automation_tool_response(&req.request.tool_name, &req.request.input)
+    {
+        let line = control_response_line(&req.request_id, response);
+        let _ = stdin_tx.send(StdinMsg::Line(line));
         return;
     }
 
@@ -1479,6 +1498,29 @@ fn handle_control_request(
         let line = control_response_line(&request_id, resp);
         let _ = stdin_tx.send(StdinMsg::Line(line));
     });
+}
+
+/// An immediate decision for the small set of Claude tools permitted by a
+/// read-only automation. Return `None` for everything that still needs its
+/// existing permission or user-question path.
+fn automation_tool_response(tool_name: &str, input: &Value) -> Option<Value> {
+    if matches!(
+        tool_name,
+        "Write" | "NotebookEdit" | "MultiEdit" | "CreateFile"
+    ) || matches!(
+        permissions::parse_tool_permission(tool_name, input).0,
+        komet_proto::PermissionKind::FileWrite { .. }
+    ) {
+        return Some(wire::deny_response(Some(
+            "Automation is read-only; file writes are not allowed.",
+        )));
+    }
+
+    match tool_name {
+        "Read" | "Grep" | "Glob" | "LS" | "Search" | "Bash" | "execute_command" | "WebFetch"
+        | "WebSearch" => Some(allow_response(input.clone())),
+        _ => None,
+    }
 }
 
 /// Parse Claude's `AskUserQuestion` tool input into [`UserInputQuestion`]s
@@ -1839,6 +1881,40 @@ mod tests {
     }
 
     #[test]
+    fn automation_read_only_native_settings_keep_the_filesystem_write_sandbox() {
+        let mut req = base_request();
+        req.sandbox = komet_proto::SandboxLevel::ReadOnly;
+        req.sandbox_options = Some(komet_proto::SandboxOptions::from_level(
+            komet_proto::SandboxLevel::ReadOnly,
+        ));
+        req.sandbox_options
+            .as_mut()
+            .unwrap()
+            .claude
+            .as_mut()
+            .unwrap()
+            .automation_read_only = true;
+        req.sandbox_options
+            .as_mut()
+            .unwrap()
+            .claude
+            .as_mut()
+            .unwrap()
+            .settings
+            .sandbox = Some(json!({"filesystem": {"denyWrite": ["/"]}}));
+
+        let args = argv(&ClaudeHarness::new().build_command(&PathBuf::from("claude"), &req));
+        let settings = settings_json(&args);
+        assert_eq!(settings["sandbox"]["enabled"], json!(true));
+        assert_eq!(
+            settings["sandbox"]["allowUnsandboxedCommands"],
+            json!(false)
+        );
+        assert_eq!(settings["sandbox"]["filesystem"]["denyWrite"], json!(["/"]));
+        assert!(!args.contains(&"--dangerously-skip-permissions".to_string()));
+    }
+
+    #[test]
     fn settings_permissions_passthrough_merges_into_permissions() {
         let mut req = base_request();
         req.sandbox_options = Some(komet_proto::SandboxOptions {
@@ -1857,5 +1933,44 @@ mod tests {
             &vec![json!("Bash(git *)")]
         );
         assert_eq!(settings["permissions"]["defaultMode"], json!("default"));
+    }
+}
+
+#[cfg(test)]
+mod automation_permission_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn automation_read_only_policy_allows_reads_searches_and_shell_but_denies_writes() {
+        for tool in ["Read", "Glob", "Grep", "WebSearch"] {
+            assert_eq!(
+                automation_tool_response(tool, &json!({"query": "issue"})),
+                Some(wire::allow_response(json!({"query": "issue"}))),
+                "automation should allow read/search tool {tool}"
+            );
+        }
+        assert!(
+            automation_tool_response("Bash", &json!({"command": "git status"}))
+                .is_some_and(|response| response["behavior"] == "allow")
+        );
+        let denied = automation_tool_response("Edit", &json!({"file_path": "src/lib.rs"}))
+            .expect("writes are denied immediately");
+        assert_eq!(denied["behavior"], "deny");
+        assert_eq!(
+            automation_tool_response("Write", &json!({"file_path": "src/lib.rs"}))
+                .expect("Claude's Write tool is denied too")["behavior"],
+            "deny"
+        );
+        assert_eq!(
+            denied["message"],
+            "Automation is read-only; file writes are not allowed."
+        );
+    }
+
+    #[test]
+    fn automation_policy_leaves_questions_and_unknown_tools_for_their_bridges() {
+        assert!(automation_tool_response("AskUserQuestion", &json!({"questions": []})).is_none());
+        assert!(automation_tool_response("mcp__custom__mutate", &json!({})).is_none());
     }
 }

@@ -33,10 +33,27 @@ pub struct Automation {
     pub trigger: AutomationTrigger,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+    #[serde(default)]
+    pub mode: AutomationMode,
+    /// Durable activation boundary for recurring schedules. Set by the engine
+    /// when a definition is created, its trigger changes, or it is resumed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_start_at: Option<DateTime<Utc>>,
 }
 
 fn default_enabled() -> bool {
     true
+}
+
+/// What an unattended run may do. `ReadOnly` keeps the agent sandboxed to
+/// reads; `Edit` writes only inside a fresh git worktree so the user's
+/// checkout is never touched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AutomationMode {
+    #[default]
+    ReadOnly,
+    Edit,
 }
 
 impl Automation {
@@ -143,12 +160,23 @@ impl AutomationTrigger {
     /// Calculate the first occurrence strictly after `after`; missed occurrences
     /// are skipped rather than returned as a backlog.
     pub fn next_occurrence(&self, after: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        self.next_occurrence_after(after, after)
+    }
+
+    /// Calculate the first occurrence after `after` while retaining the cadence
+    /// phase established at `anchor`. Calendar recurrences already have a fixed
+    /// wall-clock phase; this matters for elapsed-hour recurrences.
+    pub fn next_occurrence_after(
+        &self,
+        anchor: DateTime<Utc>,
+        after: DateTime<Utc>,
+    ) -> Option<DateTime<Utc>> {
         match self {
             Self::Manual => None,
             Self::Once { at } => (*at > after).then_some(*at),
             Self::Recurring { cadence, timezone } => {
                 let tz = Tz::from_str(timezone).ok()?;
-                cadence.next_after(after, tz)
+                cadence.next_after(anchor, after, tz)
             }
             Self::Event { .. } => None,
         }
@@ -181,10 +209,22 @@ impl RecurrenceCadence {
         }
     }
 
-    fn next_after(self, after: DateTime<Utc>, timezone: Tz) -> Option<DateTime<Utc>> {
+    fn next_after(
+        self,
+        anchor: DateTime<Utc>,
+        after: DateTime<Utc>,
+        timezone: Tz,
+    ) -> Option<DateTime<Utc>> {
         match self {
             Self::EveryHours(hours) => {
-                after.checked_add_signed(chrono::Duration::hours(i64::from(hours)))
+                let interval_ms = chrono::Duration::hours(i64::from(hours)).num_milliseconds();
+                if interval_ms <= 0 {
+                    return None;
+                }
+                let elapsed_ms = after.signed_duration_since(anchor).num_milliseconds();
+                let intervals = elapsed_ms.div_euclid(interval_ms).checked_add(1)?.max(1);
+                let offset_ms = interval_ms.checked_mul(intervals)?;
+                anchor.checked_add_signed(chrono::Duration::milliseconds(offset_ms))
             }
             Self::Daily { hour, minute } => {
                 self.next_calendar_time(after, timezone, hour, minute, None)
@@ -275,6 +315,7 @@ pub enum AutomationTargetRunStatus {
     Succeeded,
     Failed,
     Interrupted,
+    Missed,
     Unavailable,
     Cancelled,
 }
@@ -288,6 +329,64 @@ pub struct AutomationTargetRun {
     pub chat_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+}
+
+impl AutomationTargetRunStatus {
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Succeeded
+                | Self::Failed
+                | Self::Interrupted
+                | Self::Missed
+                | Self::Unavailable
+                | Self::Cancelled
+        )
+    }
+}
+
+impl AutomationRunStatus {
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Succeeded | Self::Failed | Self::Interrupted | Self::Missed | Self::Paused
+        )
+    }
+}
+
+/// Run-level status derived from its targets: attention first, then any
+/// in-flight target keeps the run open; once all settle, any non-success
+/// fails the run.
+pub fn aggregate_run_status(targets: &[AutomationTargetRun]) -> AutomationRunStatus {
+    use AutomationTargetRunStatus as T;
+    let any = |status: T| targets.iter().any(|t| t.status == status);
+    if any(T::NeedsAttention) {
+        AutomationRunStatus::NeedsAttention
+    } else if any(T::Running) {
+        AutomationRunStatus::Running
+    } else if any(T::Waiting) {
+        AutomationRunStatus::Waiting
+    } else if any(T::Scheduled) {
+        AutomationRunStatus::Scheduled
+    } else if targets.iter().all(|t| t.status == T::Missed) {
+        AutomationRunStatus::Missed
+    } else if targets.iter().all(|t| t.status == T::Succeeded) {
+        AutomationRunStatus::Succeeded
+    } else if targets
+        .iter()
+        .all(|t| matches!(t.status, T::Interrupted | T::Missed | T::Cancelled))
+        && any(T::Interrupted)
+    {
+        AutomationRunStatus::Interrupted
+    } else if targets
+        .iter()
+        .all(|t| matches!(t.status, T::Succeeded | T::Cancelled))
+        && any(T::Cancelled)
+    {
+        AutomationRunStatus::Paused
+    } else {
+        AutomationRunStatus::Failed
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -356,7 +455,66 @@ mod tests {
                 at: Utc.with_ymd_and_hms(2030, 1, 1, 10, 0, 0).unwrap(),
             },
             enabled: true,
+            mode: AutomationMode::ReadOnly,
+            schedule_start_at: None,
         }
+    }
+
+    #[test]
+    fn mode_defaults_to_read_only_for_older_records() {
+        let mut json = serde_json::to_value(definition()).unwrap();
+        json.as_object_mut().unwrap().remove("mode");
+        let parsed: Automation = serde_json::from_value(json).unwrap();
+        assert_eq!(parsed.mode, AutomationMode::ReadOnly);
+    }
+
+    #[test]
+    fn run_status_aggregates_targets() {
+        use AutomationTargetRunStatus as T;
+        let agg = |statuses: &[T]| {
+            let rows: Vec<_> = statuses
+                .iter()
+                .map(|&status| AutomationTargetRun {
+                    target: AutomationTarget {
+                        environment_id: "local".into(),
+                        space_id: "s".into(),
+                    },
+                    status,
+                    chat_id: None,
+                    detail: None,
+                })
+                .collect();
+            aggregate_run_status(&rows)
+        };
+        assert_eq!(
+            agg(&[T::Succeeded, T::Running]),
+            AutomationRunStatus::Running
+        );
+        assert_eq!(
+            agg(&[T::Running, T::NeedsAttention]),
+            AutomationRunStatus::NeedsAttention
+        );
+        assert_eq!(
+            agg(&[T::Succeeded, T::Succeeded]),
+            AutomationRunStatus::Succeeded
+        );
+        assert_eq!(agg(&[T::Succeeded, T::Failed]), AutomationRunStatus::Failed);
+        assert_eq!(
+            agg(&[T::Cancelled, T::Interrupted]),
+            AutomationRunStatus::Interrupted
+        );
+        assert_eq!(agg(&[T::Missed, T::Missed]), AutomationRunStatus::Missed);
+        assert_eq!(
+            agg(&[T::Succeeded, T::Cancelled]),
+            AutomationRunStatus::Paused
+        );
+        assert_eq!(agg(&[T::Failed, T::Cancelled]), AutomationRunStatus::Failed);
+        assert!(T::Missed.is_terminal());
+        assert!(AutomationRunStatus::Paused.is_terminal());
+        assert_eq!(
+            agg(&[T::Succeeded, T::Scheduled]),
+            AutomationRunStatus::Scheduled
+        );
     }
 
     #[test]
