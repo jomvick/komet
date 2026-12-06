@@ -450,15 +450,16 @@ pub fn anchored_menu_below_gap(
     anchored_menu_below_gap_impl(id, content, closing, gap, true, 1)
 }
 
-/// [`anchored_menu_below`] with an explicit deferred-layer priority, for
-/// menus opened from within a higher-priority modal.
-pub fn anchored_menu_below_with_priority(
+/// Opaque dropdown content with an explicit deferred-layer priority, for
+/// menus opened from within a higher-priority modal. The caller styles the
+/// content surface; this avoids the translucent frost used by glass popovers.
+pub fn anchored_menu_below_opaque_with_priority(
     id: impl Into<SharedString>,
     content: AnyElement,
     closing: Option<std::time::Instant>,
     priority: usize,
 ) -> AnyElement {
-    anchored_menu_below_gap_impl(id, content, closing, 6.0, true, priority)
+    anchored_menu_below_gap_impl(id, content, closing, 6.0, false, priority)
 }
 
 fn anchored_menu_below_gap_impl(

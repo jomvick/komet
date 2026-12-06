@@ -52,6 +52,12 @@ fn automation_dropdown_height(item_count: usize) -> f32 {
     (item_count.max(1) as f32 * 34.0).min(238.0)
 }
 
+fn automation_dropdown_surface(theme: &Theme) -> gpui::Hsla {
+    let mut surface = theme.surface_overlay;
+    surface.a = 1.0;
+    surface
+}
+
 pub fn automation_form_valid(name: &str, instructions: &str, targets: &[String]) -> bool {
     !name.trim().is_empty()
         && name.chars().count() <= komet_proto::automation::AUTOMATION_NAME_MAX_CHARS
@@ -242,9 +248,12 @@ fn run_summary(run: &AutomationRun) -> String {
 
 #[cfg(test)]
 mod tests {
+    use crate::theme::Theme;
+
     use super::{
-        AUTOMATION_TEMPLATES, TriggerChoice, automation_dropdown_height, automation_form_valid,
-        build_trigger, next_model_id, select_automation_project,
+        AUTOMATION_TEMPLATES, TriggerChoice, automation_dropdown_height,
+        automation_dropdown_surface, automation_form_valid, build_trigger, next_model_id,
+        select_automation_project,
     };
 
     #[test]
@@ -298,6 +307,13 @@ mod tests {
         assert_eq!(automation_dropdown_height(0), 34.0);
         assert_eq!(automation_dropdown_height(2), 68.0);
         assert_eq!(automation_dropdown_height(100), 238.0);
+    }
+
+    #[test]
+    fn automation_dropdown_surface_is_opaque_even_with_wallpaper_theming() {
+        let mut theme = Theme::dark();
+        theme.surface_overlay = theme.surface_overlay.opacity(0.34);
+        assert_eq!(automation_dropdown_surface(&theme).a, 1.0);
     }
 
     #[test]
@@ -997,6 +1013,11 @@ impl AutomationsPage {
             .w(px(260.0))
             .h(px(automation_dropdown_height(self.projects.len())))
             .overflow_y_scroll()
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(theme.border)
+            .bg(automation_dropdown_surface(&theme))
+            .shadow_lg()
             .p(px(4.0))
             .flex()
             .flex_col()
@@ -1056,6 +1077,11 @@ impl AutomationsPage {
             .w(px(220.0))
             .h(px(automation_dropdown_height(self.harnesses.len())))
             .overflow_y_scroll()
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(theme.border)
+            .bg(automation_dropdown_surface(&theme))
+            .shadow_lg()
             .p(px(4.0))
             .flex()
             .flex_col()
@@ -1151,7 +1177,7 @@ impl AutomationsPage {
                                 .child(div().text_size(px(10.0)).text_color(theme.text_muted).child("▾")),
                         )
                         .when(self.project_menu_open, |trigger| {
-                            trigger.child(popover::anchored_menu_below_with_priority(
+                            trigger.child(popover::anchored_menu_below_opaque_with_priority(
                                 "automation-project-dropdown",
                                 project_menu.into_any_element(),
                                 None,
@@ -1193,7 +1219,7 @@ impl AutomationsPage {
                                 .child(div().text_size(px(10.0)).text_color(theme.text_muted).child("▾")),
                         )
                         .when(self.agent_menu_open, |trigger| {
-                            trigger.child(popover::anchored_menu_below_with_priority(
+                            trigger.child(popover::anchored_menu_below_opaque_with_priority(
                                 "automation-agent-dropdown",
                                 agent_menu.into_any_element(),
                                 None,
