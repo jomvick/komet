@@ -81,7 +81,7 @@ impl Shell {
                     .child({
                         let mut items: Vec<AnyElement> = Vec::new();
                         let mut last_group: Option<&'static str> = None;
-                        for item in SettingsSection::ALL {
+                        for item in SettingsSection::ALL.iter().copied() {
                             if let Some(group) = item.group()
                                 && last_group != Some(group)
                             {

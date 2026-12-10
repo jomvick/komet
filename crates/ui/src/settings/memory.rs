@@ -1,4 +1,4 @@
-//! Settings → General → Memory: local project memory controls and inspection.
+//! Settings → Memory: local project memory controls and inspection.
 //!
 //! The index is device-local and allow-listed — it never leaves this machine
 //! and never stores prompts, commands, file contents or credentials. This
@@ -1419,10 +1419,12 @@ impl MemoryPage {
 impl Render for MemoryPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx).clone();
-        // Embedded only (Settings → General): the section header and the
-        // scroll container belong to the host page, so this renders the
-        // column content directly — no page chrome, no nested scroller.
-        let mut page = widgets::page_column();
+        let mut page = widgets::page_column()
+            .child(widgets::page_header(&theme, "Memory", None))
+            .child(widgets::page_subtitle(
+                &theme,
+                "Local activity index shared by agents on this device.",
+            ));
 
         if let Some(error) = self.error.clone() {
             page = page.child(widgets::error_strip(&theme, error));
@@ -1467,7 +1469,12 @@ impl Render for MemoryPage {
             }
         }
 
-        page.into_any_element()
+        div()
+            .id("memory-page")
+            .size_full()
+            .overflow_y_scroll()
+            .child(page)
+            .into_any_element()
     }
 }
 

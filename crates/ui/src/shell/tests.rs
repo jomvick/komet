@@ -743,13 +743,23 @@ fn nav_settings_sections_are_distinct_entries() {
 }
 
 #[test]
-fn settings_sections_general_first_ten_entries() {
-    assert_eq!(SettingsSection::ALL.len(), 10);
-    assert_eq!(SettingsSection::ALL[0], SettingsSection::General);
+fn settings_sections_have_general_first() {
+    #[cfg(feature = "voice")]
+    assert_eq!(SettingsSection::ALL.len(), 12);
+    #[cfg(not(feature = "voice"))]
+    assert_eq!(SettingsSection::ALL.len(), 11);
+    assert_eq!(
+        SettingsSection::ALL.first(),
+        Some(&SettingsSection::General)
+    );
     assert_eq!(SettingsSection::General.label(), "General");
     assert!(SettingsSection::ALL.contains(&SettingsSection::Providers));
     assert_eq!(SettingsSection::Providers.label(), "Providers");
     assert!(SettingsSection::ALL.contains(&SettingsSection::Archived));
+    assert!(SettingsSection::ALL.contains(&SettingsSection::Memory));
+    assert_eq!(SettingsSection::Memory.label(), "Memory");
+    #[cfg(feature = "voice")]
+    assert!(SettingsSection::ALL.contains(&SettingsSection::Voice));
     assert_eq!(SettingsSection::Archived.label(), "Archived sessions");
     assert!(SettingsSection::ALL.contains(&SettingsSection::Integrations));
     assert_eq!(SettingsSection::Integrations.label(), "Composio");
@@ -758,7 +768,8 @@ fn settings_sections_general_first_ten_entries() {
 #[test]
 fn settings_navigation_is_a_flat_list_with_unique_icons() {
     let unique_icons: std::collections::HashSet<_> = SettingsSection::ALL
-        .into_iter()
+        .iter()
+        .copied()
         .map(SettingsSection::nav_icon)
         .collect();
     assert_eq!(unique_icons.len(), SettingsSection::ALL.len());

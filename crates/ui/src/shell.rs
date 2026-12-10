@@ -52,6 +52,8 @@ use crate::settings::security::{SecurityDefaults, SecurityEvent, SecurityPage};
 use crate::settings::shortcuts::{ShortcutsEvent, ShortcutsPage};
 use crate::settings::sync::{SyncEvent, SyncPage};
 use crate::settings::usage::{UsageEvent, UsagePage};
+#[cfg(feature = "voice")]
+use crate::settings::voice::{VoiceSettingsEvent, VoiceSettingsPage};
 use crate::settings::wallpaper;
 use crate::settings::{
     RIGHT_PANE_DEFAULT, RIGHT_PANE_MIN, RememberedNavigation, SAVE_DEBOUNCE_MS, SIDEBAR_DEFAULT,
@@ -343,7 +345,7 @@ pub struct Shell {
     route: Route,
     /// Route history behind the titlebar back/forward buttons (§ nav history).
     nav: NavHistory,
-    /// Consolidated Devices/Security/Files/Memory page (Settings → General).
+    /// Consolidated Devices/Security/Files page (Settings → General).
     general_page: Option<Entity<GeneralPage>>,
     /// Section the next General render should scroll to (set by
     /// [`Shell::open_general`], consumed by `settings_outlet`).
@@ -354,6 +356,8 @@ pub struct Shell {
     files_settings_page: Option<Entity<FilesSettingsPage>>,
     browser_page: Option<Entity<BrowserPage>>,
     notifications_page: Option<Entity<NotificationsPage>>,
+    #[cfg(feature = "voice")]
+    voice_page: Option<Entity<VoiceSettingsPage>>,
     shortcuts_page: Option<Entity<ShortcutsPage>>,
     providers_page: Option<Entity<ProvidersPage>>,
     usage_page: Option<Entity<UsagePage>>,
@@ -366,6 +370,10 @@ pub struct Shell {
     integrations_page: Option<Entity<IntegrationsPage>>,
     shortcuts_sub: Option<Subscription>,
     notifications_sub: Option<Subscription>,
+    #[cfg(feature = "voice")]
+    voice_sub: Option<Subscription>,
+    #[cfg(feature = "voice")]
+    voice_cancel: Option<tokio::sync::watch::Sender<bool>>,
     /// Settings → Browser page events (prefs persist + clear-data actions).
     browser_page_sub: Option<Subscription>,
     automations_sub: Option<Subscription>,
@@ -646,11 +654,15 @@ impl Shell {
         browser_agent::start_bridge(cx);
         let data_dir = boot.data_dir.clone();
         let settings = UiSettings::load(&data_dir);
+        #[cfg(feature = "voice")]
+        composer.update(cx, |composer, cx| {
+            composer.configure_voice(data_dir.clone(), settings.voice_model, cx);
+        });
         // Bind the customizable shortcuts from the persisted keymap.
         apply_keymap(cx, &settings.keymap);
         // Dev/testing knob: `KOMET_OPEN_ROUTE=settings[/<section>]` boots
         // straight into a settings section — these pages have no deep link and
-        // synthetic input can't reach them on headless compositors. The four
+        // synthetic input can't reach them on headless compositors. The three
         // sections consolidated into General keep their own anchors.
         let open_route = std::env::var("KOMET_OPEN_ROUTE").ok();
         let (route, pending_general_anchor) = match open_route.as_deref() {
@@ -667,10 +679,7 @@ impl Shell {
                 Route::Settings(SettingsSection::General),
                 Some(GeneralAnchor::Files),
             ),
-            Some("settings/memory") => (
-                Route::Settings(SettingsSection::General),
-                Some(GeneralAnchor::Memory),
-            ),
+            Some("settings/memory") => (Route::Settings(SettingsSection::Memory), None),
             Some("settings/providers") | Some("settings/agents") | Some("settings/harnesses") => {
                 (Route::Settings(SettingsSection::Providers), None)
             }
@@ -680,6 +689,8 @@ impl Shell {
             Some("settings/notifications") => {
                 (Route::Settings(SettingsSection::Notifications), None)
             }
+            #[cfg(feature = "voice")]
+            Some("settings/voice") => (Route::Settings(SettingsSection::Voice), None),
             Some("settings/browser") => (Route::Settings(SettingsSection::Browser), None),
             Some("settings/shortcuts") => (Route::Settings(SettingsSection::Shortcuts), None),
             Some("settings/archived") => (Route::Settings(SettingsSection::Archived), None),
@@ -793,6 +804,8 @@ impl Shell {
             files_settings_page: None,
             browser_page: None,
             notifications_page: None,
+            #[cfg(feature = "voice")]
+            voice_page: None,
             shortcuts_page: None,
             providers_page: None,
             usage_page: None,
@@ -804,6 +817,10 @@ impl Shell {
             integrations_page: None,
             shortcuts_sub: None,
             notifications_sub: None,
+            #[cfg(feature = "voice")]
+            voice_sub: None,
+            #[cfg(feature = "voice")]
+            voice_cancel: None,
             browser_page_sub: None,
             automations_sub: None,
             files_settings_sub: None,

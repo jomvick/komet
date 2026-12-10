@@ -127,6 +127,30 @@ pub fn caret_visible(ms_since_activity: u64) -> bool {
     (ms_since_activity / CARET_BLINK_MS).is_multiple_of(2)
 }
 
+#[cfg(any(feature = "voice", test))]
+fn insert_dictation_text(text: &str, cursor: usize, recognized: &str) -> String {
+    let recognized = recognized.trim();
+    if recognized.is_empty() {
+        return text.to_owned();
+    }
+
+    let mut cursor = cursor.min(text.len());
+    while !text.is_char_boundary(cursor) {
+        cursor -= 1;
+    }
+    let (before, after) = text.split_at(cursor);
+    let needs_prefix_space = before
+        .chars()
+        .next_back()
+        .is_some_and(|ch| !ch.is_whitespace());
+    let needs_suffix_space = after.chars().next().is_some_and(|ch| !ch.is_whitespace());
+    format!(
+        "{before}{}{recognized}{}{after}",
+        if needs_prefix_space { " " } else { "" },
+        if needs_suffix_space { " " } else { "" },
+    )
+}
+
 /// Auto-grow: content height for a wrapped-line count.
 pub fn input_content_height(wrapped_lines: usize) -> f32 {
     wrapped_lines.max(1) as f32 * INPUT_LINE_HEIGHT
@@ -4256,6 +4280,16 @@ pub struct Composer {
     side: bool,
     /// Draft text per chat key ("" = new-chat canvas), surviving navigation.
     drafts: HashMap<String, String>,
+    #[cfg(feature = "voice")]
+    voice_data_dir: Option<PathBuf>,
+    #[cfg(feature = "voice")]
+    voice_model: crate::voice::VoiceModel,
+    #[cfg(feature = "voice")]
+    voice_capture: Option<crate::voice::VoiceCapture>,
+    #[cfg(feature = "voice")]
+    voice_target_key: Option<String>,
+    #[cfg(feature = "voice")]
+    voice_transcribing: bool,
     /// Last user prompt sent as a full turn (steers excluded): the error
     /// chip's Réessayer action resubmits it verbatim.
     last_sent: Option<String>,
@@ -4373,6 +4407,18 @@ fn next_access(level: komet_proto::SandboxLevel) -> komet_proto::SandboxLevel {
 }
 
 impl Composer {
+    #[cfg(feature = "voice")]
+    pub fn configure_voice(
+        &mut self,
+        data_dir: PathBuf,
+        model: crate::voice::VoiceModel,
+        cx: &mut Context<Self>,
+    ) {
+        self.voice_data_dir = Some(data_dir);
+        self.voice_model = model;
+        cx.notify();
+    }
+
     /// Keep draft checkout controls above the composer on the home canvas.
     pub fn set_home_canvas(&mut self, visible: bool, cx: &mut Context<Self>) {
         if self.home_canvas != visible {
@@ -4419,6 +4465,156 @@ impl Composer {
         });
         self.access_menu_open = false;
         cx.notify();
+    }
+
+    #[cfg(feature = "voice")]
+    fn toggle_dictation(&mut self, cx: &mut Context<Self>) {
+        if let Some(capture) = self.voice_capture.take() {
+            self.voice_transcribing = true;
+            if let Err(err) = capture.stop() {
+                self.failure = Some(err.to_string().into());
+            }
+            cx.notify();
+            return;
+        }
+
+        if self.voice_transcribing {
+            return;
+        }
+        let Some(data_dir) = self.voice_data_dir.as_ref() else {
+            self.failure = Some("Voice settings are not initialized".into());
+            cx.notify();
+            return;
+        };
+        if !self.voice_model.is_installed(data_dir) {
+            self.failure =
+                Some("Download a voice model in Settings → Voice before dictating".into());
+            cx.notify();
+            return;
+        }
+        let capture = match crate::voice::VoiceCapture::start() {
+            Ok(capture) => capture,
+            Err(err) => {
+                self.failure = Some(err.to_string().into());
+                cx.notify();
+                return;
+            }
+        };
+        let transcript_rx =
+            match capture.start_live_transcription(self.voice_model, data_dir.clone()) {
+                Ok(receiver) => receiver,
+                Err(err) => {
+                    self.failure = Some(err.to_string().into());
+                    cx.notify();
+                    return;
+                }
+            };
+        let target_key = self.current_key.clone();
+        self.voice_capture = Some(capture);
+        self.voice_target_key = Some(target_key.clone());
+        self.failure = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let mut transcript_rx = transcript_rx;
+            while let Some(transcript) = transcript_rx.recv().await {
+                let target_key = target_key.clone();
+                let update = this.update(cx, |this, cx| match transcript {
+                    Ok(recognized) => {
+                        let (draft, cursor, is_current) = if this.current_key == target_key {
+                            let input = this.input.read(cx);
+                            (input.text().to_owned(), input.cursor_offset(), true)
+                        } else {
+                            let draft = this.drafts.get(&target_key).cloned().unwrap_or_default();
+                            let cursor = draft.len();
+                            (draft, cursor, false)
+                        };
+                        let updated = insert_dictation_text(&draft, cursor, &recognized);
+                        this.drafts.insert(target_key, updated.clone());
+                        if is_current {
+                            this.input.update(cx, |input, cx| {
+                                input.set_text(updated, cx);
+                            });
+                        }
+                        this.failure = None;
+                    }
+                    Err(message) => {
+                        this.failure = Some(message.into());
+                        this.voice_capture.take();
+                        this.voice_transcribing = true;
+                    }
+                });
+                if update.is_err() {
+                    tracing::debug!("composer closed before live transcription completed");
+                    return;
+                }
+            }
+            let update = this.update(cx, |this, cx| {
+                this.voice_capture.take();
+                this.voice_transcribing = false;
+                this.voice_target_key = None;
+                cx.notify();
+            });
+            if update.is_err() {
+                tracing::debug!("composer closed before live transcription completed");
+            }
+        })
+        .detach();
+    }
+
+    #[cfg(feature = "voice")]
+    fn render_voice_button(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = Theme::of(cx);
+        let recording = self.voice_capture.is_some();
+        let transcribing = self.voice_transcribing;
+        let icon_color = if recording { theme.accent } else { theme.text };
+        div()
+            .id("composer-dictation")
+            .aria_label(if recording {
+                "Stop dictation and transcribe"
+            } else if transcribing {
+                "Transcribing locally"
+            } else {
+                "Start local dictation"
+            })
+            .h(px(28.0))
+            .px(px(9.0))
+            .flex_none()
+            .rounded(px(7.0))
+            .border_1()
+            .border_color(theme.border_strong)
+            .bg(theme.surface_raised)
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap(px(6.0))
+            .text_color(icon_color)
+            .when(recording, |el| el.bg(theme.accent.opacity(0.14)))
+            .when(!transcribing, |el| {
+                el.cursor_pointer()
+                    .when(!recording, |style| {
+                        style.hover(|style| style.bg(theme.surface))
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_dictation(cx)))
+            })
+            .when(transcribing, |el| el.opacity(0.55))
+            .child(
+                icon(icons::MICROPHONE)
+                    .size(px(17.0))
+                    .text_color(icon_color),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .child("Dictate"),
+            )
+            .into_any_element()
+    }
+
+    #[cfg(not(feature = "voice"))]
+    fn render_voice_button(&mut self, _cx: &mut Context<Self>) -> gpui::AnyElement {
+        gpui::Empty.into_any_element()
     }
 
     /// Permission selector shared by the compact and expanded composer bars.
@@ -4683,6 +4879,16 @@ impl Composer {
             home_canvas: false,
             side: false,
             drafts: HashMap::new(),
+            #[cfg(feature = "voice")]
+            voice_data_dir: None,
+            #[cfg(feature = "voice")]
+            voice_model: crate::voice::VoiceModel::default(),
+            #[cfg(feature = "voice")]
+            voice_capture: None,
+            #[cfg(feature = "voice")]
+            voice_target_key: None,
+            #[cfg(feature = "voice")]
+            voice_transcribing: false,
             last_sent: None,
             attachments: HashMap::new(),
             elements: HashMap::new(),
@@ -5163,6 +5369,7 @@ impl Composer {
             let input = self.input.read(cx);
             (input.text().to_string(), input.cursor_offset())
         };
+        self.drafts.insert(self.current_key.clone(), text.clone());
         self.update_slash(&text, cursor, cx);
         let token = mention_token(&text, cursor);
         let still_dismissed = token.as_ref().is_some_and(|token| {
@@ -8591,6 +8798,7 @@ impl Render for Composer {
         self.last_rendered_height = pill_height;
 
         let send_button = self.render_send_button(mode, cx);
+        let voice_button = self.render_voice_button(cx);
         // The plus button offers separate image and generic-file pickers.
         let mut attach = div()
             .id("composer-attach")
@@ -8737,6 +8945,7 @@ impl Render for Composer {
                         .child(attach)
                         .child(self.render_access_mode_control(&theme, cx))
                         .child(div().flex_1().min_w_0().child(self.pickers.clone()))
+                        .child(voice_button)
                         .child(send_button),
                 )
         } else {
@@ -8796,6 +9005,7 @@ impl Render for Composer {
                                 .child(self.render_access_mode_control(&theme, cx))
                                 .when(self.home_canvas, |el| el.child(div().flex_1().min_w_0()))
                                 .child(div().flex_none().child(self.pickers.clone()))
+                                .child(voice_button)
                                 .child(send_button),
                         ),
                 )
@@ -8853,6 +9063,23 @@ impl Render for Composer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dictation_is_inserted_at_cursor_without_losing_existing_draft() {
+        assert_eq!(
+            insert_dictation_text("hello world", 5, "  local voice "),
+            "hello local voice world"
+        );
+        assert_eq!(
+            insert_dictation_text("Bonjour", 7, "le monde"),
+            "Bonjour le monde"
+        );
+        assert_eq!(
+            insert_dictation_text("déjà écrit", 6, "bonjour"),
+            "déjà bonjour écrit"
+        );
+        assert_eq!(insert_dictation_text("draft", 2, "  "), "draft");
+    }
 
     #[test]
     fn context_menu_offer_depends_on_selection_and_text() {

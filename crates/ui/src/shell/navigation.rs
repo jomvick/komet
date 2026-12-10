@@ -1,6 +1,7 @@
 use super::*;
 use crate::icons;
 use crate::settings::browser::BrowserSettingsEvent;
+use gpui_tokio::Tokio;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsSection {
@@ -14,22 +15,29 @@ pub enum SettingsSection {
     /// Built-in browser settings (search engine, history, zoom, captures…).
     Browser,
     Notifications,
+    #[cfg(feature = "voice")]
+    Voice,
     Shortcuts,
     Archived,
+    /// Local project memory: controls, projects and inspection.
+    Memory,
     Sync,
     Integrations,
 }
 
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 10] = [
+    pub const ALL: &[SettingsSection] = &[
         SettingsSection::General,
         SettingsSection::Providers,
         SettingsSection::Usage,
         SettingsSection::Appearance,
         SettingsSection::Browser,
         SettingsSection::Notifications,
+        #[cfg(feature = "voice")]
+        SettingsSection::Voice,
         SettingsSection::Shortcuts,
         SettingsSection::Archived,
+        SettingsSection::Memory,
         SettingsSection::Sync,
         SettingsSection::Integrations,
     ];
@@ -44,8 +52,11 @@ impl SettingsSection {
             SettingsSection::Appearance => "Appearance",
             SettingsSection::Browser => "Browser",
             SettingsSection::Notifications => "Notifications",
+            #[cfg(feature = "voice")]
+            SettingsSection::Voice => "Voice",
             SettingsSection::Shortcuts => "Shortcuts",
             SettingsSection::Archived => "Archived sessions",
+            SettingsSection::Memory => "Memory",
             SettingsSection::Sync => "Sync",
             SettingsSection::Integrations => "Composio",
         }
@@ -62,8 +73,11 @@ impl SettingsSection {
             SettingsSection::Appearance => icons::TUNING,
             SettingsSection::Browser => icons::GLOBAL,
             SettingsSection::Notifications => icons::BELL,
+            #[cfg(feature = "voice")]
+            SettingsSection::Voice => icons::MICROPHONE,
             SettingsSection::Shortcuts => icons::KEYBOARD,
             SettingsSection::Archived => icons::ARCHIVE_MINIMALISTIC,
+            SettingsSection::Memory => icons::HARD_DRIVE,
             SettingsSection::Sync => icons::CLOUD,
             SettingsSection::Integrations => icons::PLUG,
         }
@@ -78,7 +92,11 @@ impl SettingsSection {
             | SettingsSection::Browser
             | SettingsSection::Notifications
             | SettingsSection::Shortcuts => Some("App"),
-            SettingsSection::Archived | SettingsSection::Sync => Some("Data"),
+            #[cfg(feature = "voice")]
+            SettingsSection::Voice => Some("App"),
+            SettingsSection::Archived | SettingsSection::Memory | SettingsSection::Sync => {
+                Some("Data")
+            }
             _ => None,
         }
     }
@@ -91,15 +109,13 @@ pub enum GeneralAnchor {
     Devices,
     Security,
     Files,
-    Memory,
 }
 
 impl GeneralAnchor {
-    pub const ALL: [GeneralAnchor; 4] = [
+    pub const ALL: [GeneralAnchor; 3] = [
         GeneralAnchor::Devices,
         GeneralAnchor::Security,
         GeneralAnchor::Files,
-        GeneralAnchor::Memory,
     ];
 
     pub fn label(self) -> &'static str {
@@ -107,7 +123,6 @@ impl GeneralAnchor {
             GeneralAnchor::Devices => "Devices",
             GeneralAnchor::Security => "Security",
             GeneralAnchor::Files => "Files",
-            GeneralAnchor::Memory => "Memory",
         }
     }
 
@@ -481,8 +496,8 @@ impl Shell {
     }
 
     /// Open Settings → General, remembering the section the caller asked for
-    /// (Devices / Security / Files / Memory). The pending anchor is consumed
-    /// by [`Self::settings_outlet`] once the page exists.
+    /// (Devices / Security / Files). The pending anchor is consumed by
+    /// [`Self::settings_outlet`] once the page exists.
     pub fn open_general(&mut self, anchor: GeneralAnchor, cx: &mut Context<Self>) {
         self.pending_general_anchor = Some(anchor);
         self.open_settings(SettingsSection::General, cx);
@@ -765,6 +780,43 @@ impl Shell {
                     None => Empty.into_any_element(),
                 }
             }
+            #[cfg(feature = "voice")]
+            SettingsSection::Voice => {
+                if self.voice_page.is_none() {
+                    let page = cx.new(|cx| {
+                        VoiceSettingsPage::new(self.data_dir.clone(), self.settings.voice_model, cx)
+                    });
+                    self.voice_sub = Some(cx.subscribe(
+                        &page,
+                        |this: &mut Shell, _, event: &VoiceSettingsEvent, cx| match event {
+                            VoiceSettingsEvent::ModelChanged(model) => {
+                                this.settings.voice_model = *model;
+                                let data_dir = this.data_dir.clone();
+                                this.composer.update(cx, |composer, cx| {
+                                    composer.configure_voice(data_dir, *model, cx);
+                                });
+                                this.schedule_save(cx);
+                            }
+                            VoiceSettingsEvent::Install(model) => {
+                                this.start_voice_install(*model, cx);
+                            }
+                            VoiceSettingsEvent::CancelInstall => {
+                                if let Some(cancel) = this.voice_cancel.take() {
+                                    let _ = cancel.send(true);
+                                }
+                            }
+                            VoiceSettingsEvent::Remove(model) => {
+                                this.start_voice_remove(*model, cx);
+                            }
+                        },
+                    ));
+                    self.voice_page = Some(page);
+                }
+                match &self.voice_page {
+                    Some(page) => page.clone().into_any_element(),
+                    None => Empty.into_any_element(),
+                }
+            }
             SettingsSection::Shortcuts => {
                 if self.shortcuts_page.is_none() {
                     let state = self.state.clone();
@@ -794,6 +846,16 @@ impl Shell {
                     self.archived_page = Some(cx.new(|cx| ArchivedPage::new(state, cx)));
                 }
                 match &self.archived_page {
+                    Some(page) => page.clone().into_any_element(),
+                    None => Empty.into_any_element(),
+                }
+            }
+            SettingsSection::Memory => {
+                if self.memory_page.is_none() {
+                    let state = self.state.clone();
+                    self.memory_page = Some(cx.new(|cx| MemoryPage::new(state, cx)));
+                }
+                match &self.memory_page {
                     Some(page) => page.clone().into_any_element(),
                     None => Empty.into_any_element(),
                 }
@@ -831,7 +893,110 @@ impl Shell {
         }
     }
 
-    /// Lazily create the four embedded pages of the General section plus the
+    #[cfg(feature = "voice")]
+    fn start_voice_install(&mut self, model: crate::voice::VoiceModel, cx: &mut Context<Self>) {
+        if self.voice_cancel.is_some() {
+            return;
+        }
+        let data_dir = self.data_dir.clone();
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        self.voice_cancel = Some(cancel_tx);
+        let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel();
+        let last_progress = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let progress_last = last_progress.clone();
+        let progress = move |progress: crate::voice::VoiceInstallProgress| {
+            let should_send = match progress {
+                crate::voice::VoiceInstallProgress::Downloading {
+                    downloaded_bytes,
+                    total_bytes,
+                } => {
+                    let previous = progress_last.load(std::sync::atomic::Ordering::Relaxed);
+                    downloaded_bytes == 0
+                        || downloaded_bytes.saturating_sub(previous) >= 1_000_000
+                        || total_bytes == Some(downloaded_bytes)
+                }
+                _ => true,
+            };
+            if should_send {
+                if let crate::voice::VoiceInstallProgress::Downloading {
+                    downloaded_bytes, ..
+                } = progress
+                {
+                    progress_last.store(downloaded_bytes, std::sync::atomic::Ordering::Relaxed);
+                }
+                let _ = progress_tx.send(progress);
+            }
+        };
+        let mut install = Tokio::spawn(cx, async move {
+            crate::voice::install_model(model, &data_dir, cancel_rx, progress).await
+        });
+        cx.spawn(async move |this, cx| {
+            loop {
+                tokio::select! {
+                    result = &mut install => {
+                        let error = match result {
+                            Ok(Ok(_)) | Ok(Err(crate::voice::VoiceError::Cancelled)) => None,
+                            Ok(Err(err)) => Some(err.to_string()),
+                            Err(err) => Some(err.to_string()),
+                        };
+                        let update = this.update(cx, |shell, cx| {
+                            shell.voice_cancel = None;
+                            if let Some(page) = shell.voice_page.clone() {
+                                page.update(cx, |page, cx| page.finish_install(error, cx));
+                            }
+                            cx.notify();
+                        });
+                        if update.is_err() {
+                            tracing::debug!("voice settings closed before model installation completed");
+                        }
+                        break;
+                    }
+                    progress = progress_rx.recv() => {
+                        if let Some(progress) = progress {
+                            let update = this.update(cx, |shell, cx| {
+                                if let Some(page) = shell.voice_page.clone() {
+                                    page.update(cx, |page, cx| page.update_progress(progress, cx));
+                                }
+                            });
+                            if update.is_err() {
+                                tracing::debug!("voice settings closed during model installation");
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    #[cfg(feature = "voice")]
+    fn start_voice_remove(&mut self, model: crate::voice::VoiceModel, cx: &mut Context<Self>) {
+        let data_dir = self.data_dir.clone();
+        let remove = Tokio::spawn(
+            cx,
+            tokio::task::spawn_blocking(move || crate::voice::remove_model(model, &data_dir)),
+        );
+        cx.spawn(async move |this, cx| {
+            let result = match remove.await {
+                Ok(Ok(result)) => result.map_err(|err| err.to_string()),
+                Ok(Err(err)) => Err(format!("Voice model removal worker failed: {err}")),
+                Err(err) => Err(format!("Voice model removal task failed: {err}")),
+            };
+            let error = result.err();
+            let update = this.update(cx, |shell, cx| {
+                if let Some(page) = shell.voice_page.clone() {
+                    page.update(cx, |page, cx| page.finish_remove(error, cx));
+                }
+            });
+            if update.is_err() {
+                tracing::debug!("voice settings closed before model removal completed");
+            }
+        })
+        .detach();
+    }
+
+    /// Lazily create the three embedded pages of the General section plus the
     /// `GeneralPage` hosting them. The child entities and their subscriptions
     /// stay on the Shell (same lifetime rules as the standalone pages had):
     /// settings edits persist via `schedule_save` and propagate to surfaces.
@@ -915,15 +1080,10 @@ impl Shell {
             ));
             self.files_settings_page = Some(page);
         }
-        if self.memory_page.is_none() {
-            self.memory_page = Some(cx.new(|cx| MemoryPage::new(state.clone(), cx)));
-        }
         let devices = self.devices_page.clone().unwrap();
         let security = self.security_page.clone().unwrap();
         let files = self.files_settings_page.clone().unwrap();
-        let memory = self.memory_page.clone().unwrap();
-        self.general_page =
-            Some(cx.new(|cx| GeneralPage::new(devices, security, files, memory, cx)));
+        self.general_page = Some(cx.new(|cx| GeneralPage::new(devices, security, files, cx)));
     }
 }
 
