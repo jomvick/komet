@@ -1,13 +1,12 @@
-//! Settings → General: Devices, Security, Files and Memory on a single
-//! scrolling page. The four sections keep their own pages and state — they
-//! render here in embedded mode (no page chrome, no nested scroller) under a
-//! shared header and a chip row that jumps to each section.
+//! Settings → General: Devices, Security and Files on a single scrolling page.
+//! The three sections keep their own pages and state — they render here in
+//! embedded mode (no page chrome, no nested scroller) under a shared header and
+//! a chip row that jumps to each section.
 
 use gpui::{AnyElement, Context, Entity, ScrollHandle, Window, div, prelude::*, px};
 
 use super::devices::DevicesPage;
 use super::files::FilesSettingsPage;
-use super::memory::MemoryPage;
 use super::security::SecurityPage;
 use super::widgets;
 use crate::shell::GeneralAnchor;
@@ -17,7 +16,6 @@ pub struct GeneralPage {
     devices: Entity<DevicesPage>,
     security: Entity<SecurityPage>,
     files: Entity<FilesSettingsPage>,
-    memory: Entity<MemoryPage>,
     scroll: ScrollHandle,
     /// Anchor requested by a chip click or `Shell::open_general`, applied on
     /// the next frame once the scroll handle knows the children bounds.
@@ -31,14 +29,12 @@ impl GeneralPage {
         devices: Entity<DevicesPage>,
         security: Entity<SecurityPage>,
         files: Entity<FilesSettingsPage>,
-        memory: Entity<MemoryPage>,
         _cx: &mut Context<Self>,
     ) -> Self {
         Self {
             devices,
             security,
             files,
-            memory,
             scroll: ScrollHandle::new(),
             pending_anchor: None,
             active_anchor: None,
@@ -110,7 +106,7 @@ impl gpui::Render for GeneralPage {
                         .child(widgets::page_header(&theme, "General", None))
                         .child(widgets::page_subtitle(
                             &theme,
-                            "Devices, security, files and local memory on this device.",
+                            "Devices, security and files on this device.",
                         ))
                         .child(
                             div()
@@ -139,12 +135,6 @@ impl gpui::Render for GeneralPage {
                     GeneralAnchor::Files,
                     "Autosave, editor text and file browsing.",
                     self.files.clone().into_any_element(),
-                ))
-                .child(self.section(
-                    &theme,
-                    GeneralAnchor::Memory,
-                    "Local activity index shared by agents on this device.",
-                    self.memory.clone().into_any_element(),
                 )),
         )
     }
@@ -162,7 +152,6 @@ mod tests {
                 GeneralAnchor::Devices,
                 GeneralAnchor::Security,
                 GeneralAnchor::Files,
-                GeneralAnchor::Memory,
             ]
         );
     }
@@ -172,6 +161,5 @@ mod tests {
         assert_eq!(GeneralAnchor::Devices.scroll_index(), 1);
         assert_eq!(GeneralAnchor::Security.scroll_index(), 2);
         assert_eq!(GeneralAnchor::Files.scroll_index(), 3);
-        assert_eq!(GeneralAnchor::Memory.scroll_index(), 4);
     }
 }

@@ -28,6 +28,8 @@
     <string>12.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Komet uses the microphone for on-device speech transcription. Audio is never uploaded or saved.</string>
     <key>NSHumanReadableCopyright</key>
     <string>© 2026</string>
     <!-- gpui renders via Metal. -->
