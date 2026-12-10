@@ -401,6 +401,57 @@ impl BrowserHistory {
         &self.entries
     }
 
+    /// Fusionne des entrées importées : l'historique déjà présent est conservé,
+    /// les visites d'une même URL sont cumulées et la ligne la plus récente gagne.
+    /// Retourne le nombre d'URLs effectivement ajoutées ou mises à jour.
+    pub fn import_entries(&mut self, imported: Vec<HistoryEntry>) -> usize {
+        let before: BTreeMap<String, HistoryEntry> = self
+            .entries
+            .iter()
+            .map(|entry| (history_key(&entry.url).to_owned(), entry.clone()))
+            .collect();
+        let mut merged: BTreeMap<String, HistoryEntry> = before.clone();
+        for entry in imported
+            .into_iter()
+            .filter(|entry| is_recordable_url(&entry.url))
+        {
+            let key = history_key(&entry.url).to_owned();
+            merged
+                .entry(key)
+                .and_modify(|existing| {
+                    let visits = existing.visit_count.max(entry.visit_count);
+                    if entry.last_visit > existing.last_visit {
+                        existing.url = entry.url.clone();
+                        if !entry.title.trim().is_empty() {
+                            existing.title = entry.title.clone();
+                        }
+                        existing.last_visit = entry.last_visit;
+                    }
+                    existing.visit_count = visits;
+                })
+                .or_insert(entry);
+        }
+        let now = chrono::Utc::now().timestamp_millis();
+        let cutoff = self
+            .retention_days
+            .map(|days| now - i64::from(days) * DAY_MS);
+        let mut entries: Vec<_> = merged
+            .into_values()
+            .filter(|entry| cutoff.is_none_or(|cutoff| entry.last_visit >= cutoff))
+            .collect();
+        entries.sort_by_key(|entry| std::cmp::Reverse(entry.last_visit));
+        entries.truncate(MAX_ENTRIES);
+        let changed = entries
+            .iter()
+            .filter(|entry| before.get(history_key(&entry.url)) != Some(*entry))
+            .count();
+        if changed > 0 {
+            self.entries = entries;
+            self.dirty = true;
+        }
+        changed
+    }
+
     pub fn favorites(&self) -> &[Favorite] {
         &self.favorites
     }
@@ -663,6 +714,41 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(clear_entries(&mut entries, ClearScope::All, now), 1);
         assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn import_entries_merges_history_and_keeps_favorites_without_duplicate_urls() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut history = BrowserHistory::load(dir.path());
+        let now = chrono::Utc::now().timestamp_millis();
+        history.record("https://existing.example", "Current title", now - 1_000);
+        history.toggle_favorite("https://existing.example", "Current title", now);
+        let changed = history.import_entries(vec![
+            entry(
+                "https://existing.example#old",
+                "Imported title",
+                now - 2_000,
+                3,
+            ),
+            entry("https://new.example", "New", now - 500, 2),
+        ]);
+        assert_eq!(changed, 2);
+        assert_eq!(history.entries().len(), 2);
+        let existing = history
+            .entries()
+            .iter()
+            .find(|entry| history_key(&entry.url) == "https://existing.example")
+            .unwrap();
+        assert_eq!(existing.title, "Current title");
+        assert_eq!(existing.visit_count, 3);
+        assert!(history.is_favorite("https://existing.example"));
+        assert_eq!(
+            history.import_entries(vec![
+                entry("https://existing.example", "Old", now - 3_000, 1),
+                entry("file:///tmp/no", "Local", now, 1),
+            ]),
+            0
+        );
     }
 
     #[test]

@@ -2430,7 +2430,11 @@ impl RpcService for EngineRpc {
             }
             methods::LIST_HARNESS_EXTENSIONS => {
                 let home = home_dir();
-                let items = komet_harness::ext::scan(&home);
+                let items = tokio::task::spawn_blocking(move || komet_harness::ext::scan(&home))
+                    .await
+                    .map_err(|error| {
+                        RpcError::Failed(format!("extension scan task failed: {error}"))
+                    })?;
                 let overlay = komet_harness::ext::load_overlay();
                 let entries = items
                     .into_iter()

@@ -7,6 +7,11 @@ the crate table in `ARCHITECTURE.md` §3 is authoritative.
 
 ## Commands
 
+- Prefer `forge` (installed at `~/.forge/bin`) for build/test/run/clippy when available: it
+  wraps Cargo with a shared build store and makes repeated checks and warm rebuilds much faster.
+  Use the same subcommands and arguments as Cargo. Fall back to `cargo` if `forge` is unavailable
+  or a workflow specifically requires Cargo. Do not alternate `cargo` and `forge` for the same
+  build/test work unnecessarily; their `target/` fingerprints are separate.
 - Build/run (two binaries, so `--bin` is required — plain `cargo run` fails):
   `cargo run --bin komet` (headed; `headless` subcommand = engine only),
   `cargo run --bin komet-sync-server`.
@@ -14,6 +19,7 @@ the crate table in `ARCHITECTURE.md` §3 is authoritative.
   `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all`, `cargo test --workspace`.
 - One crate / one test (prefer this over the full workspace — gpui builds are slow):
   `cargo test -p komet-engine <testname>`, `cargo test -p komet-harness --test acp <testname>`.
+  `forge test --fast -p <crate>` runs each test in its own process, in parallel.
 - Integration tests live in `crates/{engine,harness,rpc,sync,syntax}/tests/`; `crates/ui` has
   only lib unit tests (verify UI changes with `cargo check -p komet-ui`).
 - Many tests are `#[ignore]`d because they need a live server or a real agent CLI. Run them with

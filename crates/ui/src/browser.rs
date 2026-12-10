@@ -3,6 +3,7 @@ mod clear;
 mod downloads;
 mod element;
 mod history;
+pub mod import;
 #[cfg(all(test, target_os = "linux"))]
 mod live_tests;
 mod menu;
@@ -13,7 +14,9 @@ mod session;
 pub use clear::ClearSelection;
 pub use element::{ElementContext, ElementHover};
 pub use history::{BrowserHistory, clear_history_file, clear_storage_files};
+pub use import::{BrowserSource, ImportResult, ImportedCookie};
 pub use menu::{BrowserAction, MenuItem, MenuStates, action_shipped};
+pub use process::human_profile_key;
 
 // Couche session (contrôleur CDP) extraite dans `browser/session.rs` —
 // l'API vue par la surface et les tests reste inchangée. `BrowserCommand`/
@@ -317,6 +320,7 @@ pub struct BrowserSurface {
     can_back: bool,
     can_forward: bool,
     error: Option<String>,
+    google_verification_required: bool,
     elements: Vec<OverlayElement>,
     /// Génération des éléments : +1 à chaque extraction — les uids agent ne
     /// sont valides que pour la génération du snapshot qui les a donnés.
@@ -425,6 +429,7 @@ impl BrowserSurface {
     ) -> Self {
         let address = cx.new(|cx| ComposerInput::new("Search or enter URL", cx));
         address.update(cx, |input, cx| {
+            input.set_single_line(true, cx);
             input.set_text(url.clone(), cx);
             // Échap ferme les suggestions ; ↑/↓ les naviguent.
             input.enable_escape_cancel();
@@ -490,7 +495,7 @@ impl BrowserSurface {
             tx: command_tx,
             wake_fd: wake_write,
         };
-        let (event_tx, event_rx) = mpsc::sync_channel(8);
+        let (event_tx, event_rx) = mpsc::sync_channel(128);
         let (wake_tx, wake_rx): (WakeTx, WakeRx) = futures::channel::mpsc::unbounded();
         let initial_url = url.clone();
         let initial_download_dir = downloads::resolve_download_dir(prefs.download_dir.as_deref());
@@ -601,6 +606,7 @@ impl BrowserSurface {
             can_back: false,
             can_forward: false,
             error: None,
+            google_verification_required: false,
             elements: Vec::new(),
             elements_seq: 0,
             screenshot_seq: 0,
@@ -712,6 +718,30 @@ impl BrowserSurface {
         }
         self.prefs = prefs;
         cx.notify();
+    }
+
+    /// Importe l'historique sans écraser les données déjà présentes dans Komet.
+    pub fn import_history(
+        &mut self,
+        entries: Vec<history::HistoryEntry>,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let Some(history) = self.history.as_mut() else {
+            return 0;
+        };
+        let imported = history.import_entries(entries);
+        history.flush();
+        self.suggestions.clear();
+        self.suggestion_sel = 0;
+        cx.notify();
+        imported
+    }
+
+    /// Importe les cookies lisibles après avoir fusionné l'historique.
+    pub fn import_cookies(&mut self, cookies: Vec<ImportedCookie>) {
+        if !cookies.is_empty() {
+            self.commands.send(BrowserCommand::ImportCookies(cookies));
+        }
     }
 
     // ---- zoom ----
@@ -1762,6 +1792,7 @@ impl BrowserSurface {
                     if url_changed {
                         self.elements.clear();
                         self.elements_seq += 1;
+                        self.google_verification_required = false;
                     }
                     // Changement d'hôte → zoom mémorisé par site (réglage).
                     self.apply_host_zoom(cx);
@@ -1799,6 +1830,12 @@ impl BrowserSurface {
                             history.record_title(&self.url.clone(), &title);
                         }
                         self.title = title;
+                        changed = true;
+                    }
+                }
+                Ok(BrowserEvent::GoogleVerification(required)) => {
+                    if self.google_verification_required != required {
+                        self.google_verification_required = required;
                         changed = true;
                     }
                 }
@@ -1974,6 +2011,7 @@ impl BrowserSurface {
                     }
                 }
                 Ok(BrowserEvent::Failed(error)) => {
+                    self.is_loading = false;
                     self.error = Some(error);
                     changed = true;
                 }
@@ -4046,7 +4084,13 @@ impl Render for BrowserSurface {
                             .when(address_focused, |el| el.shadow(theme.mark_ring()))
                             .bg(theme.input_bg)
                             .px(px(10.0))
-                            .child(div().flex_1().min_w_0().child(self.address.clone()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .child(self.address.clone()),
+                            )
                             // Suggestions de la barre d'adresse : jusqu'à 6
                             // lignes + « Search … », sous le champ, largeur
                             // du champ. ↑/↓/Entrée/Échap via ComposerInput.
@@ -4312,6 +4356,9 @@ impl Render for BrowserSurface {
             })
             // Barre d'émulation device (preset + L × H + rotation + ✕).
             .child(emu_bar)
+            .when(self.google_verification_required, |el| {
+                el.child(google_verification_banner(&theme))
+            })
             // Zone principale : panneau History/Favorites quand ouvert,
             // sinon le viewport de page (image ou état vide).
             .child(div().flex_1().min_h_0().w_full().child(
@@ -4804,14 +4851,13 @@ fn browser_button_toggle(
         )
 }
 
-/// Modèle de recherche par défaut (Google) — `KOMET_SEARCH_URL` et le
-/// réglage Settings → Browser le remplacent.
+/// Modèle de recherche par défaut (Google) — `KOMET_SEARCH_URL` et le réglage
+/// Settings → Browser le remplacent.
 pub const DEFAULT_SEARCH_URL: &str = "https://www.google.com/search?q={q}";
 
-/// Ancien défaut (DuckDuckGo) : à la lecture des réglages, une valeur
-/// sauvegardée exactement égale à celle-ci est migrée vers le nouveau défaut.
-/// Toute autre valeur (preset choisi ou modèle custom) est conservée.
-pub const LEGACY_DEFAULT_SEARCH_URL: &str = "https://duckduckgo.com/?q={q}";
+/// Ancien défaut DuckDuckGo : migration vers Google. Tout autre choix
+/// (preset explicite ou modèle custom) est conservé.
+pub const LEGACY_DEFAULT_SEARCH_URLS: &[&str] = &["https://duckduckgo.com/?q={q}"];
 
 /// `KOMET_SEARCH_URL` prime sur le réglage (compat scripts/dev), puis le
 /// `BrowserPrefs.search_url` de la surface, sinon le défaut.
@@ -4980,6 +5026,34 @@ fn gpui_key_to_cdp(key: &str) -> Option<(&'static str, &'static str, u32)> {
 }
 
 // stubs RED (TDD #76) — implémentation dans la phase GREEN
+fn google_verification_banner(theme: &crate::theme::Theme) -> impl IntoElement {
+    div()
+        .flex_none()
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.surface)
+        .px(px(12.0))
+        .py(px(9.0))
+        .text_size(px(12.0))
+        .text_color(theme.text)
+        .child(
+            crate::icons::icon(icons::INFO_CIRCLE)
+                .size(px(14.0))
+                .text_color(theme.accent),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child("Google demande une vérification. Complète le CAPTCHA affiché ci-dessous pour continuer."),
+        )
+}
+
 fn push_console(logs: &mut VecDeque<ConsoleLog>, log: ConsoleLog) {
     if logs.len() >= 120 {
         logs.pop_front();

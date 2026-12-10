@@ -3935,6 +3935,7 @@ dependencies = [
  "libc",
  "objc",
  "pulldown-cmark",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",

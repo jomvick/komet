@@ -28,7 +28,7 @@ use super::cdp::{ConsoleLog, FindPageResult, OverlayElement};
 use super::clear::ClearSelection;
 use super::downloads;
 use super::element::{ElementContext, ElementHover};
-use super::process::acquire_browser;
+use super::process::{acquire_browser, desktop_user_agent_and_version};
 use super::{DEFAULT_VIEWPORT, EmulatedDevice};
 
 type WsStream = WebSocket<MaybeTlsStream<std::net::TcpStream>>;
@@ -64,9 +64,15 @@ fn push_event(events: &mpsc::SyncSender<BrowserEvent>, wake: &WakeTx, event: Bro
 }
 
 /// Pour les frames : channel plein → frame perdue (l'UI garde la dernière).
-fn push_event_lossy(events: &mpsc::SyncSender<BrowserEvent>, wake: &WakeTx, event: BrowserEvent) {
-    let _ = events.try_send(event);
+/// Renvoie `true` si l'événement a été enfilé, `false` s'il a été rejeté.
+fn push_event_lossy(
+    events: &mpsc::SyncSender<BrowserEvent>,
+    wake: &WakeTx,
+    event: BrowserEvent,
+) -> bool {
+    let sent = events.try_send(event).is_ok();
     let _ = wake.unbounded_send(());
+    sent
 }
 
 pub enum BrowserCommand {
@@ -157,6 +163,8 @@ pub enum BrowserCommand {
     /// Réglage du dossier de téléchargements (Settings → Browser) : le
     /// ré-applique sur la session ouverte.
     SetDownloadDir(String),
+    /// Importe des cookies dont la valeur est lisible dans le profil source.
+    ImportCookies(Vec<super::import::ImportedCookie>),
     /// Le panneau browser s'affiche / se cache : caché, la session CDP se
     /// gare (stopScreencast, attente bloquante — zéro réveil CPU).
     SetVisible(bool),
@@ -175,6 +183,7 @@ pub enum BrowserEvent {
     },
     Title(String),
     Loading(bool),
+    GoogleVerification(bool),
     NavHistory {
         can_back: bool,
         can_forward: bool,
@@ -498,6 +507,18 @@ fn run_session(
         .map_err(|e| e.to_string())?;
     next_id += 1;
 
+    // Override Sec-CH-UA / navigator.userAgentData so headless Chromium does not
+    // advertise "HeadlessChrome" in client hints.
+    let (desktop_ua, desktop_ver) = desktop_user_agent_and_version();
+    socket
+        .send(Message::Text(cdp::set_desktop_user_agent_with_metadata(
+            next_id,
+            &desktop_ua,
+            &desktop_ver,
+        )))
+        .map_err(|e| e.to_string())?;
+    next_id += 1;
+
     // La navigation part APRÈS le startScreencast : le screencast capture
     // ainsi la page dès son premier paint. (Naviguer avant = la page finit
     // de peindre avant l'attachement et Chrome n'émet plus aucun frame.)
@@ -516,6 +537,7 @@ fn run_session(
     let mut page_title = String::new();
     let mut screenshot_request_id: Option<u64> = None;
     let mut title_request_id: Option<u64> = None;
+    let mut google_verification_request_id: Option<u64> = None;
     let mut overlay_request_id: Option<u64> = None;
     let mut dialog_request_id: Option<u64> = None;
     let mut nav_history_request_id: Option<u64> = None;
@@ -592,12 +614,27 @@ fn run_session(
         }
 
         // 1. Process pending UI commands
+        let mut pending_mouse_move: Option<(f32, f32)> = None;
         loop {
             let cmd = match commands.try_recv() {
                 Ok(cmd) => cmd,
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return Ok(SessionResult::Shutdown),
             };
+            // Flush coalesced mouse move before any pointer/scroll action so
+            // click/wheel events always observe the latest hover coordinates.
+            if matches!(
+                cmd,
+                BrowserCommand::MousePress { .. }
+                    | BrowserCommand::MouseRelease { .. }
+                    | BrowserCommand::Scroll { .. }
+            ) && let Some((mx, my)) = pending_mouse_move.take()
+            {
+                socket
+                    .send(Message::Text(cdp::dispatch_mouse_move(next_id, mx, my)))
+                    .map_err(|e| e.to_string())?;
+                next_id += 1;
+            }
             match cmd {
                 BrowserCommand::Back | BrowserCommand::Forward | BrowserCommand::GetNavHistory => {
                     let step = match cmd {
@@ -702,10 +739,7 @@ fn run_session(
                     next_id += 1;
                 }
                 BrowserCommand::MouseMove { x, y } => {
-                    socket
-                        .send(Message::Text(cdp::dispatch_mouse_move(next_id, x, y)))
-                        .map_err(|e| e.to_string())?;
-                    next_id += 1;
+                    pending_mouse_move = Some((x, y));
                 }
                 BrowserCommand::Scroll {
                     x,
@@ -765,12 +799,17 @@ fn run_session(
                 }
                 BrowserCommand::SetEmulation { device } => {
                     emulation_mobile = device.as_ref().is_some_and(|d| d.mobile);
-                    // User-Agent : chaîne vide = retour à l'UA du Chrome.
-                    socket
-                        .send(Message::Text(cdp::set_user_agent_override(
+                    // User-Agent : retour au UA desktop avec metadata si None.
+                    let ua_cmd = match device.as_ref().and_then(|d| d.user_agent) {
+                        Some(ua) => cdp::set_user_agent_override(next_id, Some(ua)),
+                        None => cdp::set_desktop_user_agent_with_metadata(
                             next_id,
-                            device.as_ref().and_then(|d| d.user_agent),
-                        )))
+                            &desktop_ua,
+                            &desktop_ver,
+                        ),
+                    };
+                    socket
+                        .send(Message::Text(ua_cmd))
                         .map_err(|e| e.to_string())?;
                     next_id += 1;
                     let touch = device.as_ref().is_some_and(|d| d.touch);
@@ -919,10 +958,22 @@ fn run_session(
                     let _ = socket.send(Message::Text(cdp::set_download_behavior(next_id, &path)));
                     next_id += 1;
                 }
+                BrowserCommand::ImportCookies(cookies) => {
+                    for chunk in cookies.chunks(100) {
+                        socket
+                            .send(Message::Text(cdp::set_cookies(next_id, chunk)))
+                            .map_err(|error| error.to_string())?;
+                        next_id += 1;
+                    }
+                }
             }
         }
-
-        // 2. Page immobile depuis SETTLE_DELAY → recapture nette en PNG.
+        if let Some((mx, my)) = pending_mouse_move {
+            socket
+                .send(Message::Text(cdp::dispatch_mouse_move(next_id, mx, my)))
+                .map_err(|e| e.to_string())?;
+            next_id += 1;
+        }
         if settle_request_id.is_none()
             && let Some(due) = settle_at
             && Instant::now() >= due
@@ -936,572 +987,651 @@ fn run_session(
             next_id += 1;
         }
 
-        // 3. Attendre du travail : socket CDP ou self-pipe de commandes
-        // (le poll bloque — plus de boucle occupée à 4 ms — sauf échéance
-        // de la frame de repos)
-        #[cfg(target_os = "linux")]
-        match raw_socket_fd(&socket) {
-            Some(fd) => {
-                let timeout_ms = settle_at.map_or(-1, |due| {
-                    due.saturating_duration_since(Instant::now())
-                        .as_millis()
-                        .min(i32::MAX as u128) as i32
-                });
-                if wait_io(fd, wake_read, timeout_ms) {
-                    continue; // commande en attente → re-drain au prochain tour
-                }
-            }
-            None => thread::sleep(Duration::from_millis(4)),
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = &wake_read;
-            thread::sleep(Duration::from_millis(4));
-        }
+        // 3. Drain all immediately available CDP messages (including any already
+        // buffered by tungstenite) before sleeping in poll(2). Cap per turn so
+        // UI commands are never starved during heavy screencast/network bursts.
+        let mut drained_would_block = false;
+        for _ in 0..64 {
+            match socket.read() {
+                Ok(Message::Text(text)) => {
+                    let Ok(val) = serde_json::from_str::<Value>(text.as_ref()) else {
+                        continue;
+                    };
 
-        // 3. Read CDP messages
-        match socket.read() {
-            Ok(Message::Text(text)) => {
-                let Ok(val) = serde_json::from_str::<Value>(text.as_ref()) else {
-                    continue;
-                };
-
-                // Check method
-                if let Some(method) = val.get("method").and_then(Value::as_str) {
-                    match method {
-                        "Inspector.targetCrashed" => {
-                            // Sans ça la surface reste figée sur la dernière
-                            // image, sans erreur ni Réessayer. Le Retry crée
-                            // une cible neuve et recharge `current_url`.
-                            let _ =
-                                socket.send(Message::Text(cdp::close_target(next_id, &target_id)));
-                            return Err("La page a planté (processus de rendu arrêté). \
+                    // Check method
+                    if let Some(method) = val.get("method").and_then(Value::as_str) {
+                        match method {
+                            "Inspector.targetCrashed" => {
+                                // Sans ça la surface reste figée sur la dernière
+                                // image, sans erreur ni Réessayer. Le Retry crée
+                                // une cible neuve et recharge `current_url`.
+                                let _ = socket
+                                    .send(Message::Text(cdp::close_target(next_id, &target_id)));
+                                return Err("La page a planté (processus de rendu arrêté). \
                                  Clique Réessayer pour la recharger."
-                                .to_owned());
-                        }
-                        "Page.screencastFrame" => {
-                            if let Some(params) = val.get("params") {
-                                let session_id = params.get("sessionId").and_then(Value::as_u64);
-                                let data = params.get("data").and_then(Value::as_str);
-                                let fingerprint = data.map(frame_fingerprint);
-                                let around_capture = settle_request_id.is_some()
-                                    || settle_echo_until.is_some_and(|t| Instant::now() < t);
-                                let unchanged =
-                                    fingerprint.is_some() && fingerprint == last_frame_fingerprint;
-                                if unchanged
-                                    || (around_capture
-                                        && !frame_matches_viewport(params, last_dims))
-                                {
-                                    // contenu inchangé, ou frame parasite de la
-                                    // capture PNG : rien à afficher
+                                    .to_owned());
+                            }
+                            "Page.screencastFrame" => {
+                                if let Some(params) = val.get("params") {
+                                    let session_id =
+                                        params.get("sessionId").and_then(Value::as_u64);
+                                    let data = params.get("data").and_then(Value::as_str);
+                                    let fingerprint = data.map(frame_fingerprint);
+                                    let around_capture = settle_request_id.is_some()
+                                        || settle_echo_until.is_some_and(|t| Instant::now() < t);
+                                    let unchanged = fingerprint.is_some()
+                                        && fingerprint == last_frame_fingerprint;
+                                    if unchanged
+                                        || (around_capture
+                                            && !frame_matches_viewport(params, last_dims))
+                                    {
+                                        // contenu inchangé, ou frame parasite de la
+                                        // capture PNG : rien à afficher
+                                        if let Some(session_id) = session_id {
+                                            let _ = socket.send(Message::Text(
+                                                cdp::screencast_frame_ack(next_id, session_id),
+                                            ));
+                                            next_id += 1;
+                                        }
+                                        continue;
+                                    }
+                                    last_frame_fingerprint = fingerprint;
+                                    settle_at = Some(Instant::now() + SETTLE_DELAY);
+                                    settle_stale = true;
                                     if let Some(session_id) = session_id {
-                                        let _ = socket.send(Message::Text(
-                                            cdp::screencast_frame_ack(next_id, session_id),
-                                        ));
-                                        next_id += 1;
+                                        // backpressure : l'UI acquitte en consommant
+                                        // (AckFrame). Une nouvelle frame avant l'ack →
+                                        // l'ancienne est perdue (ack immédiat, Chrome
+                                        // continue de produire).
+                                        if let Some(stale) = pending_frame.replace(session_id) {
+                                            let _ = socket.send(Message::Text(
+                                                cdp::screencast_frame_ack(next_id, stale),
+                                            ));
+                                            next_id += 1;
+                                        }
                                     }
-                                    continue;
-                                }
-                                last_frame_fingerprint = fingerprint;
-                                settle_at = Some(Instant::now() + SETTLE_DELAY);
-                                settle_stale = true;
-                                if let Some(session_id) = session_id {
-                                    // backpressure : l'UI acquitte en consommant
-                                    // (AckFrame). Une nouvelle frame avant l'ack →
-                                    // l'ancienne est perdue (ack immédiat, Chrome
-                                    // continue de produire).
-                                    if let Some(stale) = pending_frame.replace(session_id) {
-                                        let _ = socket.send(Message::Text(
-                                            cdp::screencast_frame_ack(next_id, stale),
-                                        ));
-                                        next_id += 1;
-                                    }
-                                }
 
-                                if let Some(base64_data) = data
-                                    && let Ok(bytes) = STANDARD.decode(base64_data)
-                                    && let Ok(dyn_image) = image::load_from_memory_with_format(
-                                        &bytes,
-                                        image::ImageFormat::Jpeg,
-                                    )
+                                    if let Some(base64_data) = data
+                                        && let Ok(bytes) = STANDARD.decode(base64_data)
+                                        && let Ok(dyn_image) = image::load_from_memory_with_format(
+                                            &bytes,
+                                            image::ImageFormat::Jpeg,
+                                        )
+                                    {
+                                        let rgba = dyn_image.into_rgba8();
+                                        let render_img = gpui_render_image(rgba);
+                                        let pushed = push_event_lossy(
+                                            events,
+                                            wake,
+                                            BrowserEvent::Page {
+                                                image: render_img,
+                                                title: page_title.clone(),
+                                                url: current_url.clone(),
+                                                session_id: session_id.unwrap_or(0),
+                                            },
+                                        );
+                                        // If the UI channel was full and dropped the frame,
+                                        // ack immediately so Chrome does not stall screencast.
+                                        if !pushed && let Some(sid) = session_id {
+                                            if pending_frame == Some(sid) {
+                                                pending_frame = None;
+                                            }
+                                            let _ = socket.send(Message::Text(
+                                                cdp::screencast_frame_ack(next_id, sid),
+                                            ));
+                                            next_id += 1;
+                                        }
+                                    }
+                                }
+                            }
+                            "Page.navigatedWithinDocument" | "Page.frameNavigated" => {
+                                // Le UrlTracker filtre les iframes ; l'URL vient de
+                                // params.url (navigatedWithinDocument) ou params.frame.url.
+                                if let Some(params) = val.get("params")
+                                    && let Some(url) = url_tracker.on_nav_event(method, params)
                                 {
-                                    let rgba = dyn_image.into_rgba8();
-                                    let render_img = gpui_render_image(rgba);
-                                    push_event_lossy(
+                                    *current_url = url;
+                                    // rafraîchit les états back/forward après chaque navigation
+                                    nav_history_request_id = Some(next_id);
+                                    nav_history_step = 0;
+                                    socket
+                                        .send(Message::Text(cdp::get_navigation_history(next_id)))
+                                        .map_err(|e| e.to_string())?;
+                                    next_id += 1;
+                                }
+                            }
+                            "Page.frameStartedLoading" | "Page.frameStoppedLoading" => {
+                                if let Some(frame_id) = val
+                                    .get("params")
+                                    .and_then(|p| p.get("frameId"))
+                                    .and_then(Value::as_str)
+                                    && let Some(loading) =
+                                        url_tracker.on_loading_event(method, frame_id)
+                                {
+                                    push_event_lossy(events, wake, BrowserEvent::Loading(loading));
+                                    if method == "Page.frameStoppedLoading" {
+                                        title_request_id = Some(next_id);
+                                        let _ = socket.send(Message::Text(cdp::evaluate(
+                                            next_id,
+                                            "document.title",
+                                        )));
+                                        next_id += 1;
+                                        google_verification_request_id = Some(next_id);
+                                        let _ = socket.send(Message::Text(cdp::evaluate(
+                                            next_id,
+                                            google_verification_probe_script(),
+                                        )));
+                                        next_id += 1;
+                                    }
+                                }
+                            }
+                            "Page.javascriptDialogOpening" => {
+                                if let Some(params) = val.get("params") {
+                                    let message =
+                                        params.get("message").and_then(Value::as_str).unwrap_or("");
+                                    let prompt = params
+                                        .get("defaultPrompt")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned);
+                                    // auto-accept : sinon la page reste bloquée sur alert()
+                                    dialog_request_id = Some(next_id);
+                                    socket
+                                        .send(Message::Text(cdp::handle_java_script_dialog(
+                                            next_id,
+                                            true,
+                                            prompt.as_deref(),
+                                        )))
+                                        .map_err(|e| e.to_string())?;
+                                    next_id += 1;
+                                    push_event(
                                         events,
                                         wake,
-                                        BrowserEvent::Page {
-                                            image: render_img,
-                                            title: page_title.clone(),
-                                            url: current_url.clone(),
-                                            session_id: session_id.unwrap_or(0),
+                                        BrowserEvent::Console(ConsoleLog {
+                                            level: "dialog".into(),
+                                            text: format!("{message} (accepté automatiquement)"),
+                                        }),
+                                    );
+                                }
+                            }
+                            "Target.attachedToTarget" => {
+                                if let Some(target_info) = val.pointer("/params/targetInfo") {
+                                    let is_page = target_info.get("type").and_then(Value::as_str)
+                                        == Some("page");
+                                    let has_opener = target_info.get("openerId").is_some();
+                                    // popup ouvert par la page → on y navigue dans la vue courante
+                                    if is_page
+                                        && has_opener
+                                        && let Some(url) =
+                                            target_info.get("url").and_then(Value::as_str)
+                                    {
+                                        *current_url = url.to_owned();
+                                        push_event_lossy(events, wake, BrowserEvent::Loading(true));
+                                        socket
+                                            .send(Message::Text(cdp::page_navigate(next_id, url)))
+                                            .map_err(|e| e.to_string())?;
+                                        navigate_request_ids.insert(next_id, url.to_owned());
+                                        next_id += 1;
+                                    }
+                                }
+                            }
+                            "Runtime.consoleAPICalled" => {
+                                if let Some(params) = val.get("params") {
+                                    let level = params
+                                        .get("type")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("log")
+                                        .to_owned();
+                                    let mut text_parts = Vec::new();
+                                    if let Some(args) = params.get("args").and_then(Value::as_array)
+                                    {
+                                        for arg in args {
+                                            if let Some(val) = arg.get("value") {
+                                                text_parts.push(val.to_string());
+                                            } else if let Some(desc) =
+                                                arg.get("description").and_then(Value::as_str)
+                                            {
+                                                text_parts.push(desc.to_owned());
+                                            }
+                                        }
+                                    }
+                                    push_event(
+                                        events,
+                                        wake,
+                                        BrowserEvent::Console(ConsoleLog {
+                                            level,
+                                            text: text_parts.join(" "),
+                                        }),
+                                    );
+                                }
+                            }
+                            "Runtime.exceptionThrown" => {
+                                if let Some(params) = val.get("params") {
+                                    let desc = params
+                                        .get("exceptionDetails")
+                                        .and_then(|e| e.get("text"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("Uncaught exception")
+                                        .to_owned();
+                                    push_event(
+                                        events,
+                                        wake,
+                                        BrowserEvent::Console(ConsoleLog {
+                                            level: "error".into(),
+                                            text: desc,
+                                        }),
+                                    );
+                                }
+                            }
+                            "Browser.downloadWillBegin" => {
+                                if let Some(params) = val.get("params")
+                                    && let Some(id) = params.get("guid").and_then(Value::as_str)
+                                {
+                                    let filename = params
+                                        .get("suggestedFilename")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    let url =
+                                        params.get("url").and_then(Value::as_str).unwrap_or("");
+                                    push_event(
+                                        events,
+                                        wake,
+                                        BrowserEvent::DownloadStart {
+                                            id: id.to_owned(),
+                                            filename: filename.to_owned(),
+                                            url: url.to_owned(),
                                         },
                                     );
                                 }
                             }
-                        }
-                        "Page.navigatedWithinDocument" | "Page.frameNavigated" => {
-                            // Le UrlTracker filtre les iframes ; l'URL vient de
-                            // params.url (navigatedWithinDocument) ou params.frame.url.
-                            if let Some(params) = val.get("params")
-                                && let Some(url) = url_tracker.on_nav_event(method, params)
-                            {
-                                *current_url = url;
-                                // rafraîchit les états back/forward après chaque navigation
-                                nav_history_request_id = Some(next_id);
-                                nav_history_step = 0;
-                                socket
-                                    .send(Message::Text(cdp::get_navigation_history(next_id)))
-                                    .map_err(|e| e.to_string())?;
-                                next_id += 1;
-                            }
-                        }
-                        "Page.frameStartedLoading" | "Page.frameStoppedLoading" => {
-                            if let Some(frame_id) = val
-                                .get("params")
-                                .and_then(|p| p.get("frameId"))
-                                .and_then(Value::as_str)
-                                && let Some(loading) =
-                                    url_tracker.on_loading_event(method, frame_id)
-                            {
-                                push_event_lossy(events, wake, BrowserEvent::Loading(loading));
-                                if method == "Page.frameStoppedLoading" {
-                                    title_request_id = Some(next_id);
-                                    let _ = socket.send(Message::Text(cdp::evaluate(
-                                        next_id,
-                                        "document.title",
-                                    )));
-                                    next_id += 1;
-                                }
-                            }
-                        }
-                        "Page.javascriptDialogOpening" => {
-                            if let Some(params) = val.get("params") {
-                                let message =
-                                    params.get("message").and_then(Value::as_str).unwrap_or("");
-                                let prompt = params
-                                    .get("defaultPrompt")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned);
-                                // auto-accept : sinon la page reste bloquée sur alert()
-                                dialog_request_id = Some(next_id);
-                                socket
-                                    .send(Message::Text(cdp::handle_java_script_dialog(
-                                        next_id,
-                                        true,
-                                        prompt.as_deref(),
-                                    )))
-                                    .map_err(|e| e.to_string())?;
-                                next_id += 1;
-                                push_event(
-                                    events,
-                                    wake,
-                                    BrowserEvent::Console(ConsoleLog {
-                                        level: "dialog".into(),
-                                        text: format!("{message} (accepté automatiquement)"),
-                                    }),
-                                );
-                            }
-                        }
-                        "Target.attachedToTarget" => {
-                            if let Some(target_info) = val.pointer("/params/targetInfo") {
-                                let is_page =
-                                    target_info.get("type").and_then(Value::as_str) == Some("page");
-                                let has_opener = target_info.get("openerId").is_some();
-                                // popup ouvert par la page → on y navigue dans la vue courante
-                                if is_page
-                                    && has_opener
-                                    && let Some(url) =
-                                        target_info.get("url").and_then(Value::as_str)
+                            "Browser.downloadProgress" => {
+                                if let Some(params) = val.get("params")
+                                    && let Some(id) = params.get("guid").and_then(Value::as_str)
                                 {
-                                    *current_url = url.to_owned();
-                                    push_event_lossy(events, wake, BrowserEvent::Loading(true));
-                                    socket
-                                        .send(Message::Text(cdp::page_navigate(next_id, url)))
-                                        .map_err(|e| e.to_string())?;
-                                    navigate_request_ids.insert(next_id, url.to_owned());
-                                    next_id += 1;
-                                }
-                            }
-                        }
-                        "Runtime.consoleAPICalled" => {
-                            if let Some(params) = val.get("params") {
-                                let level = params
-                                    .get("type")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("log")
-                                    .to_owned();
-                                let mut text_parts = Vec::new();
-                                if let Some(args) = params.get("args").and_then(Value::as_array) {
-                                    for arg in args {
-                                        if let Some(val) = arg.get("value") {
-                                            text_parts.push(val.to_string());
-                                        } else if let Some(desc) =
-                                            arg.get("description").and_then(Value::as_str)
-                                        {
-                                            text_parts.push(desc.to_owned());
+                                    let received = params
+                                        .get("receivedBytes")
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(0);
+                                    let total = params
+                                        .get("totalBytes")
+                                        .and_then(Value::as_i64)
+                                        .filter(|t| *t >= 0)
+                                        .map(|t| t as u64);
+                                    let state = params
+                                        .get("state")
+                                        .and_then(Value::as_str)
+                                        .and_then(downloads::DownloadState::from_cdp);
+                                    match state {
+                                        Some(downloads::DownloadState::InProgress) => {
+                                            // progression throttlée par guid
+                                            let now = Instant::now();
+                                            let send =
+                                                download_progress_last.get(id).is_none_or(|last| {
+                                                    now.duration_since(*last)
+                                                        > Duration::from_millis(250)
+                                                });
+                                            if send {
+                                                download_progress_last.insert(id.to_owned(), now);
+                                                push_event_lossy(
+                                                    events,
+                                                    wake,
+                                                    BrowserEvent::DownloadProgress {
+                                                        id: id.to_owned(),
+                                                        received,
+                                                        total,
+                                                    },
+                                                );
+                                            }
                                         }
-                                    }
-                                }
-                                push_event(
-                                    events,
-                                    wake,
-                                    BrowserEvent::Console(ConsoleLog {
-                                        level,
-                                        text: text_parts.join(" "),
-                                    }),
-                                );
-                            }
-                        }
-                        "Runtime.exceptionThrown" => {
-                            if let Some(params) = val.get("params") {
-                                let desc = params
-                                    .get("exceptionDetails")
-                                    .and_then(|e| e.get("text"))
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("Uncaught exception")
-                                    .to_owned();
-                                push_event(
-                                    events,
-                                    wake,
-                                    BrowserEvent::Console(ConsoleLog {
-                                        level: "error".into(),
-                                        text: desc,
-                                    }),
-                                );
-                            }
-                        }
-                        "Browser.downloadWillBegin" => {
-                            if let Some(params) = val.get("params")
-                                && let Some(id) = params.get("guid").and_then(Value::as_str)
-                            {
-                                let filename = params
-                                    .get("suggestedFilename")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("");
-                                let url = params.get("url").and_then(Value::as_str).unwrap_or("");
-                                push_event(
-                                    events,
-                                    wake,
-                                    BrowserEvent::DownloadStart {
-                                        id: id.to_owned(),
-                                        filename: filename.to_owned(),
-                                        url: url.to_owned(),
-                                    },
-                                );
-                            }
-                        }
-                        "Browser.downloadProgress" => {
-                            if let Some(params) = val.get("params")
-                                && let Some(id) = params.get("guid").and_then(Value::as_str)
-                            {
-                                let received = params
-                                    .get("receivedBytes")
-                                    .and_then(Value::as_u64)
-                                    .unwrap_or(0);
-                                let total = params
-                                    .get("totalBytes")
-                                    .and_then(Value::as_i64)
-                                    .filter(|t| *t >= 0)
-                                    .map(|t| t as u64);
-                                let state = params
-                                    .get("state")
-                                    .and_then(Value::as_str)
-                                    .and_then(downloads::DownloadState::from_cdp);
-                                match state {
-                                    Some(downloads::DownloadState::InProgress) => {
-                                        // progression throttlée par guid
-                                        let now = Instant::now();
-                                        let send =
-                                            download_progress_last.get(id).is_none_or(|last| {
-                                                now.duration_since(*last)
-                                                    > Duration::from_millis(250)
-                                            });
-                                        if send {
-                                            download_progress_last.insert(id.to_owned(), now);
-                                            push_event_lossy(
+                                        Some(state) => {
+                                            download_progress_last.remove(id);
+                                            let path = params
+                                                .get("filePath")
+                                                .and_then(Value::as_str)
+                                                .map(str::to_owned);
+                                            push_event(
                                                 events,
                                                 wake,
-                                                BrowserEvent::DownloadProgress {
+                                                BrowserEvent::DownloadDone {
                                                     id: id.to_owned(),
-                                                    received,
-                                                    total,
+                                                    ok: state
+                                                        == downloads::DownloadState::Completed,
+                                                    path,
                                                 },
                                             );
                                         }
+                                        None => {}
                                     }
-                                    Some(state) => {
-                                        download_progress_last.remove(id);
-                                        let path = params
-                                            .get("filePath")
-                                            .and_then(Value::as_str)
-                                            .map(str::to_owned);
-                                        push_event(
-                                            events,
-                                            wake,
-                                            BrowserEvent::DownloadDone {
-                                                id: id.to_owned(),
-                                                ok: state == downloads::DownloadState::Completed,
-                                                path,
-                                            },
-                                        );
-                                    }
-                                    None => {}
                                 }
                             }
-                        }
-                        "Network.requestWillBeSent" => {
-                            if let Some(params) = val.get("params")
-                                && let Some(id) = params.get("requestId").and_then(Value::as_str)
-                                && let Some(request) = params.get("request")
-                            {
-                                let url = request.get("url").and_then(Value::as_str).unwrap_or("");
-                                let method =
-                                    request.get("method").and_then(Value::as_str).unwrap_or("");
-                                push_event_lossy(
-                                    events,
-                                    wake,
-                                    BrowserEvent::NetworkStart {
-                                        id: id.to_owned(),
-                                        url: url.to_owned(),
-                                        method: method.to_owned(),
-                                    },
-                                );
+                            "Network.requestWillBeSent" => {
+                                if let Some(params) = val.get("params")
+                                    && let Some(id) =
+                                        params.get("requestId").and_then(Value::as_str)
+                                    && let Some(request) = params.get("request")
+                                {
+                                    let url =
+                                        request.get("url").and_then(Value::as_str).unwrap_or("");
+                                    let method =
+                                        request.get("method").and_then(Value::as_str).unwrap_or("");
+                                    push_event_lossy(
+                                        events,
+                                        wake,
+                                        BrowserEvent::NetworkStart {
+                                            id: id.to_owned(),
+                                            url: url.to_owned(),
+                                            method: method.to_owned(),
+                                        },
+                                    );
+                                }
                             }
-                        }
-                        "Network.responseReceived" => {
-                            if let Some(params) = val.get("params")
-                                && let Some(id) = params.get("requestId").and_then(Value::as_str)
-                                && let Some(status) =
-                                    params.pointer("/response/status").and_then(Value::as_u64)
-                            {
-                                push_event_lossy(
-                                    events,
-                                    wake,
-                                    BrowserEvent::NetworkResponded {
-                                        id: id.to_owned(),
-                                        status: status as u16,
-                                    },
-                                );
+                            "Network.responseReceived" => {
+                                if let Some(params) = val.get("params")
+                                    && let Some(id) =
+                                        params.get("requestId").and_then(Value::as_str)
+                                    && let Some(status) =
+                                        params.pointer("/response/status").and_then(Value::as_u64)
+                                {
+                                    push_event_lossy(
+                                        events,
+                                        wake,
+                                        BrowserEvent::NetworkResponded {
+                                            id: id.to_owned(),
+                                            status: status as u16,
+                                        },
+                                    );
+                                }
                             }
-                        }
-                        "Network.loadingFailed" => {
-                            if let Some(params) = val.get("params")
-                                && let Some(id) = params.get("requestId").and_then(Value::as_str)
-                            {
-                                let error = params
-                                    .get("errorText")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("network error");
-                                let canceled = params
-                                    .get("canceled")
-                                    .and_then(Value::as_bool)
-                                    .unwrap_or(false);
-                                push_event_lossy(
-                                    events,
-                                    wake,
-                                    BrowserEvent::NetworkFailed {
-                                        id: id.to_owned(),
-                                        error: error.to_owned(),
-                                        canceled,
-                                    },
-                                );
+                            "Network.loadingFailed" => {
+                                if let Some(params) = val.get("params")
+                                    && let Some(id) =
+                                        params.get("requestId").and_then(Value::as_str)
+                                {
+                                    let error = params
+                                        .get("errorText")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("network error");
+                                    let canceled = params
+                                        .get("canceled")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false);
+                                    push_event_lossy(
+                                        events,
+                                        wake,
+                                        BrowserEvent::NetworkFailed {
+                                            id: id.to_owned(),
+                                            error: error.to_owned(),
+                                            canceled,
+                                        },
+                                    );
+                                }
                             }
+                            _ => {}
                         }
-                        _ => {}
                     }
-                }
 
-                // Check responses to requests
-                if let Some(resp_id) = val.get("id").and_then(Value::as_u64) {
-                    if let Some(requested_url) = navigate_request_ids.remove(&resp_id) {
-                        if let Some(error_text) = val
-                            .get("result")
-                            .and_then(|r| r.get("errorText"))
-                            .and_then(Value::as_str)
-                            && !error_text.is_empty()
-                            && let Some(message) =
-                                reportable_navigation_error(error_text, &requested_url)
-                        {
-                            push_event(events, wake, BrowserEvent::Failed(message));
-                        }
-                    } else if dialog_request_id == Some(resp_id) {
-                        dialog_request_id = None;
-                    } else if nav_history_request_id == Some(resp_id) {
-                        nav_history_request_id = None;
-                        if let Some(result) = val.get("result") {
-                            let index = result
-                                .get("currentIndex")
-                                .and_then(Value::as_i64)
-                                .unwrap_or(0);
-                            let entries = result.get("entries").and_then(Value::as_array);
-                            if let Some(entries) = entries {
-                                let can_back = index > 0;
-                                let can_forward = (index as usize) + 1 < entries.len();
-                                push_event_lossy(
-                                    events,
-                                    wake,
-                                    BrowserEvent::NavHistory {
-                                        can_back,
-                                        can_forward,
-                                    },
-                                );
-                                if nav_history_step != 0 {
-                                    let target = index + nav_history_step as i64;
-                                    if let Some(entry) = entries.get(target.unsigned_abs() as usize)
-                                        && let Some(entry_id) =
-                                            entry.get("id").and_then(Value::as_u64)
-                                    {
-                                        socket
-                                            .send(Message::Text(cdp::navigate_to_history_entry(
-                                                next_id, entry_id,
-                                            )))
-                                            .map_err(|e| e.to_string())?;
-                                        next_id += 1;
+                    // Check responses to requests
+                    if let Some(resp_id) = val.get("id").and_then(Value::as_u64) {
+                        if let Some(requested_url) = navigate_request_ids.remove(&resp_id) {
+                            if let Some(error_text) = val
+                                .get("result")
+                                .and_then(|r| r.get("errorText"))
+                                .and_then(Value::as_str)
+                                && !error_text.is_empty()
+                                && let Some(message) =
+                                    reportable_navigation_error(error_text, &requested_url)
+                            {
+                                push_event(events, wake, BrowserEvent::Failed(message));
+                            }
+                        } else if dialog_request_id == Some(resp_id) {
+                            dialog_request_id = None;
+                        } else if nav_history_request_id == Some(resp_id) {
+                            nav_history_request_id = None;
+                            if let Some(result) = val.get("result") {
+                                let index = result
+                                    .get("currentIndex")
+                                    .and_then(Value::as_i64)
+                                    .unwrap_or(0);
+                                let entries = result.get("entries").and_then(Value::as_array);
+                                if let Some(entries) = entries {
+                                    let can_back = index > 0;
+                                    let can_forward = (index as usize) + 1 < entries.len();
+                                    push_event_lossy(
+                                        events,
+                                        wake,
+                                        BrowserEvent::NavHistory {
+                                            can_back,
+                                            can_forward,
+                                        },
+                                    );
+                                    if nav_history_step != 0 {
+                                        let target = index + nav_history_step as i64;
+                                        if let Some(entry) =
+                                            entries.get(target.unsigned_abs() as usize)
+                                            && let Some(entry_id) =
+                                                entry.get("id").and_then(Value::as_u64)
+                                        {
+                                            socket
+                                                .send(Message::Text(
+                                                    cdp::navigate_to_history_entry(
+                                                        next_id, entry_id,
+                                                    ),
+                                                ))
+                                                .map_err(|e| e.to_string())?;
+                                            next_id += 1;
+                                        }
+                                        nav_history_step = 0;
                                     }
-                                    nav_history_step = 0;
                                 }
                             }
                         }
-                    }
-                    if settle_request_id == Some(resp_id) {
-                        settle_request_id = None;
-                        settle_echo_until = Some(Instant::now() + SETTLE_ECHO_WINDOW);
-                        // une frame screencast plus récente a déjà été affichée
-                        if !settle_stale
-                            && let Some(base64_data) = val
+                        if settle_request_id == Some(resp_id) {
+                            settle_request_id = None;
+                            settle_echo_until = Some(Instant::now() + SETTLE_ECHO_WINDOW);
+                            // une frame screencast plus récente a déjà été affichée
+                            if !settle_stale
+                                && let Some(base64_data) = val
+                                    .get("result")
+                                    .and_then(|r| r.get("data"))
+                                    .and_then(Value::as_str)
+                                && let Ok(bytes) = STANDARD.decode(base64_data)
+                                && let Ok(dyn_image) = image::load_from_memory_with_format(
+                                    &bytes,
+                                    image::ImageFormat::Png,
+                                )
+                            {
+                                push_event_lossy(
+                                    events,
+                                    wake,
+                                    BrowserEvent::Page {
+                                        image: gpui_render_image(dyn_image.into_rgba8()),
+                                        title: page_title.clone(),
+                                        url: current_url.clone(),
+                                        session_id: SETTLE_FRAME_ID,
+                                    },
+                                );
+                            }
+                        } else if screenshot_request_id == Some(resp_id) {
+                            screenshot_request_id = None;
+                            if let Some(base64_data) = val
                                 .get("result")
                                 .and_then(|r| r.get("data"))
                                 .and_then(Value::as_str)
-                            && let Ok(bytes) = STANDARD.decode(base64_data)
-                            && let Ok(dyn_image) =
-                                image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
-                        {
+                                && let Ok(bytes) = STANDARD.decode(base64_data)
+                            {
+                                push_event(events, wake, BrowserEvent::Screenshot(bytes));
+                            }
+                        } else if google_verification_request_id == Some(resp_id) {
+                            google_verification_request_id = None;
+                            let detected = val
+                                .pointer("/result/result/value")
+                                .and_then(Value::as_bool)
+                                .is_some_and(|challenge| {
+                                    google_verification_detected(current_url, challenge)
+                                });
                             push_event_lossy(
                                 events,
                                 wake,
-                                BrowserEvent::Page {
-                                    image: gpui_render_image(dyn_image.into_rgba8()),
-                                    title: page_title.clone(),
-                                    url: current_url.clone(),
-                                    session_id: SETTLE_FRAME_ID,
-                                },
+                                BrowserEvent::GoogleVerification(detected),
                             );
-                        }
-                    } else if screenshot_request_id == Some(resp_id) {
-                        screenshot_request_id = None;
-                        if let Some(base64_data) = val
-                            .get("result")
-                            .and_then(|r| r.get("data"))
-                            .and_then(Value::as_str)
-                            && let Ok(bytes) = STANDARD.decode(base64_data)
-                        {
-                            push_event(events, wake, BrowserEvent::Screenshot(bytes));
-                        }
-                    } else if title_request_id == Some(resp_id) {
-                        title_request_id = None;
-                        if let Some(title) = val
-                            .get("result")
-                            .and_then(|r| r.get("result"))
-                            .and_then(|res| res.get("value"))
-                            .and_then(Value::as_str)
-                        {
-                            page_title = title.to_owned();
-                            push_event_lossy(events, wake, BrowserEvent::Title(page_title.clone()));
-                        }
-                    } else if overlay_request_id == Some(resp_id) {
-                        overlay_request_id = None;
-                        if let Some(value) = val
-                            .get("result")
-                            .and_then(|r| r.get("result"))
-                            .and_then(|res| res.get("value"))
-                            && let Ok(elements) =
-                                serde_json::from_value::<Vec<OverlayElement>>(value.clone())
-                        {
-                            push_event(events, wake, BrowserEvent::Elements(elements));
-                        }
-                    } else if probe_ids.remove(&resp_id) {
-                        // `null` côté page → plus d'élément survolé.
-                        let hover = val
-                            .pointer("/result/result/value")
-                            .and_then(|v| {
-                                serde_json::from_value::<Option<ElementHover>>(v.clone()).ok()
-                            })
-                            .flatten();
-                        push_event_lossy(events, wake, BrowserEvent::ElementHover(hover));
-                    } else if describe_id == Some(resp_id) {
-                        describe_id = None;
-                        if let Some(value) = val
-                            .get("result")
-                            .and_then(|r| r.get("result"))
-                            .and_then(|res| res.get("value"))
-                            && let Ok(context) =
-                                serde_json::from_value::<ElementContext>(value.clone())
-                        {
+                        } else if title_request_id == Some(resp_id) {
+                            title_request_id = None;
+                            if let Some(title) = val
+                                .get("result")
+                                .and_then(|r| r.get("result"))
+                                .and_then(|res| res.get("value"))
+                                .and_then(Value::as_str)
+                            {
+                                page_title = title.to_owned();
+                                push_event_lossy(
+                                    events,
+                                    wake,
+                                    BrowserEvent::Title(page_title.clone()),
+                                );
+                            }
+                        } else if overlay_request_id == Some(resp_id) {
+                            overlay_request_id = None;
+                            if let Some(value) = val
+                                .get("result")
+                                .and_then(|r| r.get("result"))
+                                .and_then(|res| res.get("value"))
+                                && let Ok(elements) =
+                                    serde_json::from_value::<Vec<OverlayElement>>(value.clone())
+                            {
+                                push_event(events, wake, BrowserEvent::Elements(elements));
+                            }
+                        } else if probe_ids.remove(&resp_id) {
+                            // `null` côté page → plus d'élément survolé.
+                            let hover = val
+                                .pointer("/result/result/value")
+                                .and_then(|v| {
+                                    serde_json::from_value::<Option<ElementHover>>(v.clone()).ok()
+                                })
+                                .flatten();
+                            push_event_lossy(events, wake, BrowserEvent::ElementHover(hover));
+                        } else if describe_id == Some(resp_id) {
+                            describe_id = None;
+                            if let Some(value) = val
+                                .get("result")
+                                .and_then(|r| r.get("result"))
+                                .and_then(|res| res.get("value"))
+                                && let Ok(context) =
+                                    serde_json::from_value::<ElementContext>(value.clone())
+                            {
+                                push_event(
+                                    events,
+                                    wake,
+                                    BrowserEvent::ElementContext(Box::new(context)),
+                                );
+                            }
+                        } else if find_id == Some(resp_id) {
+                            find_id = None;
+                            // `{count, index}` produit par find_in_page_script ;
+                            // toute autre forme (erreur JS, page sans CSS.highlights)
+                            // est ignorée — le compteur reste à son état précédent.
+                            if let Some(value) = val.pointer("/result/result/value")
+                                && let Ok(result) =
+                                    serde_json::from_value::<FindPageResult>(value.clone())
+                            {
+                                push_event(
+                                    events,
+                                    wake,
+                                    BrowserEvent::FindResult {
+                                        count: result.count,
+                                        index: result.index,
+                                    },
+                                );
+                            }
+                        } else if eval_request_ids.remove(&resp_id) {
+                            let text = if let Some(err) = val.get("error") {
+                                format!("Error: {err}")
+                            } else if let Some(res) =
+                                val.get("result").and_then(|r| r.get("result"))
+                            {
+                                res.get("value")
+                                    .map(|v| v.to_string())
+                                    .unwrap_or_else(|| res.to_string())
+                            } else {
+                                "undefined".into()
+                            };
                             push_event(
                                 events,
                                 wake,
-                                BrowserEvent::ElementContext(Box::new(context)),
+                                BrowserEvent::Console(ConsoleLog {
+                                    level: "result".into(),
+                                    text,
+                                }),
                             );
                         }
-                    } else if find_id == Some(resp_id) {
-                        find_id = None;
-                        // `{count, index}` produit par find_in_page_script ;
-                        // toute autre forme (erreur JS, page sans CSS.highlights)
-                        // est ignorée — le compteur reste à son état précédent.
-                        if let Some(value) = val.pointer("/result/result/value")
-                            && let Ok(result) =
-                                serde_json::from_value::<FindPageResult>(value.clone())
-                        {
-                            push_event(
-                                events,
-                                wake,
-                                BrowserEvent::FindResult {
-                                    count: result.count,
-                                    index: result.index,
-                                },
-                            );
-                        }
-                    } else if eval_request_ids.remove(&resp_id) {
-                        let text = if let Some(err) = val.get("error") {
-                            format!("Error: {err}")
-                        } else if let Some(res) = val.get("result").and_then(|r| r.get("result")) {
-                            res.get("value")
-                                .map(|v| v.to_string())
-                                .unwrap_or_else(|| res.to_string())
-                        } else {
-                            "undefined".into()
-                        };
-                        push_event(
-                            events,
-                            wake,
-                            BrowserEvent::Console(ConsoleLog {
-                                level: "result".into(),
-                                text,
-                            }),
-                        );
                     }
                 }
+                Ok(Message::Ping(payload)) => {
+                    let _ = socket.send(Message::Pong(payload));
+                }
+                Ok(Message::Close(_)) => return Ok(SessionResult::Shutdown),
+                Err(tungstenite::Error::Io(e))
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    drained_would_block = true;
+                    break;
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "Le navigateur s'est arrêté de façon inattendue ({e}). \
+                     Clique Réessayer pour le relancer."
+                    ));
+                }
+                _ => {}
             }
-            Ok(Message::Ping(payload)) => {
-                let _ = socket.send(Message::Pong(payload));
+        } // end inner CDP drain loop
+
+        // 4. Only sleep in poll(2) when the socket had no more buffered messages.
+        if drained_would_block {
+            #[cfg(target_os = "linux")]
+            match raw_socket_fd(&socket) {
+                Some(fd) => {
+                    let timeout_ms = settle_at.map_or(-1, |due| {
+                        due.saturating_duration_since(Instant::now())
+                            .as_millis()
+                            .min(i32::MAX as u128) as i32
+                    });
+                    wait_io(fd, wake_read, timeout_ms);
+                }
+                None => thread::sleep(Duration::from_millis(4)),
             }
-            Ok(Message::Close(_)) => return Ok(SessionResult::Shutdown),
-            Err(tungstenite::Error::Io(e))
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            #[cfg(not(target_os = "linux"))]
             {
+                let _ = &wake_read;
                 thread::sleep(Duration::from_millis(4));
             }
-            Err(e) => {
-                return Err(format!(
-                    "Le navigateur s'est arrêté de façon inattendue ({e}). \
-                     Clique Réessayer pour le relancer."
-                ));
-            }
-            _ => {}
         }
     }
+}
+
+fn google_verification_detected(url: &str, page_challenge: bool) -> bool {
+    let host = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let is_google = host == "google.com" || host.ends_with(".google.com");
+    is_google
+        && (page_challenge
+            || url.contains("google.com/sorry/")
+            || url.contains("google.com/recaptcha/"))
+}
+
+fn google_verification_probe_script() -> &'static str {
+    r#"(() => {
+      const body = document.body?.innerText || '';
+      const title = document.title || '';
+      const captcha = document.querySelector('#captcha-form, #captcha, iframe[src*="recaptcha"], iframe[src*="captcha"], [id*="captcha"]');
+      return location.hostname === 'google.com' || location.hostname.endsWith('.google.com')
+        ? Boolean(captcha || /unusual traffic|automated queries|verify you are human|our systems have detected/i.test(body) || /sorry\/index|recaptcha/i.test(location.pathname + title))
+        : false;
+    })()"#
 }
 
 fn set_socket_nonblocking(socket: &mut WsStream, nonblocking: bool) -> Result<(), String> {
@@ -1616,6 +1746,35 @@ mod tests {
         assert!(screencast_needs_restart((800, 600, 1.0), (800, 600, 2.0)));
         assert!(screencast_needs_restart((800, 600, 1.0), (801, 600, 1.0)));
         assert!(!screencast_needs_restart((800, 600, 2.0), (800, 600, 2.0)));
+    }
+
+    #[test]
+    fn google_verification_is_detected_only_on_google_pages() {
+        assert!(google_verification_detected(
+            "https://www.google.com/sorry/index?q=komet",
+            false
+        ));
+        assert!(google_verification_detected(
+            "https://www.google.com/search?q=komet",
+            true
+        ));
+        assert!(!google_verification_detected(
+            "https://example.com/sorry/index",
+            true
+        ));
+        assert!(!google_verification_detected(
+            "https://www.google.com/search?q=komet",
+            false
+        ));
+    }
+
+    #[test]
+    fn google_verification_probe_checks_captcha_and_challenge_copy() {
+        let script = google_verification_probe_script();
+        assert!(script.contains("#captcha-form"));
+        assert!(script.contains("recaptcha"));
+        assert!(script.contains("unusual traffic"));
+        assert!(script.contains("location.hostname === 'google.com'"));
     }
 
     #[test]

@@ -143,7 +143,8 @@ pub struct ExtensionsPage {
     more_menu_open: bool,
     expanded_limits: BTreeMap<SectionKey, usize>,
     cache: CachedLists,
-    refresh_task: Option<Task<()>>,
+    inventory_refresh_task: Option<Task<()>>,
+    composio_refresh_task: Option<Task<()>>,
     mutation_task: Option<Task<()>>,
     status: Option<SharedString>,
     status_is_error: bool,
@@ -241,6 +242,19 @@ fn matches_grouped_ext(
         return false;
     }
     query_lower.is_empty() || item.search_blob.contains(query_lower)
+}
+
+fn composio_catalog_loading(refresh_running: bool) -> bool {
+    refresh_running
+}
+
+fn extensions_empty_state_visible(
+    loaded: bool,
+    has_any_content: bool,
+    show_connectors: bool,
+    composio_configured: Option<bool>,
+) -> bool {
+    loaded && !has_any_content && (!show_connectors || composio_configured == Some(true))
 }
 
 fn matches_composio_app(app: &IntegrationApp, query_lower: &str) -> bool {
@@ -354,7 +368,8 @@ impl ExtensionsPage {
             more_menu_open: false,
             expanded_limits: BTreeMap::new(),
             cache: CachedLists::default(),
-            refresh_task: None,
+            inventory_refresh_task: None,
+            composio_refresh_task: None,
             mutation_task: None,
             status: None,
             status_is_error: false,
@@ -435,9 +450,6 @@ impl ExtensionsPage {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        if self.refresh_task.is_some() {
-            return;
-        }
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             self.set_status("The local engine is unavailable.", true);
             return;
@@ -445,47 +457,67 @@ impl ExtensionsPage {
         self.status = None;
         self.status_is_error = false;
         let target = self.state.read(cx).active_workspace_device();
-        self.refresh_task = Some(cx.spawn(async move |this, cx| {
-            let ext_result = engine
-                .client()
-                .call(methods::LIST_HARNESS_EXTENSIONS, target_param(&target))
-                .await
-                .map_err(|error| error.to_string())
-                .and_then(|value| {
-                    serde_json::from_value::<Vec<ExtEntry>>(value).map_err(|e| e.to_string())
-                });
 
-            let configured = engine
-                .client()
-                .call(methods::GET_COMPOSIO_STATUS, serde_json::json!({}))
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|value| {
-                    value
-                        .get("configured")
-                        .and_then(serde_json::Value::as_bool)
-                        .ok_or_else(|| "Invalid Composio status response".to_string())
-                });
-            let composio_state = match configured {
-                Ok(false) => {
-                    ComposioRefreshState::from_results(Ok(false), Ok(Vec::new()), Ok(Vec::new()))
-                }
-                Ok(true) => {
-                    let apps = engine
-                        .client()
-                        .call(
+        if self.inventory_refresh_task.is_none() {
+            let engine = engine.clone();
+            self.inventory_refresh_task = Some(cx.spawn(async move |this, cx| {
+                let result = engine
+                    .client()
+                    .call(methods::LIST_HARNESS_EXTENSIONS, target_param(&target))
+                    .await
+                    .map_err(|error| error.to_string())
+                    .and_then(|value| {
+                        serde_json::from_value::<Vec<ExtEntry>>(value).map_err(|e| e.to_string())
+                    });
+                this.update(cx, |page, cx| {
+                    page.inventory_refresh_task = None;
+                    match result {
+                        Ok(entries) => {
+                            let (grouped, agents) = build_grouped_entries(&entries);
+                            page.entries = entries;
+                            page.grouped = grouped;
+                            page.cache.agents = agents;
+                            page.loaded = true;
+                            page.rebuild_cache();
+                        }
+                        Err(error) => page.set_status(error, true),
+                    }
+                    cx.notify();
+                })
+                .ok();
+            }));
+        }
+
+        if self.composio_refresh_task.is_none() {
+            self.composio_refresh_task = Some(cx.spawn(async move |this, cx| {
+                let configured = engine
+                    .client()
+                    .call(methods::GET_COMPOSIO_STATUS, serde_json::json!({}))
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|value| {
+                        value
+                            .get("configured")
+                            .and_then(serde_json::Value::as_bool)
+                            .ok_or_else(|| "Invalid Composio status response".to_string())
+                    });
+                let composio_state = match configured {
+                    Ok(false) => ComposioRefreshState::from_results(
+                        Ok(false),
+                        Ok(Vec::new()),
+                        Ok(Vec::new()),
+                    ),
+                    Ok(true) => {
+                        let apps = engine.client().call(
                             methods::SEARCH_COMPOSIO_INTEGRATIONS,
                             serde_json::json!({ "query": "" }),
-                        )
-                        .await
-                        .map_err(|e| e.to_string())
-                        .and_then(parse_apps);
-                    let accounts = engine
-                        .client()
-                        .call(methods::LIST_COMPOSIO_ACCOUNTS, serde_json::json!({}))
-                        .await
-                        .map_err(|e| e.to_string())
-                        .and_then(|value| {
+                        );
+                        let accounts = engine
+                            .client()
+                            .call(methods::LIST_COMPOSIO_ACCOUNTS, serde_json::json!({}));
+                        let (apps, accounts) = futures::join!(apps, accounts);
+                        let apps = apps.map_err(|e| e.to_string()).and_then(parse_apps);
+                        let accounts = accounts.map_err(|e| e.to_string()).and_then(|value| {
                             serde_json::from_value::<Vec<ConnectedAccount>>(
                                 value
                                     .get("accounts")
@@ -494,49 +526,42 @@ impl ExtensionsPage {
                             )
                             .map_err(|e| e.to_string())
                         });
-                    ComposioRefreshState::from_results(Ok(true), apps, accounts)
-                }
-                Err(error) => {
-                    ComposioRefreshState::from_results(Err(error), Ok(Vec::new()), Ok(Vec::new()))
-                }
-            };
+                        ComposioRefreshState::from_results(Ok(true), apps, accounts)
+                    }
+                    Err(error) => ComposioRefreshState::from_results(
+                        Err(error),
+                        Ok(Vec::new()),
+                        Ok(Vec::new()),
+                    ),
+                };
 
-            this.update(cx, |page, cx| {
-                page.refresh_task = None;
-                match ext_result {
-                    Ok(entries) => {
-                        let (grouped, agents) = build_grouped_entries(&entries);
-                        page.entries = entries;
-                        page.grouped = grouped;
-                        page.cache.agents = agents;
-                        page.loaded = true;
+                this.update(cx, |page, cx| {
+                    page.composio_refresh_task = None;
+                    if let Some(configured) = composio_state.configured {
+                        page.composio_configured = Some(configured);
                     }
-                    Err(error) => page.set_status(error, true),
-                }
-                if let Some(configured) = composio_state.configured {
-                    page.composio_configured = Some(configured);
-                }
-                if composio_state.configured == Some(false) {
-                    page.composio_featured.clear();
-                    page.composio_apps.clear();
-                    page.composio_accounts.clear();
-                } else {
-                    if let Some(apps) = composio_state.apps {
-                        page.composio_featured = featured_apps(apps.clone());
-                        page.composio_apps = apps;
+                    if composio_state.configured == Some(false) {
+                        page.composio_featured.clear();
+                        page.composio_apps.clear();
+                        page.composio_accounts.clear();
+                    } else {
+                        if let Some(apps) = composio_state.apps {
+                            page.composio_featured = featured_apps(apps.clone());
+                            page.composio_apps = apps;
+                        }
+                        if let Some(accounts) = composio_state.accounts {
+                            page.composio_accounts = accounts;
+                        }
                     }
-                    if let Some(accounts) = composio_state.accounts {
-                        page.composio_accounts = accounts;
+                    if let Some(error) = composio_state.error {
+                        page.set_status(error, true);
                     }
-                }
-                if let Some(error) = composio_state.error {
-                    page.set_status(error, true);
-                }
-                page.rebuild_cache();
-                cx.notify();
-            })
-            .ok();
-        }));
+                    page.rebuild_cache();
+                    cx.notify();
+                })
+                .ok();
+            }));
+        }
     }
 
     fn mutate(
@@ -2266,7 +2291,38 @@ impl Render for ExtensionsPage {
                             )
                         })
                     })
-                    .when(loaded && !has_any_content && !(show_connectors && composio_missing), |page| {
+                    .when(!loaded && self.inventory_refresh_task.is_some(), |page| {
+                        page.child(
+                            div()
+                                .mt(px(24.0))
+                                .py(px(18.0))
+                                .text_size(px(12.5))
+                                .text_color(theme.text_muted)
+                                .child("Loading skills, plugins and MCP servers…"),
+                        )
+                    })
+                    .when(
+                        show_connectors
+                            && composio_catalog_loading(self.composio_refresh_task.is_some()),
+                        |page| {
+                            page.child(
+                                div()
+                                    .mt(px(16.0))
+                                    .py(px(12.0))
+                                    .text_size(px(12.5))
+                                    .text_color(theme.text_muted)
+                                    .child("Loading connector catalog…"),
+                            )
+                        },
+                    )
+                    .when(
+                        extensions_empty_state_visible(
+                            loaded,
+                            has_any_content,
+                            show_connectors,
+                            self.composio_configured,
+                        ),
+                        |page| {
                         page.child(
                             div()
                                 .mt(px(32.0))
@@ -2553,6 +2609,32 @@ mod tests {
         );
         assert_eq!(mcp_logo("unlisted-toolkit", "Unknown toolkit"), None);
         assert!(composio_logo_url("unlisted-toolkit").is_some());
+    }
+
+    #[test]
+    fn composio_catalog_loading_only_while_configuration_is_pending() {
+        assert!(composio_catalog_loading(true));
+        assert!(!composio_catalog_loading(false));
+    }
+
+    #[test]
+    fn empty_state_waits_until_visible_sources_have_loaded() {
+        assert!(!extensions_empty_state_visible(true, false, true, None));
+        assert!(extensions_empty_state_visible(
+            true,
+            false,
+            true,
+            Some(true)
+        ));
+        assert!(!extensions_empty_state_visible(
+            true,
+            false,
+            true,
+            Some(false)
+        ));
+        assert!(extensions_empty_state_visible(true, false, false, None));
+        assert!(!extensions_empty_state_visible(false, false, false, None));
+        assert!(!extensions_empty_state_visible(true, true, true, None));
     }
 
     #[test]

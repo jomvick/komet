@@ -410,11 +410,10 @@ impl Default for BrowserPrefs {
 }
 
 impl BrowserPrefs {
-    /// Migration à la lecture (en mémoire, à chaque boot) : le défaut
-    /// DuckDuckGo d'avant la PR devient Google ; tout autre choix explicite
-    /// (preset ou modèle custom) est conservé tel quel.
+    /// Migration à la lecture (en mémoire, à chaque boot) : l'ancien défaut
+    /// DuckDuckGo devient Google ; tout autre choix explicite est conservé.
     pub fn migrate(&mut self) {
-        if self.search_url.trim() == crate::browser::LEGACY_DEFAULT_SEARCH_URL {
+        if crate::browser::LEGACY_DEFAULT_SEARCH_URLS.contains(&self.search_url.trim()) {
             self.search_url = crate::browser::DEFAULT_SEARCH_URL.to_string();
         }
     }
@@ -959,21 +958,30 @@ mod tests {
     }
 
     #[test]
-    fn legacy_duckduckgo_search_default_migrates_to_google() {
+    fn legacy_search_default_migrates_to_google_and_explicit_engines_are_preserved() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             UiSettings::path(dir.path()),
             r#"{"browser": {"searchUrl": "https://duckduckgo.com/?q={q}"}}"#,
         )
         .unwrap();
-
-        // Le défaut de l'époque est migré vers Google…
         assert_eq!(
             UiSettings::load(dir.path()).browser.search_url,
             crate::browser::DEFAULT_SEARCH_URL
         );
 
-        // …mais un choix explicite (autre preset ou custom) est conservé.
+        // Google reste le défaut pour les installations déjà réglées sur Google.
+        std::fs::write(
+            UiSettings::path(dir.path()),
+            r#"{"browser": {"searchUrl": "https://www.google.com/search?q={q}"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            UiSettings::load(dir.path()).browser.search_url,
+            crate::browser::DEFAULT_SEARCH_URL
+        );
+
+        // Un choix explicite (autre preset ou custom) est conservé.
         std::fs::write(
             UiSettings::path(dir.path()),
             r#"{"browser": {"searchUrl": "https://search.brave.com/search?q={q}"}}"#,

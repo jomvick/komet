@@ -1,0 +1,5 @@
+# Disk hygiene: incremental compilation artifacts grew target/ to ~18 GiB.
+# Kept enabled: rebuild speed matters more than the disk cost on this
+# workspace; run `cargo clean` periodically if target/ gets too big.
+[build]
+incremental = true

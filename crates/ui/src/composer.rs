@@ -1722,6 +1722,11 @@ pub struct ComposerInput {
     drag_autoscroll_active: bool,
     /// Vertical scroll inside the input once content exceeds the max height.
     scroll_top: f32,
+    /// Horizontal scroll inside a single-line input when content exceeds width.
+    scroll_left: f32,
+    /// When true, the input never wraps lines or inserts newlines and scrolls
+    /// horizontally instead (used for URL/address bars).
+    single_line: bool,
     /// Normally keeps the caret visible through edits and rewraps. Manual
     /// wheel scrolling pauses it until the next caret move or edit.
     follow_cursor: bool,
@@ -1843,6 +1848,8 @@ impl ComposerInput {
             drag_generation: 0,
             drag_autoscroll_active: false,
             scroll_top: 0.0,
+            scroll_left: 0.0,
+            single_line: false,
             follow_cursor: true,
             text_size: INPUT_TEXT_SIZE,
             configured_line_height: INPUT_LINE_HEIGHT,
@@ -1890,6 +1897,21 @@ impl ComposerInput {
     pub fn with_accessibility_role(mut self, role: Role) -> Self {
         self.accessibility_role = role;
         self
+    }
+
+    pub fn set_single_line(&mut self, single_line: bool, cx: &mut Context<Self>) {
+        self.single_line = single_line;
+        self.accessibility_role = if single_line {
+            Role::TextInput
+        } else {
+            Role::MultilineTextInput
+        };
+        if single_line {
+            self.scroll_top = 0.0;
+        } else {
+            self.scroll_left = 0.0;
+        }
+        cx.notify();
     }
 
     /// Raise (or lower) the intrinsic layout's height cap past the chat
@@ -2117,13 +2139,19 @@ impl ComposerInput {
 
     pub fn set_text(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
         self.invalidate_mention_tooltip();
-        self.content = text.into();
+        let text = text.into();
+        self.content = if self.single_line {
+            text.replace(['\r', '\n'], "")
+        } else {
+            text
+        };
         self.refresh_projection();
         let end = self.content.len();
         self.selected_range = end..end;
         self.selection_reversed = false;
         self.marked_range = None;
         self.scroll_top = 0.0;
+        self.scroll_left = 0.0;
         self.follow_cursor = true;
         // Programmatic replacement (draft load, clear-on-submit) is a new
         // document, not an edit — undo must not reach back past it.
@@ -2709,12 +2737,21 @@ impl ComposerInput {
             return;
         }
         if let Some(text) = item.text() {
-            // Multiline input: newlines are welcome (unlike the single-line example).
-            self.replace_text_in_range(None, &text, window, cx);
+            if self.single_line {
+                let sanitized = text.replace(['\r', '\n'], "");
+                self.replace_text_in_range(None, &sanitized, window, cx);
+            } else {
+                // Multiline input: newlines are welcome (unlike the single-line example).
+                self.replace_text_in_range(None, &text, window, cx);
+            }
         }
     }
 
     fn newline(&mut self, _: &Newline, window: &mut Window, cx: &mut Context<Self>) {
+        if self.single_line {
+            cx.emit(ComposerInputEvent::Submitted);
+            return;
+        }
         self.replace_text_in_range(None, "\n", window, cx);
     }
 
@@ -2863,7 +2900,7 @@ impl ComposerInput {
             return 0;
         };
         let local = point(
-            position.x - bounds.left(),
+            position.x - bounds.left() + px(self.scroll_left),
             position.y - bounds.top() + px(self.scroll_top),
         );
         self.index_for_point(local)
@@ -3253,9 +3290,10 @@ impl ComposerInput {
             }
         };
 
+        let wrap_width = (!self.single_line).then_some(width);
         let lines = window
             .text_system()
-            .shape_text(display, font_size, &runs, Some(width), None)
+            .shape_text(display, font_size, &runs, wrap_width, None)
             .map(|small| small.into_vec())
             .unwrap_or_default();
 
@@ -3291,6 +3329,11 @@ impl ComposerInput {
 
     /// Keep the cursor visible when content exceeds the element height.
     fn clamp_scroll(&mut self, element_height: f32) -> bool {
+        if self.single_line {
+            let previous = self.scroll_top;
+            self.scroll_top = 0.0;
+            return self.scroll_top != previous;
+        }
         let previous = self.scroll_top;
         if self.follow_cursor
             && let Some(cursor) = self.point_for_index(self.cursor_offset())
@@ -3307,6 +3350,28 @@ impl ComposerInput {
             .scroll_top
             .clamp(0.0, input_max_scroll(self.content_height, element_height));
         self.scroll_top != previous
+    }
+
+    /// Keep the cursor horizontally visible inside a single-line input.
+    fn clamp_horizontal_scroll(&mut self, element_width: f32) -> bool {
+        let previous = self.scroll_left;
+        if !self.single_line || element_width <= 0.0 {
+            self.scroll_left = 0.0;
+            return self.scroll_left != previous;
+        }
+        let max_scroll = (self.max_line_width - element_width + 2.0).max(0.0);
+        if self.follow_cursor
+            && let Some(cursor) = self.point_for_index(self.cursor_offset())
+        {
+            let cx = f32::from(cursor.x);
+            if cx < self.scroll_left {
+                self.scroll_left = cx;
+            } else if cx + 2.0 > self.scroll_left + element_width {
+                self.scroll_left = cx + 2.0 - element_width;
+            }
+        }
+        self.scroll_left = self.scroll_left.clamp(0.0, max_scroll);
+        self.scroll_left != previous
     }
 }
 
@@ -3584,15 +3649,17 @@ impl gpui::Element for ComposerTextElement {
         cx: &mut App,
     ) -> Self::PrepaintState {
         self.input.update(cx, |input, cx| {
-            let scrolled = input.clamp_scroll(f32::from(bounds.size.height));
+            let scrolled_v = input.clamp_scroll(f32::from(bounds.size.height));
+            let scrolled_h = input.clamp_horizontal_scroll(f32::from(bounds.size.width));
             input.last_bounds = Some(bounds);
-            if scrolled {
+            if scrolled_v || scrolled_h {
                 cx.emit(ComposerInputEvent::ViewportChanged);
             }
         });
         let input = self.input.read(cx);
         let scroll = px(input.scroll_top);
-        let origin = point(bounds.left(), bounds.top() - scroll);
+        let scroll_left = px(input.scroll_left);
+        let origin = point(bounds.left() - scroll_left, bounds.top() - scroll);
         let selection_color = Theme::of(cx).selection;
         let caret_color = Theme::of(cx).caret;
         // The inline-code recipe: chips wash violet like `code` spans do.
@@ -3772,11 +3839,12 @@ impl gpui::Element for ComposerTextElement {
 
         // WrappedLine isn't Clone — temporarily take the shaped lines out of the
         // entity for painting, then put them back for mouse mapping.
-        let (lines, line_height, scroll) = self.input.update(cx, |input, _| {
+        let (lines, line_height, scroll, scroll_left) = self.input.update(cx, |input, _| {
             (
                 std::mem::take(&mut input.last_lines),
                 input.line_height,
                 input.scroll_top,
+                input.scroll_left,
             )
         });
 
@@ -3791,10 +3859,10 @@ impl gpui::Element for ComposerTextElement {
             for line in &lines {
                 let height = line.size(line_height).height;
                 let _ = line.paint(
-                    point(bounds.left(), y),
+                    point(bounds.left() - px(scroll_left), y),
                     line_height,
                     gpui::TextAlign::Left,
-                    Some(bounds),
+                    None,
                     window,
                     cx,
                 );

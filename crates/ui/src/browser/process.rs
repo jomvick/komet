@@ -210,6 +210,8 @@ fn launch_browser(profile_key: &str, no_sandbox: bool) -> Result<(Child, String)
         // maxWidth/maxHeight.
         .arg("--force-device-scale-factor=2")
         .arg("--disable-gpu")
+        .arg("--disable-quic")
+        .arg("--disable-blink-features=AutomationControlled")
         .arg("--disable-dev-shm-usage")
         .arg("--disable-sync")
         .arg("--disable-background-networking")
@@ -280,6 +282,10 @@ fn launch_browser(profile_key: &str, no_sandbox: bool) -> Result<(Child, String)
 /// les recherches. On garde la version réelle du binaire installé.
 fn browser_user_agent(executable: &Path) -> String {
     let version = browser_version(executable).unwrap_or_else(|| "142.0.0.0".to_owned());
+    format_user_agent(&version)
+}
+
+fn format_user_agent(version: &str) -> String {
     let platform = if cfg!(target_os = "macos") {
         "Macintosh; Intel Mac OS X 10_15_7"
     } else if cfg!(target_os = "windows") {
@@ -290,6 +296,22 @@ fn browser_user_agent(executable: &Path) -> String {
     format!(
         "Mozilla/5.0 ({platform}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{version} Safari/537.36"
     )
+}
+
+/// Cached `(user_agent, full_version)` for the detected browser binary so
+/// `session.rs` can also override `Sec-CH-UA` (`userAgentMetadata`) without
+/// spawning `--version` on every tab.
+pub(crate) fn desktop_user_agent_and_version() -> (String, String) {
+    static CACHED: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let version = find_browser_executable()
+                .and_then(|exe| browser_version(&exe))
+                .unwrap_or_else(|| "142.0.0.0".to_owned());
+            let ua = format_user_agent(&version);
+            (ua, version)
+        })
+        .clone()
 }
 
 #[cfg(unix)]
@@ -617,6 +639,12 @@ pub fn agent_profile_key(agent_session: &str) -> String {
     format!("agent:{agent_session}")
 }
 
+/// Profil humain unique Komet : les cookies sont partagés entre les fenêtres
+/// du browser, comme dans une session de navigateur standard.
+pub fn human_profile_key() -> String {
+    "human:default".to_owned()
+}
+
 /// Classe une clé de profil. Les clés de panneau (chats UUID,
 /// `space-canvas:*`) ne peuvent pas entrer en collision : le préfixe `agent:`
 /// est réservé.
@@ -709,6 +737,15 @@ mod tests {
         assert_ne!(
             browser_profile_path(&agent_profile_key("a")),
             browser_profile_path("space-canvas:demo")
+        );
+        assert_eq!(human_profile_key(), "human:default");
+        assert_eq!(
+            browser_profile_path(&human_profile_key()),
+            browser_profile_path(&human_profile_key())
+        );
+        assert_ne!(
+            browser_profile_path(&agent_profile_key("a")),
+            browser_profile_path(&human_profile_key())
         );
     }
 

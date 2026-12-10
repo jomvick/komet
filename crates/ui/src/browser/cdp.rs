@@ -174,6 +174,59 @@ pub fn set_user_agent_override(id: u64, user_agent: Option<&str>) -> String {
     )
 }
 
+/// Desktop User-Agent + `userAgentMetadata` (`Sec-CH-UA` / `navigator.userAgentData`)
+/// so headless Chromium does not advertise `"HeadlessChrome"` in client hints.
+pub fn set_desktop_user_agent_with_metadata(
+    id: u64,
+    user_agent: &str,
+    full_version: &str,
+) -> String {
+    let major = full_version.split('.').next().unwrap_or("142");
+    let platform = if cfg!(target_os = "macos") {
+        "macOS"
+    } else if cfg!(target_os = "windows") {
+        "Windows"
+    } else {
+        "Linux"
+    };
+    let platform_version = if cfg!(target_os = "macos") {
+        "14.0.0"
+    } else if cfg!(target_os = "windows") {
+        "10.0.0"
+    } else {
+        "6.8.0"
+    };
+    let architecture = if cfg!(target_arch = "aarch64") {
+        "arm"
+    } else {
+        "x86"
+    };
+    make_request(
+        id,
+        "Emulation.setUserAgentOverride",
+        json!({
+            "userAgent": user_agent,
+            "userAgentMetadata": {
+                "brands": [
+                    { "brand": "Chromium", "version": major },
+                    { "brand": "Not(A:Brand", "version": "24" }
+                ],
+                "fullVersionList": [
+                    { "brand": "Chromium", "version": full_version },
+                    { "brand": "Not(A:Brand", "version": "24.0.0.0" }
+                ],
+                "platform": platform,
+                "platformVersion": platform_version,
+                "architecture": architecture,
+                "model": "",
+                "mobile": false,
+                "bitness": "64",
+                "wow64": false
+            }
+        }),
+    )
+}
+
 /// Active/désactive l'émulation tactile (appuis multiples pour les devices
 /// mobiles émulés).
 pub fn set_touch_emulation(id: u64, enabled: bool) -> String {
@@ -207,6 +260,12 @@ pub fn dispatch_mouse_click(
     button: &str,
     click_count: u32,
 ) -> String {
+    let buttons = match (event_type, button) {
+        ("mousePressed", "left") => 1,
+        ("mousePressed", "right") => 2,
+        ("mousePressed", "middle") => 4,
+        _ => 0,
+    };
     make_request(
         id,
         "Input.dispatchMouseEvent",
@@ -215,7 +274,8 @@ pub fn dispatch_mouse_click(
             "x": x,
             "y": y,
             "button": button,
-            "clickCount": click_count
+            "buttons": buttons,
+            "clickCount": click_count.max(1)
         }),
     )
 }
@@ -603,6 +663,48 @@ pub fn clear_browser_cookies(id: u64) -> String {
     make_request(id, "Network.clearBrowserCookies", json!({}))
 }
 
+/// Cookies importés vers le profil Komet après une demande explicite.
+pub fn set_cookies(id: u64, cookies: &[super::import::ImportedCookie]) -> String {
+    let cookies: Vec<Value> = cookies
+        .iter()
+        .map(|cookie| {
+            let url = if cookie.secure {
+                format!(
+                    "https://{}{}",
+                    cookie.domain.trim_start_matches('.'),
+                    cookie.path
+                )
+            } else {
+                format!(
+                    "http://{}{}",
+                    cookie.domain.trim_start_matches('.'),
+                    cookie.path
+                )
+            };
+            let mut value = json!({
+                "name": cookie.name,
+                "value": cookie.value,
+                "url": url,
+                "path": cookie.path,
+                "secure": cookie.secure,
+                "httpOnly": cookie.http_only,
+            });
+            if cookie.domain.starts_with('.') {
+                value.as_object_mut().unwrap().remove("url");
+                value["domain"] = json!(cookie.domain);
+            }
+            if let Some(expires) = cookie.expires {
+                value["expires"] = json!(expires);
+            }
+            if let Some(same_site) = cookie.same_site {
+                value["sameSite"] = json!(same_site);
+            }
+            value
+        })
+        .collect();
+    make_request(id, "Network.setCookies", json!({ "cookies": cookies }))
+}
+
 /// Clear Storage : cache HTTP/navigateur.
 pub fn clear_browser_cache(id: u64) -> String {
     make_request(id, "Network.clearBrowserCache", json!({}))
@@ -684,6 +786,27 @@ mod tests {
         assert_eq!(origin["method"], "Storage.clearDataForOrigin");
         assert_eq!(origin["params"]["origin"], "https://example.com");
         assert_eq!(origin["params"]["storageTypes"], "all");
+    }
+
+    #[test]
+    fn builds_cookie_import_request_without_losing_security_flags() {
+        let cookie = super::super::import::ImportedCookie {
+            domain: ".example.com".into(),
+            name: "session".into(),
+            value: "secret".into(),
+            path: "/".into(),
+            expires: Some(1_800_000_000),
+            secure: true,
+            http_only: true,
+            same_site: Some("Lax"),
+        };
+        let request: Value = serde_json::from_str(&set_cookies(24, &[cookie])).unwrap();
+        assert_eq!(request["method"], "Network.setCookies");
+        assert_eq!(request["params"]["cookies"][0]["domain"], ".example.com");
+        assert_eq!(request["params"]["cookies"][0]["secure"], true);
+        assert_eq!(request["params"]["cookies"][0]["httpOnly"], true);
+        assert_eq!(request["params"]["cookies"][0]["sameSite"], "Lax");
+        assert!(request["params"]["cookies"][0].get("url").is_none());
     }
 
     #[test]

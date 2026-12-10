@@ -1,5 +1,5 @@
-//! Settings → Browser : moteur de recherche, page d'accueil, historique,
-//! zoom, dossier des captures, émulation et effacement des données.
+//! Settings → Browser : import du profil, recherche, page d'accueil, historique
+//! et effacement des données.
 //!
 //! La page travaille sur une copie des [`BrowserPrefs`] et émet
 //! [`BrowserSettingsEvent::Changed`] à chaque retouche — le shell persiste
@@ -8,7 +8,6 @@
 
 use gpui::{Context, EventEmitter, SharedString, Subscription, Window, div, prelude::*, px};
 
-use crate::browser::EMULATION_PRESETS;
 use crate::composer::{ComposerInput, ComposerInputEvent};
 use crate::icons;
 use crate::settings::BrowserPrefs;
@@ -23,15 +22,16 @@ pub enum BrowserSettingsEvent {
     Changed(BrowserPrefs),
     ClearHistory,
     ClearBrowsingData,
+    Import(String),
 }
 
-/// Moteurs de recherche proposés : le modèle `{q}` est remplacé par la
-/// requête encodée. Toute autre valeur = « Custom » (champ libre).
+/// Moteurs proposés : Google par défaut, avec Bing comme solution de repli
+/// si la vérification anti-robot de Google bloque une recherche.
 const SEARCH_PRESETS: &[(&str, &str)] = &[
-    ("DuckDuckGo", "https://duckduckgo.com/?q={q}"),
     ("Google", "https://www.google.com/search?q={q}"),
-    ("Brave", "https://search.brave.com/search?q={q}"),
     ("Bing", "https://www.bing.com/search?q={q}"),
+    ("Brave", "https://search.brave.com/search?q={q}"),
+    ("DuckDuckGo", "https://duckduckgo.com/?q={q}"),
 ];
 
 /// Nom du preset correspondant au modèle stocké ; `None` = « Custom ».
@@ -42,29 +42,11 @@ pub fn search_preset(template: &str) -> Option<&'static str> {
         .map(|(name, _)| *name)
 }
 
-/// Paliers de zoom proposés (sous-ensemble des `ZOOM_LEVELS` du navigateur).
-const ZOOM_OPTIONS: &[(f32, &str)] = &[
-    (0.5, "50%"),
-    (0.75, "75%"),
-    (1.0, "100%"),
-    (1.25, "125%"),
-    (1.5, "150%"),
-];
-
-/// Rétention de l'historique : `None` = illimité.
-const RETENTION_OPTIONS: &[(Option<u32>, &str)] = &[
-    (Some(30), "30 days"),
-    (Some(90), "90 days"),
-    (Some(365), "1 year"),
-    (None, "Forever"),
-];
-
 pub struct BrowserPage {
     prefs: BrowserPrefs,
-    home_input: gpui::Entity<ComposerInput>,
+    sources: Vec<crate::browser::BrowserSource>,
+    import_status: Option<String>,
     search_input: gpui::Entity<ComposerInput>,
-    capture_input: gpui::Entity<ComposerInput>,
-    download_input: gpui::Entity<ComposerInput>,
     _subs: Vec<Subscription>,
 }
 
@@ -72,14 +54,12 @@ impl EventEmitter<BrowserSettingsEvent> for BrowserPage {}
 
 impl BrowserPage {
     pub fn new(prefs: BrowserPrefs, cx: &mut Context<Self>) -> Self {
-        let home_input = cx.new(|cx| ComposerInput::new("https://example.com", cx));
-        home_input.update(cx, |input, cx| {
-            input.set_text(prefs.home_url.clone().unwrap_or_default(), cx);
-        });
+        let sources = crate::browser::import::available_sources();
         let search_input = cx.new(|cx| ComposerInput::new("https://search.example/?q={q}", cx));
         // Le champ « Custom » n'affiche le modèle que s'il n'est pas un preset.
         let custom = search_preset(&prefs.search_url).is_none();
         search_input.update(cx, |input, cx| {
+            input.set_single_line(true, cx);
             input.set_text(
                 if custom {
                     prefs.search_url.clone()
@@ -89,24 +69,7 @@ impl BrowserPage {
                 cx,
             );
         });
-        let capture_input = cx.new(|cx| ComposerInput::new("~/Downloads", cx));
-        capture_input.update(cx, |input, cx| {
-            input.set_text(prefs.capture_dir.clone().unwrap_or_default(), cx);
-        });
-
         let mut subs = Vec::new();
-        subs.push(cx.subscribe(
-            &home_input,
-            |this: &mut Self,
-             input: gpui::Entity<ComposerInput>,
-             event: &ComposerInputEvent,
-             cx: &mut Context<Self>| {
-                if matches!(event, ComposerInputEvent::Edited) {
-                    this.prefs.home_url = opt_text(&input, cx);
-                    this.emit(cx);
-                }
-            },
-        ));
         subs.push(cx.subscribe(
             &search_input,
             |this: &mut Self,
@@ -114,49 +77,35 @@ impl BrowserPage {
              event: &ComposerInputEvent,
              cx: &mut Context<Self>| {
                 if matches!(event, ComposerInputEvent::Edited) {
-                    this.prefs.search_url = input.read(cx).text().trim().to_string();
-                    this.emit(cx);
+                    let text = input.read(cx).text().trim().to_string();
+                    // `set_search_preset` clears `search_input` with `set_text("")`,
+                    // which emits `Edited` — ignore that empty echo when a preset
+                    // is active so clicking Google/Bing/etc. does not revert to Custom.
+                    if !text.is_empty() || search_preset(&this.prefs.search_url).is_none() {
+                        this.prefs.search_url = text;
+                        this.emit(cx);
+                    }
                 }
             },
         ));
-        subs.push(cx.subscribe(
-            &capture_input,
-            |this: &mut Self,
-             input: gpui::Entity<ComposerInput>,
-             event: &ComposerInputEvent,
-             cx: &mut Context<Self>| {
-                if matches!(event, ComposerInputEvent::Edited) {
-                    this.prefs.capture_dir = opt_text(&input, cx);
-                    this.emit(cx);
-                }
-            },
-        ));
-
-        let download_input = cx.new(|cx| ComposerInput::new("~/Downloads", cx));
-        download_input.update(cx, |input, cx| {
-            input.set_text(prefs.download_dir.clone().unwrap_or_default(), cx);
-        });
-        subs.push(cx.subscribe(
-            &download_input,
-            |this: &mut Self,
-             input: gpui::Entity<ComposerInput>,
-             event: &ComposerInputEvent,
-             cx: &mut Context<Self>| {
-                if matches!(event, ComposerInputEvent::Edited) {
-                    this.prefs.download_dir = opt_text(&input, cx);
-                    this.emit(cx);
-                }
-            },
-        ));
-
         Self {
             prefs,
-            home_input,
+            sources,
+            import_status: None,
             search_input,
-            capture_input,
-            download_input,
             _subs: subs,
         }
+    }
+
+    pub fn set_import_status(&mut self, status: String, cx: &mut Context<Self>) {
+        self.import_status = Some(status);
+        self.sources = crate::browser::import::available_sources();
+        cx.notify();
+    }
+
+    pub fn set_import_failure(&mut self, error: String, cx: &mut Context<Self>) {
+        self.import_status = Some(format!("Échec de l'import : {error}"));
+        cx.notify();
     }
 
     fn emit(&mut self, cx: &mut Context<Self>) {
@@ -231,6 +180,7 @@ impl BrowserPage {
         div()
             .h(px(30.0))
             .w_full()
+            .overflow_hidden()
             .rounded(px(8.0))
             .border_1()
             .border_color(theme.border)
@@ -240,42 +190,6 @@ impl BrowserPage {
             .items_center()
             .child(input)
     }
-
-    /// Ligne « titre + méta + contenu » dans une carte (icône incluse).
-    fn field_row(
-        &self,
-        theme: &Theme,
-        icon: &'static str,
-        title: &str,
-        meta: &str,
-        body: gpui::AnyElement,
-    ) -> gpui::Div {
-        widgets::card_row(theme, false)
-            .child(widgets::row_tile(theme, icon))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(widgets::row_title(theme, title))
-                    .child(widgets::meta_line(
-                        theme,
-                        vec![
-                            div()
-                                .child(SharedString::from(meta.to_string()))
-                                .into_any_element(),
-                        ],
-                    ))
-                    .child(div().mt(px(6.0)).child(body)),
-            )
-    }
-}
-
-/// `Some(texte)` si non vide après trim, `None` sinon.
-fn opt_text(input: &gpui::Entity<ComposerInput>, cx: &gpui::App) -> Option<String> {
-    let text = input.read(cx).text().trim().to_string();
-    (!text.is_empty()).then_some(text)
 }
 
 impl Render for BrowserPage {
@@ -292,47 +206,36 @@ impl Render for BrowserPage {
             .collect();
         preset_options.push((SharedString::from("Custom"), "Custom".to_string()));
 
-        let search_card = widgets::section_card(&theme)
-            .child(
-                widgets::card_row(&theme, true)
-                    .child(widgets::row_tile(&theme, icons::SEARCH))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(widgets::row_title(&theme, "Search engine"))
-                            .child(
-                                self.chip_row(
-                                    &theme,
-                                    preset_options,
-                                    &preset_name.to_string(),
-                                    "browser-search-preset",
-                                    |this, value, cx| this.set_search_preset(&value, cx),
-                                    cx,
-                                )
-                                .mt(px(8.0)),
+        let search_card = widgets::section_card(&theme).child(
+            widgets::card_row(&theme, false)
+                .child(widgets::row_tile(&theme, icons::SEARCH))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(widgets::row_title(&theme, "Search engine"))
+                        .child(
+                            self.chip_row(
+                                &theme,
+                                preset_options,
+                                &preset_name.to_string(),
+                                "browser-search-preset",
+                                |this, value, cx| this.set_search_preset(&value, cx),
+                                cx,
                             )
-                            .when(is_custom, |el| {
-                                el.child(
-                                    div()
-                                        .mt(px(8.0))
-                                        .child(self.text_field(&theme, self.search_input.clone())),
-                                )
-                            }),
-                    ),
-            )
-            .child(
-                self.field_row(
-                    &theme,
-                    icons::HOME,
-                    "Home page",
-                    "URL opened by new tabs. Empty = blank page.",
-                    self.text_field(&theme, self.home_input.clone())
-                        .into_any_element(),
+                            .mt(px(8.0)),
+                        )
+                        .when(is_custom, |el| {
+                            el.child(
+                                div()
+                                    .mt(px(8.0))
+                                    .child(self.text_field(&theme, self.search_input.clone())),
+                            )
+                        }),
                 ),
-            );
+        );
 
         // --- History -------------------------------------------------------
         let history_card = widgets::section_card(&theme)
@@ -368,37 +271,6 @@ impl Render for BrowserPage {
             )
             .child(
                 widgets::card_row(&theme, false)
-                    .child(widgets::row_tile(&theme, icons::CLOCK))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(widgets::row_title(&theme, "Keep history for"))
-                            .child(
-                                self.chip_row(
-                                    &theme,
-                                    RETENTION_OPTIONS
-                                        .iter()
-                                        .map(|(days, label)| {
-                                            (SharedString::from(*label), *days)
-                                        })
-                                        .collect(),
-                                    &prefs.history_retention_days,
-                                    "browser-retention",
-                                    |this, value, cx| {
-                                        this.prefs.history_retention_days = value;
-                                        this.emit(cx);
-                                    },
-                                    cx,
-                                )
-                                .mt(px(8.0)),
-                            ),
-                    ),
-            )
-            .child(
-                widgets::card_row(&theme, false)
                     .child(widgets::row_tile(&theme, icons::TRASH_BIN_MINIMALISTIC))
                     .child(
                         div()
@@ -428,139 +300,8 @@ impl Render for BrowserPage {
             );
 
         // --- Zoom ----------------------------------------------------------
-        let zoom_current = prefs.zoom_default;
-        let mut zoom_options: Vec<(SharedString, f32)> = ZOOM_OPTIONS
-            .iter()
-            .map(|(level, label)| (SharedString::from(*label), *level))
-            .collect();
-        // Un niveau hors des 5 choix usuels (réglé ailleurs) garde sa pastille.
-        if !zoom_options
-            .iter()
-            .any(|(_, v)| (*v - zoom_current).abs() < 0.001)
-        {
-            zoom_options.push((
-                SharedString::from(format!("{}%", (zoom_current * 100.0).round() as i32)),
-                zoom_current,
-            ));
-        }
-        let zoom_card = widgets::section_card(&theme)
-            .child(
-                widgets::card_row(&theme, true)
-                    .child(widgets::row_tile(&theme, icons::ZOOM_IN))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(widgets::row_title(&theme, "Default zoom"))
-                            .child(
-                                self.chip_row(
-                                    &theme,
-                                    zoom_options,
-                                    &zoom_current,
-                                    "browser-zoom",
-                                    |this, value, cx| {
-                                        this.prefs.zoom_default = value;
-                                        this.emit(cx);
-                                    },
-                                    cx,
-                                )
-                                .mt(px(8.0)),
-                            ),
-                    ),
-            )
-            .child(
-                widgets::card_row(&theme, false)
-                    .child(widgets::row_tile(&theme, icons::GLOBAL))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(widgets::row_title(&theme, "Remember zoom per site"))
-                            .child(widgets::meta_line(
-                                &theme,
-                                vec![div()
-                                    .child(SharedString::from(
-                                        "Ctrl+= / Ctrl+- / Ctrl+0 adjusts zoom; each host keeps its own level.",
-                                    ))
-                                    .into_any_element()],
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id("browser-remember-zoom")
-                            .cursor_pointer()
-                            .child(widgets::toggle_switch(&theme, prefs.remember_zoom))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.prefs.remember_zoom = !this.prefs.remember_zoom;
-                                this.emit(cx);
-                            })),
-                    ),
-            );
-
         // --- Captures + téléchargements -------------------------------------
-        let capture_card = widgets::section_card(&theme)
-            .child(
-                self.field_row(
-                    &theme,
-                    icons::CAMERA,
-                    "Capture folder",
-                    "Screenshots from the DevTools drawer are saved here (default: Downloads).",
-                    self.text_field(&theme, self.capture_input.clone())
-                        .into_any_element(),
-                ),
-            )
-            .child(
-                self.field_row(
-                    &theme,
-                    icons::ALT_ARROW_DOWN,
-                    "Downloads folder",
-                    "Where page downloads land; Open/Reveal from the Downloads panel (default: Downloads).",
-                    self.text_field(&theme, self.download_input.clone())
-                        .into_any_element(),
-                ),
-            );
-
         // --- Emulation -----------------------------------------------------
-        let emu_current = EMULATION_PRESETS
-            .iter()
-            .find(|(slug, _)| Some(*slug) == prefs.emulation_preset.as_deref())
-            .map(|(slug, _)| *slug)
-            .unwrap_or("off");
-        let emulation_card = widgets::section_card(&theme).child(
-            widgets::card_row(&theme, true)
-                .child(widgets::row_tile(&theme, icons::SMARTPHONE))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .child(widgets::row_title(&theme, "Device emulation"))
-                        .child(
-                            self.chip_row(
-                                &theme,
-                                EMULATION_PRESETS
-                                    .iter()
-                                    .map(|(slug, label)| (SharedString::from(*label), *slug))
-                                    .collect(),
-                                &emu_current,
-                                "browser-emulation",
-                                |this, value, cx| {
-                                    this.prefs.emulation_preset =
-                                        (value != "off").then(|| value.to_string());
-                                    this.emit(cx);
-                                },
-                                cx,
-                            )
-                            .mt(px(8.0)),
-                        ),
-                ),
-        );
-
         // --- Clear browsing data -------------------------------------------
         let privacy_card = widgets::section_card(&theme).child(
             widgets::card_row(&theme, true)
@@ -592,6 +333,76 @@ impl Render for BrowserPage {
                 ),
         );
 
+        let import_card = widgets::section_card(&theme)
+            .child(
+                widgets::card_row(&theme, true)
+                    .child(widgets::row_tile(&theme, icons::GLOBAL))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(widgets::row_title(&theme, "Import from Chrome or Firefox"))
+                            .child(widgets::meta_line(
+                                &theme,
+                                vec![div()
+                                    .child(SharedString::from(
+                                        "Adds history and readable cookies to Komet. Existing data is kept.",
+                                    ))
+                                    .into_any_element()],
+                            )),
+                    ),
+            );
+        let mut import_card = import_card;
+        if self.sources.is_empty() {
+            import_card = import_card.child(
+                widgets::card_row(&theme, false).child(
+                    div()
+                        .flex_1()
+                        .text_size(px(12.0))
+                        .text_color(theme.text_muted)
+                        .child("No Chrome or Firefox profiles found on this device."),
+                ),
+            );
+        } else {
+            for source in self.sources.iter() {
+                let id = source.id.clone();
+                let label = SharedString::from(source.label.clone());
+                import_card = import_card.child(
+                    widgets::card_row(&theme, false)
+                        .child(widgets::row_tile(&theme, icons::GLOBAL))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(13.0))
+                                .text_color(theme.text)
+                                .child(label),
+                        )
+                        .child(
+                            widgets::ghost_action(&theme)
+                                .id(SharedString::from(format!("browser-import-{id}")))
+                                .hover(|style| widgets::ghost_hover(&theme, style))
+                                .child("Import")
+                                .on_click(cx.listener(move |_this, _, _, cx| {
+                                    cx.emit(BrowserSettingsEvent::Import(id.clone()));
+                                })),
+                        ),
+                );
+            }
+        }
+        if let Some(status) = self.import_status.clone() {
+            import_card = import_card.child(
+                widgets::card_row(&theme, false).child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(theme.text_muted)
+                        .child(status),
+                ),
+            );
+        }
+
         div()
             .id("browser-settings-page")
             .size_full()
@@ -608,11 +419,9 @@ impl Render for BrowserPage {
                         .max_w(px(512.0))
                         .line_height(px(20.0)),
                     )
+                    .child(import_card)
                     .child(search_card)
                     .child(history_card)
-                    .child(zoom_card)
-                    .child(capture_card)
-                    .child(emulation_card)
                     .child(privacy_card),
             )
     }
@@ -621,6 +430,7 @@ impl Render for BrowserPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::browser::EMULATION_PRESETS;
 
     #[test]
     fn search_preset_recognizes_known_templates() {

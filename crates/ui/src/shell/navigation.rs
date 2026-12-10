@@ -665,6 +665,62 @@ impl Shell {
                                         tracing::warn!(error = %err, "failed to clear browser storage");
                                     }
                                 }
+                                BrowserSettingsEvent::Import(source_id) => {
+                                    let source_id = source_id.clone();
+                                    let data_dir = this.data_dir.clone();
+                                    let page = this.browser_page.clone();
+                                    cx.spawn(async move |this, cx| {
+                                        let result = cx
+                                            .background_executor()
+                                            .spawn(async move {
+                                                let imported = crate::browser::import::import_source(
+                                                    &source_id,
+                                                )?;
+                                                let mut history =
+                                                    crate::browser::BrowserHistory::load(&data_dir);
+                                                let history_count =
+                                                    history.import_entries(imported.history.clone());
+                                                history.flush();
+                                                Ok::<_, String>((imported, history_count))
+                                            })
+                                            .await;
+                                        this.update(cx, |shell, cx| {
+                                            let status = match result {
+                                                Ok((imported, history_count)) => {
+                                                    for surface in shell.browsers.values() {
+                                                        let cookies = imported.cookies.clone();
+                                                        surface.update(cx, |surface, _| {
+                                                            surface.import_cookies(cookies);
+                                                        });
+                                                    }
+                                                    let skipped = imported.skipped_encrypted_cookies;
+                                                    let mut message = format!(
+                                                        "Imported {history_count} history entries and {} cookies.",
+                                                        imported.cookies.len()
+                                                    );
+                                                    if skipped > 0 {
+                                                        message.push_str(&format!(
+                                                            " {skipped} encrypted cookies were skipped."
+                                                        ));
+                                                    }
+                                                    message
+                                                }
+                                                Err(error) => {
+                                                    tracing::warn!(%error, "browser profile import failed");
+                                                    format!("Import failed: {error}")
+                                                }
+                                            };
+                                            if let Some(page) = page {
+                                                page.update(cx, |page, cx| {
+                                                    page.set_import_status(status, cx);
+                                                });
+                                            }
+                                            cx.notify();
+                                        })
+                                        .ok();
+                                    })
+                                    .detach();
+                                }
                             }
                             cx.notify();
                         },
