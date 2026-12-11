@@ -1,14 +1,13 @@
-//! First-run onboarding: Welcome → Agents → Appearance → Permissions → Done.
+//! First-run onboarding: Welcome → Agents → Appearance → Devices → Permissions → Done.
 //!
 //! The tour mounts instead of the ready page for as long as it is alive, then
 //! persists `UiSettings::onboarding_completed` and hands the window back to the
-//! shell. Sync deliberately stays out of the flow — Komet is local-first and
-//! enables sync from Settings (the gate's "Cancel sync setup" keeps it opt-in),
-//! so the first launch never asks for an account.
+//! shell. Device pairing is optional; Komet stays local-first and never asks
+//! for an account.
 //!
 //! `KOMET_ONBOARDING=<step>` replays the tour from that step regardless of the
-//! saved flag (`welcome|agents|appearance|permissions|done`) — the demo script
-//! and styling passes use it.
+//! saved flag (`welcome|agents|appearance|devices|permissions|done`) — the demo
+//! script and styling passes use it.
 
 use gpui::{
     AnyElement, App, Context, Empty, Entity, EventEmitter, IntoElement, Render, SharedString,
@@ -21,6 +20,7 @@ use crate::appearance;
 use crate::settings::appearance::AppearancePage;
 use crate::settings::providers::ProvidersPage;
 use crate::settings::security::{SecurityDefaults, SecurityEvent, SecurityPage, level_title};
+use crate::settings::sync::SyncPage;
 use crate::settings::widgets;
 use crate::state::AppState;
 use crate::theme::Theme;
@@ -31,6 +31,7 @@ pub enum Step {
     Welcome,
     Agents,
     Appearance,
+    Devices,
     Permissions,
     Done,
 }
@@ -38,7 +39,7 @@ pub enum Step {
 impl Step {
     /// Total pages, for the progress indicator.
     pub fn total(self) -> usize {
-        5
+        6
     }
 
     /// 1-based position in the tour.
@@ -47,8 +48,9 @@ impl Step {
             Step::Welcome => 1,
             Step::Agents => 2,
             Step::Appearance => 3,
-            Step::Permissions => 4,
-            Step::Done => 5,
+            Step::Devices => 4,
+            Step::Permissions => 5,
+            Step::Done => 6,
         }
     }
 
@@ -57,7 +59,8 @@ impl Step {
         match self {
             Step::Welcome => Some(Step::Agents),
             Step::Agents => Some(Step::Appearance),
-            Step::Appearance => Some(Step::Permissions),
+            Step::Appearance => Some(Step::Devices),
+            Step::Devices => Some(Step::Permissions),
             Step::Permissions => Some(Step::Done),
             Step::Done => None,
         }
@@ -69,7 +72,8 @@ impl Step {
             Step::Welcome => None,
             Step::Agents => Some(Step::Welcome),
             Step::Appearance => Some(Step::Agents),
-            Step::Permissions => Some(Step::Appearance),
+            Step::Devices => Some(Step::Appearance),
+            Step::Permissions => Some(Step::Devices),
             Step::Done => Some(Step::Permissions),
         }
     }
@@ -80,8 +84,9 @@ impl Step {
             "welcome" | "1" => Some(Step::Welcome),
             "agents" | "2" => Some(Step::Agents),
             "appearance" | "3" => Some(Step::Appearance),
-            "permissions" | "security" | "4" => Some(Step::Permissions),
-            "done" | "5" => Some(Step::Done),
+            "devices" | "4" => Some(Step::Devices),
+            "permissions" | "security" | "5" => Some(Step::Permissions),
+            "done" | "6" => Some(Step::Done),
             _ => None,
         }
     }
@@ -124,7 +129,9 @@ pub struct Onboarding {
     /// Held for the whole tour — recreating it would kill an in-flight login
     /// poll (the browser-wait lives on this entity).
     agents_page: Option<Entity<ProvidersPage>>,
+    _agents_observe: Subscription,
     appearance_page: Option<Entity<AppearancePage>>,
+    devices_page: Option<Entity<SyncPage>>,
     permissions_page: Option<Entity<SecurityPage>>,
     _security_sub: Option<Subscription>,
     /// The sandbox level chosen during the tour, mirrored for the Done summary.
@@ -140,6 +147,7 @@ impl Onboarding {
         cx: &mut Context<Self>,
     ) -> Self {
         let agents_page = cx.new(|cx| ProvidersPage::new_embedded(state.clone(), cx));
+        let agents_observe = cx.observe(&agents_page, |_, _, cx| cx.notify());
         let sandbox = SecurityDefaults::load(&data_dir).default_sandbox;
         let step = std::env::var("KOMET_ONBOARDING")
             .ok()
@@ -150,7 +158,9 @@ impl Onboarding {
             data_dir,
             step,
             agents_page: Some(agents_page),
+            _agents_observe: agents_observe,
             appearance_page: None,
+            devices_page: None,
             permissions_page: None,
             _security_sub: None,
             sandbox,
@@ -207,7 +217,7 @@ impl Onboarding {
                 if summary.installed > 0 {
                     (
                         format!(
-                            "{} of {} agents installed — sign in to any one to continue.",
+                            "{} of {} agent CLIs installed — open one to sign in or update it.",
                             summary.installed, summary.total
                         )
                         .into(),
@@ -215,7 +225,7 @@ impl Onboarding {
                     )
                 } else {
                     (
-                        "No agent CLI found. Install one, then retry from Settings, or continue later."
+                        "No agent CLI found. Open an agent card below to check installation options, or continue later."
                             .into(),
                         false,
                     )
@@ -257,7 +267,7 @@ impl Onboarding {
                         .line_height(px(22.0))
                         .text_color(theme.text_muted)
                         .child(SharedString::from(
-                            "One window for every coding agent on this machine. Your work stays local — sync and accounts are optional and live in Settings.",
+                            "One window for every coding agent on this machine. Your work stays local; pair another device now or later in Settings.",
                         )),
                 )
                 .into_any_element(),
@@ -274,7 +284,7 @@ impl Onboarding {
                     .child(widgets::page_header(theme, "Connect your agents", None))
                     .child(widgets::page_subtitle(
                         theme,
-                        "Komet drives the agent CLIs already installed here.",
+                        "Choose an agent, check its install options, then sign in to start using it.",
                     ))
                     .child(
                         div()
@@ -304,6 +314,22 @@ impl Onboarding {
                         "Choose a theme for this device.",
                     ))
                     .child(div().mt(px(20.0)).children(self.appearance_page.clone()))
+                    .into_any_element()
+            }
+            Step::Devices => {
+                if self.devices_page.is_none() {
+                    self.devices_page =
+                        Some(cx.new(|cx| SyncPage::new_embedded(self.state.clone(), cx)));
+                }
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(widgets::page_header(theme, "Connect a VPS", None))
+                    .child(widgets::page_subtitle(
+                        theme,
+                        "Optional: run Komet on your VPS, then paste its pairing link. You can also skip this and connect it later from Settings.",
+                    ))
+                    .child(div().mt(px(20.0)).children(self.devices_page.clone()))
                     .into_any_element()
             }
             Step::Permissions => {
@@ -352,6 +378,12 @@ impl Onboarding {
                     None => "Not detected".into(),
                 };
                 let appearance = appearance::mode(cx).label().to_string();
+                let devices_label: SharedString =
+                    match self.state.read(cx).paired_envs.len() {
+                        0 => "Not configured".into(),
+                        1 => "1 paired".into(),
+                        count => format!("{count} paired").into(),
+                    };
                 div()
                     .flex()
                     .flex_col()
@@ -392,6 +424,7 @@ impl Onboarding {
                                 "Appearance",
                                 SharedString::from(appearance),
                             ))
+                            .child(summary_row(theme, "VPS", devices_label))
                             .child(summary_row(
                                 theme,
                                 "Permissions",
@@ -626,6 +659,7 @@ mod tests {
             vec![
                 Step::Agents,
                 Step::Appearance,
+                Step::Devices,
                 Step::Permissions,
                 Step::Done
             ]
@@ -646,6 +680,7 @@ mod tests {
             Step::Welcome,
             Step::Agents,
             Step::Appearance,
+            Step::Devices,
             Step::Permissions,
             Step::Done,
         ]
@@ -653,7 +688,7 @@ mod tests {
         .enumerate()
         {
             assert_eq!(step.number(), ix + 1);
-            assert_eq!(step.total(), 5);
+            assert_eq!(step.total(), 6);
         }
     }
 
@@ -661,8 +696,10 @@ mod tests {
     fn step_parses_names_and_numbers() {
         assert_eq!(Step::parse("welcome"), Some(Step::Welcome));
         assert_eq!(Step::parse(" 2 "), Some(Step::Agents));
+        assert_eq!(Step::parse("4"), Some(Step::Devices));
         assert_eq!(Step::parse("permissions"), Some(Step::Permissions));
         assert_eq!(Step::parse("security"), Some(Step::Permissions));
+        assert_eq!(Step::parse("devices"), Some(Step::Devices));
         assert_eq!(Step::parse("done"), Some(Step::Done));
         assert_eq!(Step::parse("nope"), None);
     }

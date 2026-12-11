@@ -146,6 +146,10 @@ pub(crate) fn select_ring_windows(windows: &[AgentUsageWindow]) -> Vec<&AgentUsa
     indexed.into_iter().map(|(_, w)| w).collect()
 }
 
+fn has_exposed_quota(windows: &[AgentUsageWindow]) -> bool {
+    !windows.is_empty()
+}
+
 #[derive(Default)]
 pub(super) struct SidebarUsageState {
     reports: HashMap<HarnessId, AgentUsageReport>,
@@ -307,7 +311,16 @@ impl Shell {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let harnesses = parse_ordered_ring_harnesses(&self.settings.usage_agents);
+        let harnesses: Vec<_> = parse_ordered_ring_harnesses(&self.settings.usage_agents)
+            .into_iter()
+            .filter(|harness| {
+                self.sidebar_usage
+                    .reports
+                    .get(harness)
+                    .and_then(|report| report.account.as_ref())
+                    .is_some_and(|account| has_exposed_quota(&account.usage_windows))
+            })
+            .collect();
         if harnesses.is_empty() {
             return div().into_any_element();
         }
@@ -833,6 +846,12 @@ mod tests {
         assert_eq!(picked.len(), 2);
         assert_eq!(picked[0].label, "B");
         assert_eq!(picked[1].label, "D");
+    }
+
+    #[test]
+    fn sidebar_quota_widget_requires_exposed_windows() {
+        assert!(!has_exposed_quota(&[]));
+        assert!(has_exposed_quota(&[win("Session", 0.0)]));
     }
 
     #[test]

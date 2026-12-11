@@ -2970,6 +2970,15 @@ impl Render for ProvidersPage {
             .flex()
             .flex_col()
             .gap(px(10.0))
+            .child(
+                div()
+                    .py(px(6.0))
+                    .text_size(px(12.0))
+                    .text_color(theme.text_muted.opacity(0.75))
+                    .child(SharedString::from(
+                        "Expand an agent card to check install/update options and manage sign-in.",
+                    )),
+            )
             .when_some(list_error, |el, message| {
                 el.child(
                     div().child(widgets::error_strip(&theme, message)).child(

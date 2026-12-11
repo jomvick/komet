@@ -165,6 +165,7 @@ struct RemoveDialog {
 
 pub struct SyncPage {
     state: Entity<AppState>,
+    embedded: bool,
     /// The wizard's card is up (it replaces the device list's "Add device").
     adding: bool,
     link: Entity<ComposerInput>,
@@ -196,6 +197,14 @@ impl EventEmitter<SyncEvent> for SyncPage {}
 
 impl SyncPage {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+        Self::build(state, false, cx)
+    }
+
+    pub fn new_embedded(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+        Self::build(state, true, cx)
+    }
+
+    fn build(state: Entity<AppState>, embedded: bool, cx: &mut Context<Self>) -> Self {
         let link = cx.new(|cx| ComposerInput::new("komet://pair/…", cx));
         let _link_events = cx.subscribe(&link, |this: &mut Self, _, event, cx| {
             if matches!(event, ComposerInputEvent::Submitted) && !this.busy() {
@@ -205,6 +214,7 @@ impl SyncPage {
         let observe = cx.observe(&state, |_, _, cx| cx.notify());
         Self {
             state,
+            embedded,
             adding: false,
             link,
             steps: [
@@ -654,6 +664,7 @@ impl SyncPage {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let view_id = cx.entity_id();
+        let embedded = self.embedded;
         let busy = self.busy();
         let steps = self.steps;
         let consent_needed = self
@@ -666,7 +677,21 @@ impl SyncPage {
                 .flex_col()
                 .items_start()
                 .gap(px(10.0))
-                .child(widgets::field_label(theme, "Pair a device"))
+                .child(widgets::field_label(
+                    theme,
+                    if embedded { "Connect a VPS" } else { "Pair a device" },
+                ))
+                .when(embedded, |el| {
+                    el.child(
+                        div()
+                            .text_size(px(12.0))
+                            .line_height(px(18.0))
+                            .text_color(theme.text_muted)
+                            .child(SharedString::from(
+                                "On your VPS, run `komet serve --public-url https://your-domain.com --install-service`, then paste the komet://pair link it prints below.",
+                            )),
+                    )
+                })
                 .child(
                     div()
                         .w_full()
@@ -765,14 +790,16 @@ impl SyncPage {
                                     .text_color(theme.text)
                                     .child(SharedString::from(env.label.clone())),
                             )
-                            .child(
-                                popover::btn_primary(theme, "Open workspace")
-                                    .id("open-paired-workspace")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.emit(SyncEvent::OpenWorkspace(env.id.clone()));
-                                        this.cancel_wizard(cx);
-                                    })),
-                            ),
+                            .when(!embedded, |el| {
+                                el.child(
+                                    popover::btn_primary(theme, "Open workspace")
+                                        .id("open-paired-workspace")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.emit(SyncEvent::OpenWorkspace(env.id.clone()));
+                                            this.cancel_wizard(cx);
+                                        })),
+                                )
+                            }),
                     )
                 })
                 .child(
@@ -783,7 +810,10 @@ impl SyncPage {
                         .items_center()
                         .gap(px(8.0))
                         .child(
-                            popover::btn_primary(theme, "Pair")
+                            popover::btn_primary(
+                                theme,
+                                if embedded { "Connect VPS" } else { "Pair" },
+                            )
                                 .id("pair-device-submit")
                                 .opacity(if busy { 0.5 } else { 1.0 })
                                 .when(!busy, |el| {
@@ -939,7 +969,13 @@ impl Render for SyncPage {
                             .text_size(px(12.5))
                             .text_color(theme.text_muted)
                             .child(SharedString::from(if !rows_ready {
-                                "Loading paired devices…"
+                                if self.embedded {
+                                    "Loading VPS environments…"
+                                } else {
+                                    "Loading paired devices…"
+                                }
+                            } else if self.embedded {
+                                "No VPS connected yet — add one here or skip this step."
                             } else {
                                 "No devices paired yet — pair one to work on that machine from here."
                             })),
@@ -1022,19 +1058,24 @@ impl Render for SyncPage {
 
         div()
             .id("sync-page")
-            .size_full()
-            .overflow_y_scroll()
+            .when(!self.embedded, |el| {
+                el.size_full().overflow_y_scroll()
+            })
             .child(
                 widgets::page_column()
-                    .child(widgets::page_header(
-                        theme,
-                        "Sync & devices",
-                        (!envs.is_empty()).then_some(envs.len()),
-                    ))
-                    .child(widgets::page_subtitle(
-                        theme,
-                        "This machine's sync status, plus the devices paired with a komet:// link.",
-                    ))
+                    .when(!self.embedded, |el| {
+                        el.child(widgets::page_header(
+                            theme,
+                            "Sync & devices",
+                            (!envs.is_empty()).then_some(envs.len()),
+                        ))
+                    })
+                    .when(!self.embedded, |el| {
+                        el.child(widgets::page_subtitle(
+                            theme,
+                            "This machine's sync status, plus the devices paired with a komet:// link.",
+                        ))
+                    })
                     .when_some(self.error.clone(), |el, message| {
                         el.child(
                             widgets::error_strip(theme, message)
@@ -1046,7 +1087,31 @@ impl Render for SyncPage {
                                 })),
                         )
                     })
-                    .child(local_card)
+                    .when(self.embedded, |el| {
+                        el.child(
+                            div()
+                                .mt(px(18.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .rounded(px(10.0))
+                                .border_1()
+                                .border_color(theme.border)
+                                .bg(theme.surface.opacity(0.35))
+                                .p(px(14.0))
+                                .child(widgets::field_label(theme, "Prepare your VPS"))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .line_height(px(18.0))
+                                        .text_color(theme.text_muted)
+                                        .child(SharedString::from(
+                                            "Install Komet and start its service on the server first. Keep the pairing link private: it grants access to that machine.",
+                                        )),
+                                ),
+                        )
+                    })
+                    .when(!self.embedded, |el| el.child(local_card))
                     .child(
                         div()
                             .mt(px(28.0))
@@ -1057,11 +1122,25 @@ impl Render for SyncPage {
                             .child(
                                 div()
                                     .flex_1()
-                                    .child(widgets::field_label(theme, "Paired devices")),
+                                    .child(widgets::field_label(
+                                        theme,
+                                        if self.embedded {
+                                            "VPS environments"
+                                        } else {
+                                            "Paired devices"
+                                        },
+                                    )),
                             )
                             .when(!adding, |el| {
                                 el.child(
-                                    popover::btn_primary(theme, "Add device")
+                                    popover::btn_primary(
+                                        theme,
+                                        if self.embedded {
+                                            "Add VPS"
+                                        } else {
+                                            "Add device"
+                                        },
+                                    )
                                         .id("add-device")
                                         .opacity(if engine_up { 1.0 } else { 0.5 })
                                         .when(engine_up, |el| {
@@ -1090,7 +1169,8 @@ impl Render for SyncPage {
                                 )),
                         )
                     })
-                    .child(
+                    .when(!self.embedded, |el| {
+                        el.child(
                         div()
                             .mt(px(20.0))
                             .text_size(px(11.5))
@@ -1099,7 +1179,8 @@ impl Render for SyncPage {
                                 "A pairing link is a secret: it carries the token that grants shell \
                                  access on that machine. Keep it out of chat and screenshots.",
                             )),
-                    ),
+                    )
+                    }),
             )
             .when_some(dialog, |el, dialog| el.child(dialog))
     }

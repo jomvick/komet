@@ -298,14 +298,11 @@ pub fn traits_customized(
 /// the first Down lands on row 0.
 const NO_ACTIVE_ROW: usize = usize::MAX;
 
-/// Width of the fused model popover's list column (t3 ModelPickerContent
-/// `max-w-90` — 360px), and of the traits pane appended when the highlighted
-/// model has reasoning levels or options.
+/// Width of the model list popover (t3 ModelPickerContent `max-w-90` — 360px).
 const MODEL_POPOVER_WIDTH: f32 = 360.0;
 const TRAITS_PANE_WIDTH: f32 = 200.0;
 
-/// Whether a model has anything for the fused traits pane to show: a
-/// reasoning ladder and/or advertised options.
+/// Whether a model exposes reasoning levels or model-specific options.
 fn model_has_traits(model: &Model) -> bool {
     !model.reasoning_levels.is_empty() || !model.options.is_empty()
 }
@@ -395,6 +392,8 @@ pub struct Pickers {
     worktrees_only: bool,
     /// Highlighted row in the open list (keyboard nav).
     active: usize,
+    /// Model whose reasoning/options preview follows pointer hover.
+    hovered_model: Option<(HarnessId, String)>,
     /// Device column selection in the space popover. `None` = the canvas's
     /// effective device; picking another lists that machine's projects without
     /// re-homing the canvas or closing the popover.
@@ -404,9 +403,8 @@ pub struct Pickers {
     /// Models-list scroll — keyboard nav keeps the highlighted row in view
     /// (`scroll_to_item`; the add-space palette standard).
     model_scroll: gpui::ScrollHandle,
-    /// Traits-pane scroll inside the fused model popover (reasoning ladder +
-    /// model options can outgrow the card's fixed height).
-    traits_scroll: gpui::ScrollHandle,
+    /// Reasoning and model options can outgrow their popover's fixed height.
+    model_traits_scroll: gpui::ScrollHandle,
     /// Shared search / URL / name input, reused across popovers.
     search: Entity<ComposerInput>,
     /// One-shot mute for the next Edited event's highlight reset — armed by
@@ -572,10 +570,11 @@ impl Pickers {
             refs_space: None,
             worktrees_only: false,
             active: 0,
+            hovered_model: None,
             space_device: None,
             space_env: None,
             model_scroll: gpui::ScrollHandle::new(),
-            traits_scroll: gpui::ScrollHandle::new(),
+            model_traits_scroll: gpui::ScrollHandle::new(),
             search,
             search_reset_muted: false,
             focus: cx.focus_handle(),
@@ -884,6 +883,7 @@ impl Pickers {
         // harness list itself.
         if kind == PickerKind::HarnessModel {
             self.model_rail = ModelRail::Harness;
+            self.hovered_model = None;
         }
         // The keyboard-nav highlight starts ON the selected row — row 0
         // otherwise reads as a second active row (user report).
@@ -955,7 +955,7 @@ impl Pickers {
                 }
                 self.prefetch_models(cx);
             }
-            // Projects, devices, and context usage are already synced state — nothing to load.
+            // Projects, devices, context, and traits are already loaded state.
             PickerKind::Space | PickerKind::Device | PickerKind::ContextUsage => {}
         }
         cx.notify();
@@ -1395,8 +1395,22 @@ impl Pickers {
         self.commit_model_pick(model_id, cx);
     }
 
-    /// [`Self::pick_model`] without dismissing the popover — the fused traits
-    /// pane commits a model and a trait in one visit.
+    fn ensure_trait_target(&mut self, harness: HarnessId, model_id: &str, cx: &mut Context<Self>) {
+        let current = self.effective_harness(cx) == Some(harness)
+            && self
+                .selected_model(cx)
+                .is_some_and(|model| model.id == model_id);
+        if current {
+            return;
+        }
+        if self.effective_harness(cx) != Some(harness) {
+            self.pick_harness(harness, cx);
+        }
+        self.commit_model_pick(model_id.to_string(), cx);
+    }
+
+    /// [`Self::pick_model`] without dismissing the popover; kept for callers
+    /// that commit a model while configuring its traits.
     fn commit_model_pick(&mut self, model_id: String, cx: &mut Context<Self>) {
         let existing_chat = self.state.read(cx).selected_chat.is_some();
         if existing_chat {
@@ -1605,45 +1619,6 @@ impl Pickers {
         self.selected_model(cx)
             .map(|m| m.reasoning_levels.clone())
             .unwrap_or_default()
-    }
-
-    /// The model the fused traits pane describes: the highlighted row's
-    /// model (hover/keyboard — the pane follows the highlight), the first
-    /// visible row when the highlight is unset, or the resolved selected
-    /// model while the list is still loading/empty. Returns the harness id,
-    /// its display name (the pane header), and the model.
-    fn traits_pane_target(&self, cx: &App) -> Option<(HarnessId, SharedString, Model)> {
-        let rows = self.visible_model_rows(cx);
-        if let Some(row) = rows.get(self.active).or_else(|| rows.first()) {
-            return Some((row.harness, row.harness_name.clone(), row.model.clone()));
-        }
-        let harness = self.effective_harness(cx)?;
-        let model = self.selected_model(cx)?.clone();
-        let name = self
-            .rail_descriptors(cx)
-            .into_iter()
-            .find(|d| d.id == harness)
-            .map(|d| SharedString::from(d.name))
-            .unwrap_or_default();
-        Some((harness, name, model))
-    }
-
-    /// Commit the traits pane's model when a trait click lands on a row that
-    /// isn't the selected model — the fused picker configures model+traits in
-    /// one visit, so the popover stays open for multi-adjust. A no-op when
-    /// the pane already describes the committed pick.
-    fn ensure_trait_target(&mut self, harness: HarnessId, model_id: &str, cx: &mut Context<Self>) {
-        let current = self.effective_harness(cx) == Some(harness)
-            && self
-                .selected_model(cx)
-                .is_some_and(|m| m.id.as_str() == model_id);
-        if current {
-            return;
-        }
-        if self.effective_harness(cx) != Some(harness) {
-            self.pick_harness(harness, cx);
-        }
-        self.commit_model_pick(model_id.to_string(), cx);
     }
 
     /// The harness descriptors the picker rail offers, with the committed
@@ -2511,8 +2486,7 @@ impl Pickers {
                 let count = match self.open_kind() {
                     Some(PickerKind::Branch) => self.filtered_ref_rows(cx).len().min(MAX_REF_ROWS),
                     Some(PickerKind::Checkout) => 2,
-                    // Keyboard nav walks the MODEL list only; the traits
-                    // pane rows (reasoning ladder, model options) are
+                    // Keyboard nav walks the model list; trait controls are
                     // mouse-only.
                     Some(PickerKind::HarnessModel) => self.model_rows_len(cx),
                     Some(PickerKind::ContextUsage) => 0,
@@ -3112,7 +3086,8 @@ impl Pickers {
                                 this.ensure_models(effective, ModelsLoad::Force, cx);
                             }
                         }
-                        // Projects/devices/context load nothing; no retry surface exists.
+                        // Projects/devices/context/traits load nothing; no
+                        // retry surface exists.
                         PickerKind::Space | PickerKind::Device | PickerKind::ContextUsage => {}
                     }))
                     .child(SharedString::from("Retry")),
@@ -3329,10 +3304,7 @@ impl Pickers {
     /// tabs stay visible but disabled — the lock reads as a rule.
     /// The harness/model picker (t3code ModelPickerContent): an icons-only
     /// harness rail on the left (favorites star on top), a search box over
-    /// the model list on the right — plus the fused traits pane on the far
-    /// right when the highlighted model has reasoning levels or options
-    /// (user request: one selector for model + reasoning, the pane follows
-    /// the hover). Rows are two lines — model name over the
+    /// the model list on the right. Rows are two lines — model name over the
     /// harness icon + name (t3 `showProvider`, replacing the description) —
     /// with a ⌘N jump chip and a star toggle trailing. Searching stays scoped
     /// to the viewed harness (the rail stays up and re-scopes on a click).
@@ -3340,7 +3312,6 @@ impl Pickers {
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-        traits_target: Option<(HarnessId, SharedString, Model)>,
     ) -> AnyElement {
         const HEIGHT: f32 = 346.0; // t3 max-h-86.5
 
@@ -3388,6 +3359,18 @@ impl Pickers {
         let rows = self.visible_model_rows(cx);
         let active = self.active;
         let selected_id = self.selected_model(cx).map(|m| m.id.clone());
+        let hovered_row = self.hovered_model.as_ref().and_then(|(harness, model_id)| {
+            rows.iter().enumerate().find_map(|(ix, row)| {
+                (row.harness == *harness && row.model.id == *model_id).then(|| (ix, row.clone()))
+            })
+        });
+        let mut traits_preview = hovered_row
+            .filter(|(_, row)| model_has_traits(&row.model))
+            .map(|(ix, row)| {
+                let preview =
+                    self.render_model_traits_preview(row.harness, row.harness_name, &row.model, cx);
+                (ix, preview)
+            });
 
         // ── rail: icons only (t3 ModelPickerSidebar) — the favorites star,
         //    a divider, one brand icon per harness. The selected tab wears a
@@ -3529,6 +3512,8 @@ impl Pickers {
                     let label: SharedString = row.model.label.clone().into();
                     let harness_name = row.harness_name.clone();
                     let harness = row.harness;
+                    let hovered_model = (row.harness, row.model.id.clone());
+                    let has_traits = model_has_traits(&row.model);
                     let star_model = row.model.id.clone();
                     let mut el = div()
                         .id(("model-row", ix))
@@ -3553,9 +3538,14 @@ impl Pickers {
                         el = el.bg(crate::theme::ink(0.05));
                     }
                     el = el.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                        if *hovered && this.active != ix {
-                            this.active = ix;
-                            cx.notify();
+                        if *hovered {
+                            let next_preview = has_traits.then(|| hovered_model.clone());
+                            let changed = this.hovered_model != next_preview;
+                            this.hovered_model = next_preview;
+                            if this.active != ix || changed {
+                                this.active = ix;
+                                cx.notify();
+                            }
                         }
                     }));
                     if let Some(model_icon) = model_provider_icon(row.provider) {
@@ -3656,6 +3646,13 @@ impl Pickers {
                                 }),
                             ),
                     );
+                    if traits_preview
+                        .as_ref()
+                        .is_some_and(|(preview_ix, _)| *preview_ix == ix)
+                    {
+                        let (_, preview) = traits_preview.take().expect("preview index matched");
+                        el = attach_model_traits_preview(el, preview);
+                    }
                     if group_start {
                         div()
                             .flex()
@@ -3737,28 +3734,6 @@ impl Pickers {
                 ),
             );
 
-        // ── fused traits pane: the highlighted model's reasoning ladder and
-        //    options, in their own scrolling column beside the list.
-        let traits_pane = traits_target.map(|(harness, harness_name, model)| {
-            let scroll = self.traits_scroll.clone();
-            let body = self.render_traits_pane(harness, harness_name, &model, cx);
-            div()
-                .w(px(TRAITS_PANE_WIDTH))
-                .flex_none()
-                .self_start()
-                .border_l_1()
-                .border_color(crate::theme::hairline(0.07))
-                .child(
-                    div()
-                        .id("traits-pane-scroll")
-                        .max_h(px(HEIGHT))
-                        .overflow_y_scroll()
-                        .track_scroll(&scroll)
-                        .child(body),
-                )
-                .into_any_element()
-        });
-
         div()
             .h(px(HEIGHT))
             .flex()
@@ -3766,18 +3741,39 @@ impl Pickers {
             .items_start()
             .children(rail)
             .child(pane)
-            .children(traits_pane)
             .into_any_element()
     }
 
-    /// The fused traits pane body: `model`'s reasoning ladder plus every
+    fn render_model_traits_preview(
+        &mut self,
+        harness: HarnessId,
+        harness_name: SharedString,
+        model: &Model,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::of(cx).clone();
+        let scroll = self.model_traits_scroll.clone();
+        let content = self.render_model_traits_content(harness, harness_name, model, cx);
+        let content = div()
+            .id("model-traits-scroll")
+            .w_full()
+            .max_h(px(260.0))
+            .overflow_y_scroll()
+            .track_scroll(&scroll)
+            .child(content)
+            .into_any_element();
+        popover::popover_card(&theme)
+            .w(px(TRAITS_PANE_WIDTH + 12.0))
+            .child(content)
+            .into_any_element()
+    }
+
+    /// The separate traits popover body: `model`'s reasoning ladder plus every
     /// advertised option as headed sections of menu ROWS — label, a
     /// "Default" badge on the section's default choice, and the trailing
     /// check on the selected row. Sections split by hairline separators.
-    /// Selecting keeps the menu open for multi-adjust; a click on a
-    /// not-yet-selected model commits that model first
-    /// ([`Self::ensure_trait_target`]).
-    fn render_traits_pane(
+    /// Selecting keeps the menu open for multi-adjust.
+    fn render_model_traits_content(
         &mut self,
         harness: HarnessId,
         harness_name: SharedString,
@@ -3788,16 +3784,12 @@ impl Pickers {
         let model_id = model.id.clone();
         let model_label = SharedString::from(model.label.clone());
         let levels = model.reasoning_levels.clone();
-        // Preview the level the pane's model would run: the effective pick
-        // re-clamped to THIS model's ladder — it can differ from the
-        // committed model's while the highlight browses other rows.
+        // Clamp the effective selection to this model's available levels.
         let current = clamp_reasoning(self.effective_reasoning(cx), &levels);
         let selections = self.explicit_options(cx);
 
         let mut sections: Vec<AnyElement> = Vec::new();
-        // Header naming the model these traits belong to — the pane follows
-        // the hover, so the label is what disambiguates a mixed
-        // favorites/search list.
+        // Header names the hovered model these controls apply to.
         sections.push(
             div()
                 .flex()
@@ -3898,8 +3890,8 @@ impl Pickers {
                                         .shadow_sm(),
                                 )
                                 .children(levels.iter().enumerate().map(|(ix, level)| {
-                                    let row_model = model_id.clone();
                                     let level = *level;
+                                    let target_model = model_id.clone();
                                     div()
                                         .id(("reasoning-stop", ix))
                                         .relative()
@@ -3910,7 +3902,7 @@ impl Pickers {
                                         .justify_center()
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.ensure_trait_target(harness, &row_model, cx);
+                                            this.ensure_trait_target(harness, &target_model, cx);
                                             this.pick_reasoning(level, cx);
                                         }))
                                         .child(
@@ -3967,7 +3959,7 @@ impl Pickers {
                                 let is_active = selected_choice == choice.id;
                                 let choice_id = choice.id.clone();
                                 let option_id = option_id.clone();
-                                let row_model = model_id.clone();
+                                let target_model = model_id.clone();
                                 let is_default = choice.id == default_choice;
                                 let mut row = popover::menu_row(
                                     &theme,
@@ -3979,7 +3971,7 @@ impl Pickers {
                                     "trait-choice-{model_id}-{opt_ix}-{choice_ix}"
                                 )))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.ensure_trait_target(harness, &row_model, cx);
+                                    this.ensure_trait_target(harness, &target_model, cx);
                                     this.pick_option(
                                         option_id.clone(),
                                         choice_id.clone(),
@@ -4416,6 +4408,31 @@ fn attach_overlay_end(
     chip
 }
 
+fn attach_model_traits_preview(
+    row: gpui::Stateful<gpui::Div>,
+    content: AnyElement,
+) -> gpui::Stateful<gpui::Div> {
+    row.relative().child(
+        div()
+            .absolute()
+            .left(relative(1.0))
+            .top_0()
+            .size_0()
+            .ml(px(8.0))
+            .child(
+                gpui::deferred(
+                    gpui::anchored()
+                        .anchor(gpui::Anchor::TopLeft)
+                        .snap_to_window_with_margin(px(8.0))
+                        .child(div().occlude().child(content)),
+                )
+                .priority(2)
+                .into_any_element(),
+            )
+            .into_any_element(),
+    )
+}
+
 impl Render for Pickers {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx).clone();
@@ -4511,21 +4528,10 @@ impl Render for Pickers {
             | Some(PickerKind::Device)
             | Some(PickerKind::ContextUsage) => None,
             Some(PickerKind::HarnessModel) => {
-                // The fused traits pane widens the card only when the
-                // highlighted model actually has reasoning levels or options
-                // to show — a traits-less model keeps the compact 360px list.
-                let traits_target = self
-                    .traits_pane_target(cx)
-                    .filter(|(_, _, model)| model_has_traits(model));
-                let width = if traits_target.is_some() {
-                    MODEL_POPOVER_WIDTH + TRAITS_PANE_WIDTH
-                } else {
-                    MODEL_POPOVER_WIDTH
-                };
-                let content = self.render_harness_model_popover(window, cx, traits_target);
+                let content = self.render_harness_model_popover(window, cx);
                 Some((
                     PickerKind::HarnessModel,
-                    self.popover_frame_flush(width, content, cx),
+                    self.popover_frame_flush(MODEL_POPOVER_WIDTH, content, cx),
                 ))
             }
             // ContextUsage popover mounts on the footer's context chip.
@@ -4534,18 +4540,14 @@ impl Render for Pickers {
 
         // Left cluster: empty — the device/project pickers live in the
         // composer FOOTER row alongside checkout + ref.
-        // Right cluster: the fused model+traits chip — the composer appends
-        // attach + send after this element (komet composer-actions.tsx
-        // arrangement). The context usage ring lives in the footer.
+        // The model chip opens the list; hovering a row previews its traits.
+        // The composer appends attach + send after this element.
         let left = div()
             .flex()
             .flex_row()
             .items_center()
             .min_w_0()
             .gap(px(4.0));
-        // Model chip (brand icon + model name): the trigger for the fused
-        // model+traits popover — hovering a row previews that model's
-        // reasoning ladder and options in the side pane.
         let model_chip = self.trigger_chip(
             PickerKind::HarnessModel,
             model_label,
@@ -4561,8 +4563,6 @@ impl Render for Pickers {
             .items_center()
             .flex_none()
             .gap(px(4.0))
-            // End-anchored: the menu's right edge sits flush with the chip's
-            // right edge (user request), same as the footer's ref popover.
             .child(attach_overlay_end(
                 model_chip,
                 &mut overlay,

@@ -4,7 +4,7 @@
 #
 #   scripts/onboarding-demo.sh             # fresh tour from Welcome
 #   scripts/onboarding-demo.sh agents      # jump to a step
-#                                          # welcome|agents|appearance|permissions|done
+#                                          # welcome|agents|appearance|devices|permissions|done
 #   scripts/onboarding-demo.sh --keep      # reuse the last data dir (flag stays set)
 #
 # The data dir is printed; delete it (or re-run) to see the tour again.
@@ -16,7 +16,7 @@ KEEP=""
 for arg in "$@"; do
   case "$arg" in
     --keep) KEEP=1 ;;
-    welcome|agents|appearance|permissions|done|security) STEP="$arg" ;;
+    welcome|agents|appearance|devices|permissions|done|security) STEP="$arg" ;;
     *) echo "unknown argument: $arg" >&2; exit 2 ;;
   esac
 done

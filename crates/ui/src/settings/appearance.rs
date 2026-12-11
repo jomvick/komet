@@ -1090,8 +1090,9 @@ impl Render for AppearancePage {
                             .child(widgets::field_label(&theme, "Mode"))
                             .child(widgets::option_card_row().children(cards)),
                     )
-                    .child(
-                        div()
+                    .when(!self.embedded, |column| {
+                        column.child(
+                            div()
                             .mt(px(24.0))
                             .flex()
                             .flex_col()
@@ -1190,6 +1191,7 @@ impl Render for AppearancePage {
                                     div().mt(px(2.0)).text_size(px(12.0)).text_color(theme.danger_muted).child(error))))
                             ,
                     )
+                    })
                     .child(
                         div()
                             .mt(px(24.0))
