@@ -20,7 +20,8 @@ use komet_engine::harness_cli::HarnessCliStatus;
 use komet_engine::registry::{HarnessDescriptor, descriptor_enabled};
 use komet_proto::{
     AccountMode, AgentAccount, AgentAccountsSnapshot, AgentIdentityReport, AgentIdentityStatus,
-    AgentLoginMode, AgentLoginPoll, AgentLoginStart, AgentLoginStatus, HarnessId, SteeringMode,
+    AgentLoginMode, AgentLoginPoll, AgentLoginStart, AgentLoginStatus, AgentUsageWindow, HarnessId,
+    SteeringMode,
 };
 use komet_rpc::methods;
 
@@ -295,6 +296,78 @@ fn identity_summary(
     }
 }
 
+fn provider_is_connected(snapshot: &AgentAccountsSnapshot, harness: HarnessId) -> bool {
+    !provider_accounts(snapshot, harness).is_empty()
+        || matches!(
+            identity_report(snapshot, harness).map(|report| &report.status),
+            Some(AgentIdentityStatus::Detected { .. })
+        )
+}
+
+fn account_usage_window(account: &AgentAccount) -> Option<&AgentUsageWindow> {
+    let visible = account.usage_windows.iter().filter(|window| {
+        if account.harness != HarnessId::Antigravity {
+            return true;
+        }
+        let label = window.label.to_ascii_lowercase();
+        !label.contains("claude") && !label.contains("gpt")
+    });
+    let (percent, display_value): (Vec<_>, Vec<_>) = visible
+        .partition(|window| window.display_value.is_none() && window.used_fraction.is_finite());
+    percent
+        .into_iter()
+        .max_by(|left, right| left.used_fraction.total_cmp(&right.used_fraction))
+        .or_else(|| display_value.into_iter().next())
+}
+
+fn usage_period_label(window: &AgentUsageWindow) -> String {
+    let label = window.label.to_ascii_lowercase();
+    if label.contains("month")
+        || label.contains("mensuel")
+        || label.contains("30-day")
+        || label.contains("30 day")
+    {
+        return "Mensuelle".into();
+    }
+    if label.contains("week")
+        || label.contains("hebdo")
+        || label.contains("7-day")
+        || label.contains("7 day")
+    {
+        return "Hebdomadaire".into();
+    }
+    if label.contains("day") || label.contains("quotid") {
+        return "Quotidienne".into();
+    }
+    if let Some(seconds) = window.window_seconds {
+        if seconds >= 28 * 24 * 60 * 60 {
+            "Mensuelle".into()
+        } else if seconds >= 6 * 24 * 60 * 60 {
+            "Hebdomadaire".into()
+        } else if seconds >= 20 * 60 * 60 {
+            "Quotidienne".into()
+        } else if seconds >= 60 * 60 {
+            format!("{} h", seconds.div_ceil(60 * 60))
+        } else {
+            format!("{} min", seconds.div_ceil(60))
+        }
+    } else if window.label.trim().is_empty() {
+        "Usage".into()
+    } else {
+        window.label.clone()
+    }
+}
+
+fn account_usage_badge(account: &AgentAccount) -> Option<(String, Option<u8>)> {
+    let window = account_usage_window(account)?;
+    let period = usage_period_label(window);
+    if let Some(value) = &window.display_value {
+        return Some((format!("{value} · {period}"), None));
+    }
+    let remaining = ((1.0 - window.used_fraction.clamp(0.0, 1.0)) * 100.0).round() as u8;
+    Some((format!("{remaining} % left · {period}"), Some(remaining)))
+}
+
 /// Mono-account providers replace the active login; the button must say so
 /// before the user acts, not after the previous account is gone.
 fn add_account_label(harness: HarnessId, has_accounts: bool) -> &'static str {
@@ -470,7 +543,7 @@ pub struct ProvidersPage {
     target_device: Option<String>,
     target_generation: u64,
     device_menu: popover::Popup<()>,
-    /// One card per entry; the authoritative list of agents.
+    /// One provider row per entry; the authoritative list of agents.
     harnesses: Loadable<Vec<HarnessDescriptor>>,
     accounts: Loadable<AgentAccountsSnapshot>,
     /// The two loads run concurrently and report their own progress: a shared
@@ -500,6 +573,8 @@ pub struct ProvidersPage {
     /// current account" confirmation before the login flow starts.
     confirm_replace: Option<HarnessId>,
     code_input: Entity<ComposerInput>,
+    search_input: Entity<ComposerInput>,
+    search_query: String,
     harnesses_task: Option<Task<()>>,
     accounts_task: Option<Task<()>>,
     load_generation: u64,
@@ -513,6 +588,7 @@ pub struct ProvidersPage {
     manage_cli_task: Option<Task<()>>,
     _observe: Subscription,
     _code_events: Subscription,
+    _search_events: Subscription,
 }
 
 impl ProvidersPage {
@@ -537,6 +613,21 @@ impl ProvidersPage {
                 this.submit_code(cx);
             }
         });
+        let search_input = cx.new(|cx| {
+            let mut input =
+                ComposerInput::new("Search providers", cx).with_text_metrics(13.0, 16.0);
+            input.set_single_line(true, cx);
+            input
+        });
+        let search_events = cx.subscribe(
+            &search_input,
+            |page: &mut Self, input: Entity<ComposerInput>, event, cx| {
+                if matches!(event, ComposerInputEvent::Edited) {
+                    page.search_query = input.read(cx).text().trim().to_lowercase();
+                    cx.notify();
+                }
+            },
+        );
         let target_device = state.read(cx).harness_target_device();
         let engine_connected = state.read(cx).engine().is_some();
         let mut page = Self {
@@ -563,6 +654,8 @@ impl ProvidersPage {
             copied_login_command: None,
             confirm_replace: None,
             code_input,
+            search_input,
+            search_query: String::new(),
             harnesses_task: None,
             accounts_task: None,
             load_generation: 0,
@@ -574,6 +667,7 @@ impl ProvidersPage {
             manage_cli_task: None,
             _observe: observe,
             _code_events: code_events,
+            _search_events: search_events,
         };
         page.load_harnesses(cx);
         page.load_accounts(cx);
@@ -1132,9 +1226,10 @@ impl ProvidersPage {
         }));
     }
 
-    /// `ListAgentAccounts` (never a usage probe): the accounts shown inside
-    /// each card. A failed read keeps the last good snapshot on screen and
-    /// reports itself separately from the harness list.
+    /// `ListAgentAccounts` supplies the account rows and their cached quota
+    /// windows, probing on a cache miss so usage badges are available on first
+    /// visit. A failed read keeps the last good snapshot on screen and reports
+    /// itself separately from the harness list.
     fn load_accounts(&mut self, cx: &mut Context<Self>) {
         self.load_generation = self.load_generation.wrapping_add(1);
         let generation = self.load_generation;
@@ -1154,7 +1249,7 @@ impl ProvidersPage {
             self.accounts = Loadable::Loading;
         }
         self.accounts_loading = true;
-        let params = self.with_target(serde_json::json!({ "usageMode": "none" }), cx);
+        let params = self.with_target(serde_json::json!({ "usageMode": "cached" }), cx);
         self.accounts_task = Some(cx.spawn(async move |this, cx| {
             let result = engine
                 .client()
@@ -1210,24 +1305,24 @@ impl ProvidersPage {
     }
 
     /// Switch / Forget an account.
-    /// One card per agent, in `ListHarnesses` order. The header carries the
-    /// decision — installed, enabled, connected — and the body the accounts;
-    /// agents whose sign-in lives in their own CLI show the hand-off there.
+    /// One row per agent, in `ListHarnesses` order. The collapsed row carries
+    /// identity and connection state; the expanded details carry its controls,
+    /// accounts, and any CLI sign-in hand-off.
     fn cards(
         &self,
         descriptors: &[HarnessDescriptor],
         theme: &Theme,
         cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
+    ) -> (Vec<AnyElement>, Vec<AnyElement>) {
         use crate::settings::widgets;
         let enabled_count = descriptors
             .iter()
             .filter(|descriptor| descriptor_enabled(descriptor))
             .count();
-        descriptors
+        let rows: Vec<(bool, AnyElement)> = descriptors
             .iter()
             .enumerate()
-            .map(|(ix, descriptor)| {
+            .filter_map(|(ix, descriptor)| {
                 let harness = descriptor.id;
                 let name = harness_display_name(harness);
                 let installed = descriptor.installed;
@@ -1253,9 +1348,56 @@ impl ProvidersPage {
                     identity.map(|report| &report.status),
                     Some(AgentIdentityStatus::Error { .. })
                 );
+                let accounts_known = matches!(self.accounts, Loadable::Ready(_));
                 let (summary, summary_warning) = snapshot
                     .map(|snapshot| identity_summary(snapshot, harness, &accounts))
                     .unwrap_or_default();
+                let connected =
+                    snapshot.is_some_and(|snapshot| provider_is_connected(snapshot, harness));
+                let subtitle: SharedString = if let Some(account) = accounts.first() {
+                    account
+                        .email
+                        .as_deref()
+                        .or(account.display_name.as_deref())
+                        .unwrap_or("Connected")
+                        .into()
+                } else {
+                    match identity.map(|report| &report.status) {
+                        Some(AgentIdentityStatus::Detected { identity, .. }) => identity
+                            .clone()
+                            .unwrap_or_else(|| "Connected".to_string())
+                            .into(),
+                        Some(AgentIdentityStatus::NotConnected) => "Not connected".into(),
+                        Some(AgentIdentityStatus::NotExposed { .. }) => "Verification".into(),
+                        Some(AgentIdentityStatus::Error { .. }) => "Verification failed".into(),
+                        None if !accounts_known => {
+                            if self.accounts_error.is_some()
+                                || matches!(self.accounts, Loadable::Error(_))
+                            {
+                                "Status unavailable".into()
+                            } else {
+                                "Verification".into()
+                            }
+                        }
+                        None if !installed => "Not downloaded".into(),
+                        None if cli_login_command(harness).is_some() => "Sign in via CLI".into(),
+                        None => "Not connected".into(),
+                    }
+                };
+                let search_text = format!(
+                    "{} {} {} {} {}",
+                    descriptor.name,
+                    name,
+                    subtitle,
+                    blurb(harness),
+                    cli_name(harness)
+                )
+                .to_lowercase();
+                if !self.search_query.is_empty()
+                    && !search_text.contains(self.search_query.as_str())
+                {
+                    return None;
+                }
 
                 let mut meta: Vec<AnyElement> = vec![
                     div()
@@ -1370,17 +1512,13 @@ impl ProvidersPage {
 
                 let tile = div()
                     .flex_none()
-                    .size(px(36.0))
-                    .rounded(px(10.0))
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(crate::theme::ink(0.03))
+                    .size(px(20.0))
                     .flex()
                     .items_center()
                     .justify_center()
                     .child(
                         crate::icons::icon(icon_path)
-                            .size(px(16.0))
+                            .size(px(18.0))
                             .text_color(tint.unwrap_or(theme.text_muted)),
                     );
 
@@ -1417,10 +1555,49 @@ impl ProvidersPage {
                     );
                 }
 
+                let activation = widgets::toggle_switch(theme, enabled)
+                    .id(("provider-toggle", ix))
+                    .when(interactive, |el| {
+                        el.cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle(harness, !enabled, cx);
+                            }))
+                    });
+
                 // Body: this provider's warnings, then its accounts, then the
                 // auth entry point. A failed accounts read is never painted as
                 // "not connected" — the page-level strip explains it instead.
-                let mut body = div().flex().flex_col();
+                let mut body = div().flex().flex_col().w_full().min_w_0();
+                if show_manage_button {
+                    body = body.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .px(px(16.0))
+                            .py(px(8.0))
+                            .border_t_1()
+                            .border_color(theme.border)
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(actions),
+                    );
+                }
+                body = body.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .px(px(16.0))
+                        .py(px(8.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .text_size(px(11.5))
+                        .text_color(theme.text_muted.opacity(0.7))
+                        .children(meta),
+                );
                 if let Loadable::Ready(snapshot) = &self.accounts {
                     for warning in snapshot
                         .warnings
@@ -1430,7 +1607,6 @@ impl ProvidersPage {
                         body = body.child(widgets::warning_strip(theme, warning.message.clone()));
                     }
                 }
-                let accounts_known = matches!(self.accounts, Loadable::Ready(_));
                 if accounts_known && accounts.is_empty() && !identity_error {
                     let copy = if cli_login_command(harness).is_some() {
                         format!("{name} sign-in is managed by its own CLI.")
@@ -1553,72 +1729,86 @@ impl ProvidersPage {
                     );
                 }
 
-                widgets::section_card(theme)
-                    .id(("provider-card", ix))
-                    .mt(px(0.0))
-                    .child(
-                        div()
-                            .id(("provider-card-header", ix))
-                            .px(px(20.0))
-                            .py(px(14.0))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(14.0))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(crate::theme::ink(0.03)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                toggle_expanded(&mut this.expanded, harness);
-                                if is_expanded(&this.expanded, harness) {
-                                    this.load_card_cli_status(harness, cx);
-                                }
-                                cx.notify();
-                            }))
-                            .child(tile)
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(8.0))
-                                            .child(div().flex_1().min_w_0().child(
-                                                widgets::row_title(theme, descriptor.name.clone()),
-                                            ))
-                                            .child(actions),
-                                    )
-                                    .child(widgets::meta_line(theme, meta)),
-                            )
-                            .child(
-                                widgets::toggle_switch(theme, enabled)
-                                    .id(("provider-toggle", ix))
-                                    .when(interactive, |el| {
-                                        el.cursor_pointer().on_click(cx.listener(
-                                            move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.toggle(harness, !enabled, cx);
-                                            },
-                                        ))
-                                    }),
-                            )
-                            .child(
-                                crate::icons::icon(crate::icons::SORT_VERTICAL)
+                Some((
+                    connected,
+                    div()
+                        .id(("provider-card", ix))
+                        .w_full()
+                        .min_w_0()
+                        .rounded(px(10.0))
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.card_glass_bg())
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .id(("provider-card-header", ix))
+                                .w_full()
+                                .px(px(16.0))
+                                .py(px(11.0))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(16.0))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(crate::theme::ink(0.025)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    toggle_expanded(&mut this.expanded, harness);
+                                    if is_expanded(&this.expanded, harness) {
+                                        this.load_card_cli_status(harness, cx);
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(tile)
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .text_size(px(14.5))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme.text)
+                                                .child(SharedString::from(name)),
+                                        )
+                                        .child(
+                                            div()
+                                                .mt(px(3.0))
+                                                .text_size(px(12.5))
+                                                .text_color(theme.text_muted.opacity(0.8))
+                                                .child(subtitle),
+                                        ),
+                                )
+                                .child(activation)
+                                .child(
+                                    crate::icons::icon(if is_expanded(&self.expanded, harness) {
+                                        crate::icons::ALT_ARROW_DOWN
+                                    } else {
+                                        crate::icons::ALT_ARROW_RIGHT
+                                    })
                                     .flex_none()
-                                    .size(px(14.0))
+                                    .size(px(16.0))
                                     .text_color(theme.text_muted.opacity(0.6)),
-                            ),
-                    )
-                    .when(is_expanded(&self.expanded, harness), |card| {
-                        card.child(body)
-                    })
-                    .into_any_element()
+                                ),
+                        )
+                        .when(is_expanded(&self.expanded, harness), |row| row.child(body))
+                        .into_any_element(),
+                ))
             })
-            .collect()
+            .collect();
+        let mut connected_rows = Vec::new();
+        let mut other_rows = Vec::new();
+        for (connected, row) in rows {
+            let group = if connected {
+                &mut connected_rows
+            } else {
+                &mut other_rows
+            };
+            group.push(row);
+        }
+        (connected_rows, other_rows)
     }
 
     fn account_action(
@@ -2135,6 +2325,25 @@ impl ProvidersPage {
             })
             .when_some(account.plan_label.clone(), |el, plan| {
                 el.child(widgets::badge(theme, plan))
+            })
+            .when_some(account_usage_badge(account), |el, (label, remaining)| {
+                let color = match remaining {
+                    Some(percent) if percent <= 10 => theme.danger,
+                    Some(percent) if percent <= 30 => theme.warning,
+                    Some(_) => theme.success_muted,
+                    None => theme.text_muted,
+                };
+                el.child(
+                    div()
+                        .flex_none()
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded_full()
+                        .bg(color.opacity(0.12))
+                        .text_size(px(10.5))
+                        .text_color(color)
+                        .child(SharedString::from(label)),
+                )
             });
 
         // Actions only on INACTIVE accounts (komet `{!account.active && …}`):
@@ -2190,7 +2399,7 @@ impl ProvidersPage {
 
         div()
             .px(px(20.0))
-            .py(px(14.0))
+            .py(px(8.0))
             .when(!first, |el| el.border_t_1().border_color(theme.border))
             .flex()
             .flex_row()
@@ -2629,6 +2838,7 @@ impl ProvidersPage {
         // Driven by the load flags, not the `Loadable` states: a reload keeps
         // the previous cards on screen, so `Loading` no longer means in flight.
         let refreshing = self.harnesses_loading || self.accounts_loading;
+        let has_query = !self.search_query.is_empty();
         div()
             .flex()
             .flex_row()
@@ -2666,6 +2876,50 @@ impl ProvidersPage {
                     .child(SharedString::from("Refresh")),
             )
             .child(self.render_device_switcher(theme, cx))
+            .child(
+                div()
+                    .w(px(190.0))
+                    .h(px(30.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(crate::theme::ink(0.04))
+                    .px(px(10.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        crate::icons::icon(crate::icons::SEARCH)
+                            .size(px(14.0))
+                            .text_color(theme.text_muted.opacity(0.75)),
+                    )
+                    .child(div().flex_1().min_w_0().child(self.search_input.clone()))
+                    .when(has_query, |el| {
+                        el.child(
+                            div()
+                                .id("providers-search-clear")
+                                .size(px(18.0))
+                                .rounded(px(4.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|style| style.bg(crate::theme::ink(0.08)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.search_input.update(cx, |input, cx| {
+                                        input.set_text("", cx);
+                                    });
+                                }))
+                                .child(
+                                    crate::icons::icon(crate::icons::CLOSE)
+                                        .size(px(11.0))
+                                        .text_color(theme.text_muted),
+                                ),
+                        )
+                    }),
+            )
             .into_any_element()
     }
 }
@@ -2690,11 +2944,32 @@ impl Render for ProvidersPage {
             Loadable::Ready(list) => visible_harnesses(list),
             _ => placeholder_descriptors(),
         };
-        let cards = self.cards(&descriptors, &theme, cx);
+        let (connected_rows, other_rows) = self.cards(&descriptors, &theme, cx);
+        let has_connected = !connected_rows.is_empty();
+        let has_other = !other_rows.is_empty();
+        let no_results = !has_connected && !has_other;
+        let connected_group = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .children(connected_rows)
+            .into_any_element();
+        let other_group = div()
+            .mt(px(22.0))
+            .child(
+                div()
+                    .mb(px(10.0))
+                    .text_size(px(14.5))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme.text)
+                    .child(SharedString::from("Other providers")),
+            )
+            .child(div().flex().flex_col().gap(px(8.0)).children(other_rows))
+            .into_any_element();
         let body: AnyElement = div()
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(10.0))
             .when_some(list_error, |el, message| {
                 el.child(
                     div().child(widgets::error_strip(&theme, message)).child(
@@ -2707,7 +2982,26 @@ impl Render for ProvidersPage {
                     ),
                 )
             })
-            .children(cards)
+            .when(has_connected, |el| el.child(connected_group))
+            .when(!has_connected && has_other, |el| {
+                el.child(
+                    div()
+                        .py(px(8.0))
+                        .text_size(px(12.5))
+                        .text_color(theme.text_muted)
+                        .child(SharedString::from("No connected providers")),
+                )
+            })
+            .when(has_other, |el| el.child(other_group))
+            .when(no_results, |el| {
+                el.child(
+                    div()
+                        .py(px(16.0))
+                        .text_size(px(13.0))
+                        .text_color(theme.text_muted)
+                        .child(SharedString::from("No providers found")),
+                )
+            })
             .into_any_element();
 
         if self.embedded {
@@ -2739,6 +3033,14 @@ impl Render for ProvidersPage {
                             })),
                     )
                 })
+                .child(
+                    div()
+                        .mb(px(10.0))
+                        .text_size(px(14.5))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.text)
+                        .child(SharedString::from("Connected")),
+                )
                 .child(body)
                 .when_some(dialog, |el, dialog| el.child(dialog))
                 .when_some(update_dialog, |el, dialog| el.child(dialog))
@@ -2750,10 +3052,10 @@ impl Render for ProvidersPage {
             .size_full()
             .overflow_y_scroll()
             .w_full()
-            .max_w(px(768.0))
+            .max_w(px(1120.0))
             .mx_auto()
-            .px(px(24.0))
-            .pt(px(32.0))
+            .px(px(16.0))
+            .pt(px(16.0))
             .pb(px(64.0))
             .flex()
             .flex_col()
@@ -2763,17 +3065,16 @@ impl Render for ProvidersPage {
                     .flex_row()
                     .items_center()
                     .gap(px(10.0))
-                    .child(widgets::page_header(&theme, "Providers", None))
+                    .child(
+                        div()
+                            .text_size(px(16.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.text)
+                            .child(SharedString::from("Connected")),
+                    )
                     .child(div().flex_1())
                     .child(toolbar),
             )
-            .child(widgets::page_subtitle(
-                &theme,
-                "Enable the agents the composer offers and connect their accounts. \
-                 Enablement and logins are per device — switch devices in the header. \
-                 Open a card to see its saved accounts; agents that sign in through \
-                 their own CLI show the command to run instead.",
-            ))
             .when_some(self.error.clone(), |el, message| {
                 el.child(
                     widgets::error_strip(&theme, message)
@@ -2822,6 +3123,71 @@ impl Render for ProvidersPage {
 mod tests {
     use super::*;
 
+    fn usage_window(
+        label: &str,
+        used_fraction: f32,
+        window_seconds: Option<u32>,
+    ) -> AgentUsageWindow {
+        AgentUsageWindow {
+            label: label.into(),
+            used_fraction,
+            resets_at: None,
+            display_value: None,
+            window_seconds,
+        }
+    }
+
+    fn account_with_usage(
+        harness: HarnessId,
+        usage_windows: Vec<AgentUsageWindow>,
+    ) -> AgentAccount {
+        AgentAccount {
+            id: "account-1".into(),
+            harness,
+            email: Some("user@example.com".into()),
+            plan_label: None,
+            active: true,
+            usage_windows,
+            display_name: None,
+            organization: None,
+            auth_kind: None,
+            switchable: true,
+            saved_at: None,
+        }
+    }
+
+    #[test]
+    fn usage_badge_shows_remaining_on_the_tightest_quota_window() {
+        let account = account_with_usage(
+            HarnessId::Codex,
+            vec![
+                usage_window("7-day", 0.5, None),
+                usage_window("monthly", 0.95, None),
+            ],
+        );
+
+        assert_eq!(
+            usage_period_label(&account.usage_windows[0]),
+            "Hebdomadaire"
+        );
+        assert_eq!(
+            account_usage_badge(&account),
+            Some(("5 % left · Mensuelle".into(), Some(5)))
+        );
+    }
+
+    #[test]
+    fn usage_badge_is_absent_without_reported_usage_or_for_retired_antigravity_windows() {
+        let grok = account_with_usage(HarnessId::Grok, vec![]);
+        let antigravity = account_with_usage(
+            HarnessId::Antigravity,
+            vec![usage_window("Claude model", 0.9, Some(7 * 24 * 60 * 60))],
+        );
+
+        assert_eq!(account_usage_badge(&grok), None);
+        assert_eq!(account_usage_badge(&antigravity), None);
+    }
+
     #[test]
     fn every_login_required_agent_is_a_provider_card() {
         let agents = [
@@ -2848,6 +3214,36 @@ mod tests {
             assert!(PROVIDERS.iter().any(|(provider, _, _)| *provider == agent));
         }
         assert!(!requires_login(HarnessId::Mock));
+    }
+
+    #[test]
+    fn provider_with_saved_account_is_grouped_as_connected() {
+        let account = AgentAccount {
+            id: "codex-1".into(),
+            harness: HarnessId::Codex,
+            email: Some("user@example.com".into()),
+            plan_label: None,
+            active: true,
+            usage_windows: vec![],
+            display_name: None,
+            organization: None,
+            auth_kind: None,
+            switchable: true,
+            saved_at: None,
+        };
+        let connected = AgentAccountsSnapshot {
+            accounts: vec![account],
+            warnings: vec![],
+            statuses: vec![],
+        };
+        let disconnected = AgentAccountsSnapshot {
+            accounts: vec![],
+            warnings: vec![],
+            statuses: vec![],
+        };
+
+        assert!(provider_is_connected(&connected, HarnessId::Codex));
+        assert!(!provider_is_connected(&disconnected, HarnessId::Codex));
     }
 
     #[test]

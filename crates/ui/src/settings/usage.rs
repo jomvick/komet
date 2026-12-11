@@ -11,7 +11,7 @@
 //! purpose: measured tokens are not provider billing, and a missing provider
 //! meter is "not reported", never zero.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -137,6 +137,134 @@ impl Period {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum UsageMetric {
+    #[default]
+    Cost,
+    Tokens,
+}
+
+impl UsageMetric {
+    const ALL: [Self; 2] = [Self::Cost, Self::Tokens];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Cost => "Cost",
+            Self::Tokens => "Tokens",
+        }
+    }
+
+    fn value(self, report: &AgentUsageReport, period: Period) -> Option<String> {
+        match self {
+            Self::Cost => period.cost(report).map(|cost| format!("${:.2}", cost.usd)),
+            Self::Tokens => {
+                let totals = period.totals(report);
+                Some(token_phrase(totals.input_tokens + totals.output_tokens))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Breakdown {
+    #[default]
+    Agent,
+    Day,
+    Model,
+    Project,
+}
+
+impl Breakdown {
+    const ALL: [Self; 4] = [Self::Agent, Self::Day, Self::Model, Self::Project];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Agent => "Agent",
+            Self::Day => "Day",
+            Self::Model => "Model",
+            Self::Project => "Project",
+        }
+    }
+}
+
+fn measured_tokens(totals: &UsageTotals) -> u64 {
+    totals.input_tokens + totals.output_tokens
+}
+
+fn aggregate_totals(reports: &[AgentUsageReport], period: Period) -> UsageTotals {
+    reports
+        .iter()
+        .fold(UsageTotals::default(), |mut total, report| {
+            total.add(period.totals(report));
+            total
+        })
+}
+
+fn aggregate_cost(reports: &[AgentUsageReport], period: Period) -> Option<f64> {
+    let mut found = false;
+    let total = reports.iter().fold(0.0, |total, report| {
+        if let Some(cost) = period.cost(report) {
+            found = true;
+            total + cost.usd
+        } else {
+            total
+        }
+    });
+    found.then_some(total)
+}
+
+fn aggregate_points(reports: &[AgentUsageReport], period: Period) -> Vec<UsagePoint> {
+    let mut points = BTreeMap::<i64, UsageTotals>::new();
+    for report in reports {
+        for point in period.points(report) {
+            points.entry(point.at).or_default().add(&point.totals);
+        }
+    }
+    points
+        .into_iter()
+        .map(|(at, totals)| UsagePoint { at, totals })
+        .collect()
+}
+
+fn aggregate_breakdown(
+    reports: &[AgentUsageReport],
+    period: Period,
+    by_model: bool,
+) -> Vec<(String, UsageTotals)> {
+    let mut rows = HashMap::<String, UsageTotals>::new();
+    for report in reports {
+        let detail = period.detail(report);
+        let entries = if by_model {
+            &detail.models
+        } else {
+            &detail.projects
+        };
+        for entry in entries {
+            let item_label = entry.label.clone().unwrap_or_else(|| {
+                if by_model {
+                    "Unknown model"
+                } else {
+                    "Unknown project"
+                }
+                .into()
+            });
+            let label = if by_model {
+                format!("{} · {item_label}", harness_display_name(report.harness))
+            } else {
+                item_label
+            };
+            rows.entry(label).or_default().add(&entry.totals);
+        }
+    }
+    let mut rows: Vec<_> = rows.into_iter().collect();
+    rows.sort_by(|(left_label, left), (right_label, right)| {
+        measured_tokens(right)
+            .cmp(&measured_tokens(left))
+            .then_with(|| left_label.cmp(right_label))
+    });
+    rows
+}
+
 pub enum UsageEvent {
     /// The user added or removed an agent; the shell persists the list.
     SelectionChanged(Vec<HarnessId>),
@@ -155,6 +283,8 @@ pub struct UsagePage {
     /// Period the Komet-measured block sums (M6 filter). UI-only: the report
     /// already carries 24 h / 7 d / 30 d, so switching costs no RPC.
     period: Period,
+    metric: UsageMetric,
+    breakdown: Breakdown,
     /// Quota bars glide from their last drawn value to each new sample.
     bars: HashMap<String, AnimatedBar>,
     /// Last frame this page painted — the live ticker stops once it is hidden.
@@ -220,6 +350,8 @@ impl UsagePage {
             last_load: None,
             error: None,
             period: Period::Day,
+            metric: UsageMetric::Cost,
+            breakdown: Breakdown::Agent,
             bars: HashMap::new(),
             last_render: None,
             ticker: None,
@@ -472,6 +604,76 @@ impl UsagePage {
             .into_any_element()
     }
 
+    fn metric_button(
+        &self,
+        metric: UsageMetric,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let active = self.metric == metric;
+        div()
+            .id(SharedString::from(format!(
+                "usage-metric-{}",
+                metric.label()
+            )))
+            .flex_none()
+            .px(px(10.0))
+            .py(px(6.0))
+            .rounded(px(7.0))
+            .cursor_pointer()
+            .when(active, |el| {
+                el.bg(crate::theme::ink(0.08))
+                    .text_color(theme.text)
+                    .font_weight(gpui::FontWeight::MEDIUM)
+            })
+            .when(!active, |el| {
+                el.text_color(theme.text_muted)
+                    .hover(|style| style.bg(crate::theme::ink(0.04)))
+            })
+            .text_size(px(12.0))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.metric = metric;
+                cx.notify();
+            }))
+            .child(SharedString::from(metric.label()))
+            .into_any_element()
+    }
+
+    fn breakdown_button(
+        &self,
+        breakdown: Breakdown,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let active = self.breakdown == breakdown;
+        div()
+            .id(SharedString::from(format!(
+                "usage-breakdown-{}",
+                breakdown.label()
+            )))
+            .flex_none()
+            .px(px(10.0))
+            .py(px(6.0))
+            .rounded(px(7.0))
+            .cursor_pointer()
+            .when(active, |el| {
+                el.bg(crate::theme::ink(0.08))
+                    .text_color(theme.text)
+                    .font_weight(gpui::FontWeight::MEDIUM)
+            })
+            .when(!active, |el| {
+                el.text_color(theme.text_muted)
+                    .hover(|style| style.bg(crate::theme::ink(0.04)))
+            })
+            .text_size(px(11.5))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.breakdown = breakdown;
+                cx.notify();
+            }))
+            .child(SharedString::from(breakdown.label()))
+            .into_any_element()
+    }
+
     /// The always-visible provenance/state line for an agent's usage row.
     /// Available names the real source and sample time; not-reported and
     /// retrieval-error are distinct sentences, never a silent zero.
@@ -649,6 +851,451 @@ impl UsagePage {
             );
         card = card.child(row).child(body);
         card.into_any_element()
+    }
+
+    fn overview(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let report = self.report.ready()?;
+        if report.agents.is_empty() {
+            return None;
+        }
+
+        let totals = aggregate_totals(&report.agents, self.period);
+        let cost = aggregate_cost(&report.agents, self.period);
+        let estimated_agents = report
+            .agents
+            .iter()
+            .filter(|agent| self.period.cost(agent).is_some())
+            .count();
+        let has_unpriced_models = report.agents.iter().any(|agent| {
+            self.period
+                .cost(agent)
+                .is_some_and(|cost| !cost.unpriced_models.is_empty())
+        });
+        let measured_agents = report
+            .agents
+            .iter()
+            .filter(|agent| measured_tokens(self.period.totals(agent)) > 0)
+            .count();
+        let title = match self.metric {
+            UsageMetric::Cost => "Estimated API cost",
+            UsageMetric::Tokens => "Komet-measured tokens",
+        };
+        let headline = match self.metric {
+            UsageMetric::Cost => cost
+                .map(|usd| format!("${usd:.2}"))
+                .unwrap_or_else(|| "No estimate".into()),
+            UsageMetric::Tokens => token_phrase(measured_tokens(&totals)),
+        };
+        let subline = match self.metric {
+            UsageMetric::Cost if estimated_agents > 0 => {
+                let mut text = format!("{} · API-equivalent · USD", runs_phrase(totals.runs));
+                if estimated_agents < report.agents.len() {
+                    text.push_str(&format!(
+                        " · cost unavailable for {} agent{}",
+                        report.agents.len() - estimated_agents,
+                        if report.agents.len() - estimated_agents == 1 {
+                            ""
+                        } else {
+                            "s"
+                        }
+                    ));
+                }
+                if has_unpriced_models {
+                    text.push_str(" · some models are unpriced");
+                }
+                text
+            }
+            UsageMetric::Cost => "No priced model data in this period".into(),
+            UsageMetric::Tokens => {
+                format!("{} · measured locally by Komet", runs_phrase(totals.runs))
+            }
+        };
+
+        let mut agents: Vec<_> = report.agents.iter().collect();
+        agents.sort_by(|left, right| match self.metric {
+            UsageMetric::Cost => self
+                .period
+                .cost(right)
+                .map(|cost| cost.usd)
+                .unwrap_or(-1.0)
+                .total_cmp(&self.period.cost(left).map(|cost| cost.usd).unwrap_or(-1.0)),
+            UsageMetric::Tokens => measured_tokens(self.period.totals(right))
+                .cmp(&measured_tokens(self.period.totals(left))),
+        });
+        let agent_rows = agents.into_iter().map(|agent| {
+            let (icon_path, tint) = crate::pickers::harness_brand_icon(agent.harness);
+            let label: SharedString = self
+                .metric
+                .value(agent, self.period)
+                .unwrap_or_else(|| "No estimate".into())
+                .into();
+            let detail: SharedString = format!(
+                "{} · {}",
+                agent
+                    .account
+                    .as_ref()
+                    .and_then(|account| account.email.as_deref())
+                    .unwrap_or("No account"),
+                token_phrase(measured_tokens(self.period.totals(agent))),
+            )
+            .into();
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .size(px(7.0))
+                                .rounded_full()
+                                .bg(tint.unwrap_or(theme.text_muted)),
+                        )
+                        .child(crate::icons::icon(icon_path).size(px(14.0)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.5))
+                                .text_color(theme.text)
+                                .child(SharedString::from(harness_display_name(agent.harness))),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(12.5))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.text)
+                                .child(label),
+                        ),
+                )
+                .child(
+                    div()
+                        .ml(px(29.0))
+                        .text_size(px(10.5))
+                        .text_color(theme.text_muted.opacity(0.75))
+                        .child(detail),
+                )
+        });
+
+        let points = aggregate_points(&report.agents, self.period);
+        let trend = sparkline(theme, &points);
+        let has_trend = trend.is_some();
+        let activity_text = if self.period == Period::Day {
+            "Hourly measured tokens"
+        } else {
+            "Daily measured tokens"
+        };
+        let summary = widgets::section_card(theme)
+            .mt(px(12.0))
+            .p(px(20.0))
+            .gap(px(20.0))
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_start()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(260.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_muted)
+                                    .child(SharedString::from(title)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(30.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.text)
+                                    .child(SharedString::from(headline)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_muted.opacity(0.8))
+                                    .child(SharedString::from(subline)),
+                            ),
+                    )
+                    .children(agent_rows),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(260.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(12.5))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.text)
+                                    .child(SharedString::from(activity_text)),
+                            )
+                            .child(
+                                widgets::ghost_action(theme)
+                                    .id("usage-view-by-day")
+                                    .flex_none()
+                                    .text_size(px(11.5))
+                                    .hover(|style| widgets::ghost_hover(theme, style))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.breakdown = Breakdown::Day;
+                                        cx.notify();
+                                    }))
+                                    .child(SharedString::from("View by day")),
+                            ),
+                    )
+                    .when_some(trend, |el, trend| {
+                        el.child(div().w_full().h(px(48.0)).flex().items_end().child(trend))
+                    })
+                    .when(
+                        !has_trend || points.is_empty() || measured_agents == 0,
+                        |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_muted)
+                                    .child(SharedString::from(
+                                        "No measured activity to chart yet.",
+                                    )),
+                            )
+                        },
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(theme.text_muted.opacity(0.65))
+                            .child(SharedString::from(
+                                "Provider quotas and local agent logs are shown separately below.",
+                            )),
+                    ),
+            );
+
+        let cache_rate = (totals.input_tokens > 0)
+            .then(|| percent(totals.cached_input_tokens, totals.input_tokens));
+        let mut total_tiles = vec![
+            stat_tile(
+                theme,
+                "Measured tokens",
+                token_phrase(measured_tokens(&totals)),
+            ),
+            stat_tile(
+                theme,
+                "Input outside cache",
+                token_phrase(
+                    totals
+                        .input_tokens
+                        .saturating_sub(totals.cached_input_tokens),
+                ),
+            ),
+            stat_tile(
+                theme,
+                "Cached input",
+                token_phrase(totals.cached_input_tokens),
+            ),
+            stat_tile(theme, "Output", token_phrase(totals.output_tokens)),
+            stat_tile(theme, "Reasoning", token_phrase(totals.reasoning_tokens)),
+            stat_tile(theme, "Runs", runs_phrase(totals.runs)),
+        ];
+        if let Some(rate) = cache_rate {
+            total_tiles.insert(1, stat_tile(theme, "Cache hit rate", format!("{rate}%")));
+        }
+        let totals_section = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(section_title(theme, "Totals"))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(18.0))
+                    .children(total_tiles),
+            );
+
+        let breakdown = self.render_breakdown(theme, cx, &report.agents);
+        Some(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(22.0))
+                .child(summary)
+                .child(totals_section)
+                .child(breakdown)
+                .into_any_element(),
+        )
+    }
+
+    fn render_breakdown(
+        &self,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+        reports: &[AgentUsageReport],
+    ) -> AnyElement {
+        let rows: Vec<(String, String)> = match self.breakdown {
+            Breakdown::Agent => {
+                let mut agents: Vec<_> = reports.iter().collect();
+                agents.sort_by(|left, right| match self.metric {
+                    UsageMetric::Cost => self
+                        .period
+                        .cost(right)
+                        .map(|cost| cost.usd)
+                        .unwrap_or(-1.0)
+                        .total_cmp(&self.period.cost(left).map(|cost| cost.usd).unwrap_or(-1.0)),
+                    UsageMetric::Tokens => measured_tokens(self.period.totals(right))
+                        .cmp(&measured_tokens(self.period.totals(left))),
+                });
+                agents
+                    .into_iter()
+                    .map(|agent| {
+                        let label = harness_display_name(agent.harness).to_string();
+                        let value = self
+                            .metric
+                            .value(agent, self.period)
+                            .unwrap_or_else(|| "No estimate".into());
+                        (label, value)
+                    })
+                    .collect()
+            }
+            Breakdown::Day => aggregate_points(reports, self.period)
+                .into_iter()
+                .map(|point| {
+                    let label = DateTime::from_timestamp_millis(point.at)
+                        .map(|at| at.format("%b %d · %H:%M").to_string())
+                        .unwrap_or_else(|| "Unknown date".into());
+                    (label, token_phrase(measured_tokens(&point.totals)))
+                })
+                .collect(),
+            Breakdown::Model | Breakdown::Project => {
+                let rows =
+                    aggregate_breakdown(reports, self.period, self.breakdown == Breakdown::Model);
+                rows.into_iter()
+                    .map(|(label, totals)| (label, token_phrase(measured_tokens(&totals))))
+                    .collect()
+            }
+        };
+        let mut content = div().w_full().flex().flex_col().gap(px(4.0));
+        if self.metric == UsageMetric::Cost && self.breakdown != Breakdown::Agent {
+            content = content.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(theme.text_muted.opacity(0.75))
+                    .child(SharedString::from(
+                        "Cost estimates are available by agent only; this view shows measured tokens.",
+                    )),
+            );
+        }
+        if matches!(self.breakdown, Breakdown::Model | Breakdown::Project) {
+            content = content.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(theme.text_muted.opacity(0.7))
+                    .child(SharedString::from(
+                        "Showing each agent's reported top entries; this is not a complete breakdown.",
+                    )),
+            );
+        }
+        let is_empty = rows.is_empty();
+        for (index, (label, value)) in rows.into_iter().enumerate() {
+            content = content.child(
+                div()
+                    .w_full()
+                    .px(px(4.0))
+                    .py(px(8.0))
+                    .when(index > 0, |el| el.border_t_1().border_color(theme.border))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.0))
+                            .text_color(theme.text)
+                            .child(SharedString::from(label)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(12.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.text)
+                            .child(SharedString::from(value)),
+                    ),
+            );
+        }
+        if is_empty {
+            content = content.child(
+                div()
+                    .py(px(12.0))
+                    .text_size(px(11.5))
+                    .text_color(theme.text_muted)
+                    .child(SharedString::from("No usage details for this view.")),
+            );
+        }
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(100.0))
+                            .child(section_title(theme, "Breakdown")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(2.0))
+                            .p(px(3.0))
+                            .rounded(px(9.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .children(
+                                Breakdown::ALL
+                                    .map(|breakdown| self.breakdown_button(breakdown, theme, cx)),
+                            ),
+                    ),
+            )
+            .child(content)
+            .into_any_element()
     }
 
     fn quota_row(
@@ -1007,21 +1654,56 @@ impl Render for UsagePage {
         {
             motion::pulse_lease(cx.entity_id(), window, cx);
         }
-        let mut page = widgets::page_column()
+        let mut page = div()
             .id("usage-page")
+            .w_full()
+            .max_w(px(1120.0))
+            .mx_auto()
+            .px(px(20.0))
+            .pt(px(24.0))
+            .pb(px(64.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
             .child(
                 div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
-                    .gap(px(10.0))
+                    .gap(px(12.0))
                     .child(widgets::page_header(
                         &theme,
                         "Usage",
                         Some(self.selected.len()),
                     ))
                     .child(div().flex_1())
-                    .children(Period::ALL.map(|period| self.period_button(period, &theme, cx)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(2.0))
+                            .p(px(3.0))
+                            .rounded(px(9.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .children(UsageMetric::ALL.map(|metric| {
+                                self.metric_button(metric, &theme, cx)
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(2.0))
+                            .p(px(3.0))
+                            .rounded(px(9.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .children(Period::ALL.map(|period| {
+                                self.period_button(period, &theme, cx)
+                            })),
+                    )
                     .child(
                         widgets::ghost_action(&theme)
                             .id("usage-copy-csv")
@@ -1059,12 +1741,23 @@ impl Render for UsagePage {
         if self.picker_open {
             page = page.child(self.picker(&theme, cx));
         }
+        if let Some(overview) = self.overview(&theme, cx) {
+            page = page.child(overview);
+        }
         if self.selected.is_empty() {
             page = page.child(widgets::section_card(&theme).child(
                 widgets::card_row(&theme, true).child(SharedString::from(
                     "No agents selected. Use “+ Agent” to add one.",
                 )),
             ));
+        }
+        if !self.selected.is_empty() {
+            page = page.child(
+                div()
+                    .mt(px(8.0))
+                    .mb(px(2.0))
+                    .child(section_title(&theme, "Provider quotas & details")),
+            );
         }
         let working = self.state.read(cx).working_harnesses(now);
         for harness in self.selected.clone() {
@@ -1562,6 +2255,37 @@ fn percent(part: u64, whole: u64) -> u64 {
     ((part as f64 / whole as f64) * 100.0).round() as u64
 }
 
+fn section_title(theme: &Theme, title: &str) -> gpui::Div {
+    div()
+        .text_size(px(14.0))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(theme.text)
+        .child(SharedString::from(title.to_string()))
+}
+
+fn stat_tile(theme: &Theme, label: &str, value: impl Into<SharedString>) -> AnyElement {
+    div()
+        .flex_1()
+        .min_w(px(132.0))
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(theme.text_muted)
+                .child(SharedString::from(label.to_string())),
+        )
+        .child(
+            div()
+                .text_size(px(15.0))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme.text)
+                .child(value.into()),
+        )
+        .into_any_element()
+}
+
 /// CSV of the visible report: usage metadata only (no message text, prompts,
 /// credentials, or provider tokens — M6 export constraint).
 fn csv_report(report: &UsageReport, period: Period) -> String {
@@ -1792,6 +2516,113 @@ mod tests {
                 collected_at: None,
             },
         }
+    }
+
+    #[test]
+    fn overview_aggregates_measured_totals_and_only_known_cost_estimates() {
+        let usage = UsageTotals {
+            runs: 2,
+            input_tokens: 120,
+            cached_input_tokens: 40,
+            output_tokens: 30,
+            reasoning_tokens: 5,
+        };
+        let mut first = report(usage, Some("first@example.com"));
+        first.day_cost = Some(UsageCostEstimate {
+            usd: 1.25,
+            as_of: "2026-12-01".into(),
+            unpriced_models: vec![],
+        });
+        let second = report(
+            UsageTotals {
+                runs: 1,
+                input_tokens: 60,
+                cached_input_tokens: 10,
+                output_tokens: 20,
+                reasoning_tokens: 3,
+            },
+            Some("second@example.com"),
+        );
+
+        assert_eq!(
+            aggregate_totals(&[first.clone(), second.clone()], Period::Day),
+            UsageTotals {
+                runs: 3,
+                input_tokens: 180,
+                cached_input_tokens: 50,
+                output_tokens: 50,
+                reasoning_tokens: 8,
+            }
+        );
+        assert_eq!(
+            aggregate_cost(&[first.clone(), second.clone()], Period::Day),
+            Some(1.25)
+        );
+        assert_eq!(aggregate_cost(&[second], Period::Day), None);
+    }
+
+    #[test]
+    fn overview_combines_matching_time_buckets_across_agents() {
+        let mut first = report(UsageTotals::default(), None);
+        first.series.hourly = vec![UsagePoint {
+            at: 1_000,
+            totals: UsageTotals {
+                input_tokens: 10,
+                ..UsageTotals::default()
+            },
+        }];
+        let mut second = report(UsageTotals::default(), None);
+        second.series.hourly = vec![
+            UsagePoint {
+                at: 1_000,
+                totals: UsageTotals {
+                    output_tokens: 5,
+                    ..UsageTotals::default()
+                },
+            },
+            UsagePoint {
+                at: 2_000,
+                totals: UsageTotals {
+                    output_tokens: 9,
+                    ..UsageTotals::default()
+                },
+            },
+        ];
+
+        let points = aggregate_points(&[first, second], Period::Day);
+        assert_eq!(points.len(), 2);
+        assert_eq!(points[0].at, 1_000);
+        assert_eq!(measured_tokens(&points[0].totals), 15);
+        assert_eq!(measured_tokens(&points[1].totals), 9);
+    }
+
+    #[test]
+    fn model_breakdown_keeps_provider_namespaces_separate() {
+        let mut first = report(UsageTotals::default(), None);
+        first.day_detail.models.push(UsageBreakdown {
+            label: Some("shared-model".into()),
+            totals: UsageTotals {
+                input_tokens: 10,
+                ..UsageTotals::default()
+            },
+        });
+        let mut second = report(UsageTotals::default(), None);
+        second.harness = HarnessId::Codex;
+        second.day_detail.models.push(UsageBreakdown {
+            label: Some("shared-model".into()),
+            totals: UsageTotals {
+                input_tokens: 20,
+                ..UsageTotals::default()
+            },
+        });
+
+        let rows = aggregate_breakdown(&[first, second], Period::Day, true);
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .any(|(label, _)| label.starts_with("Claude Code"))
+        );
+        assert!(rows.iter().any(|(label, _)| label.starts_with("Codex")));
     }
 
     #[test]

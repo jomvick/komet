@@ -20,11 +20,12 @@
 //! already-laid-out elements to re-run their paint with the new palette.
 
 use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 use gpui::{App, Global, Subscription, Window};
 use serde::{Deserialize, Serialize};
 
-use crate::settings::{AccentColor, CustomTheme, ThemePreset, UiSettings};
+use crate::settings::{AccentColor, CustomTheme, ThemePreset, UiSettings, wallpaper};
 use crate::theme::{Appearance, Theme};
 
 /// The user's appearance preference. Persisted in `ui-settings.json`.
@@ -136,6 +137,25 @@ pub fn set_theme_preset(preset: ThemePreset, cx: &mut App) {
     cx.refresh_windows();
 }
 
+/// Apply a built-in theme as a complete selection, resetting custom accents
+/// and wallpaper settings instead of carrying them across from a saved look.
+pub fn select_theme_preset(preset: ThemePreset, cx: &mut App) -> io::Result<()> {
+    if wallpaper::effect(cx) != wallpaper::BackgroundEffect::None {
+        wallpaper::set_effect(wallpaper::BackgroundEffect::None, cx)?;
+    }
+    if wallpaper::path(cx).is_some() {
+        wallpaper::set_path(None, cx)?;
+    }
+    if wallpaper::scope(cx) != wallpaper::WallpaperScope::Window {
+        wallpaper::set_scope(wallpaper::WallpaperScope::Window, cx)?;
+    }
+
+    set_accent_color(AccentColor::default(), cx);
+    set_theme_preset(preset, cx);
+    set_active_custom(None, cx);
+    Ok(())
+}
+
 pub fn custom_themes(cx: &App) -> Vec<CustomTheme> {
     cx.try_global::<AppearanceState>()
         .map(|state| state.custom_themes.clone())
@@ -177,6 +197,95 @@ pub fn apply_custom_theme(theme: &CustomTheme, cx: &mut App) -> std::io::Result<
     set_theme_preset(theme.preset, cx);
     set_active_custom(Some(theme.name.clone()), cx);
     Ok(())
+}
+
+/// Remove a saved theme and any wallpaper copy that is no longer referenced.
+pub fn remove_custom_theme(name: &str, cx: &mut App) -> io::Result<()> {
+    let (data_dir, saved, active) = cx
+        .try_global::<AppearanceState>()
+        .and_then(|state| {
+            state
+                .custom_themes
+                .iter()
+                .find(|theme| theme.name == name)
+                .cloned()
+                .map(|saved| {
+                    (
+                        state.data_dir.clone(),
+                        saved,
+                        state.active_custom.as_deref() == Some(name),
+                    )
+                })
+        })
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "saved theme was not found"))?;
+
+    if active
+        && let (Some(saved_path), Some(live_path)) =
+            (saved.wallpaper_path.as_deref(), wallpaper::path(cx))
+        && paths_match(Path::new(saved_path), &live_path)
+    {
+        if wallpaper::effect(cx).is_ascii() {
+            wallpaper::set_effect(wallpaper::BackgroundEffect::None, cx)?;
+        }
+        wallpaper::set_path(None, cx)?;
+    }
+
+    let mut settings = UiSettings::load(&data_dir);
+    settings.custom_themes.retain(|theme| theme.name != name);
+    if active {
+        settings.active_custom_theme = None;
+    }
+    settings.save(&data_dir)?;
+
+    let wallpaper_still_used = saved.wallpaper_path.as_deref().is_some_and(|path| {
+        settings.custom_themes.iter().any(|theme| {
+            theme
+                .wallpaper_path
+                .as_deref()
+                .is_some_and(|saved| paths_match(Path::new(saved), Path::new(path)))
+        })
+    });
+    let live_wallpaper = wallpaper::path(cx);
+    let state = cx.global_mut::<AppearanceState>();
+    state.custom_themes = settings.custom_themes;
+    if active {
+        state.active_custom = None;
+    }
+
+    if let Some(path) = saved.wallpaper_path.as_deref().map(Path::new)
+        && is_managed_wallpaper(&data_dir, path)
+        && !wallpaper_still_used
+        && !live_wallpaper.is_some_and(|live| paths_match(&live, path))
+        && let Err(error) = fs::remove_file(path)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        tracing::warn!(%error, "could not remove unreferenced saved theme wallpaper");
+    }
+
+    Ok(())
+}
+
+fn is_theme_wallpaper(data_dir: &Path, path: &Path) -> bool {
+    path_is_within(&data_dir.join("themes"), path)
+}
+
+fn is_managed_wallpaper(data_dir: &Path, path: &Path) -> bool {
+    is_theme_wallpaper(data_dir, path) || path_is_within(&data_dir.join("wallpapers"), path)
+}
+
+fn path_is_within(directory: &Path, path: &Path) -> bool {
+    let directory = directory
+        .canonicalize()
+        .unwrap_or_else(|_| directory.to_path_buf());
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    path.starts_with(directory)
+}
+
+fn paths_match(left: &Path, right: &Path) -> bool {
+    match (left.canonicalize(), right.canonicalize()) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left == right,
+    }
 }
 
 pub fn accent_color(cx: &App) -> AccentColor {
@@ -420,5 +529,18 @@ mod tests {
                 "{json} should parse back"
             );
         }
+    }
+
+    #[test]
+    fn theme_wallpaper_detection_does_not_match_regular_wallpapers() {
+        let data_dir = Path::new("/komet-data");
+        assert!(is_theme_wallpaper(
+            data_dir,
+            Path::new("/komet-data/themes/sky.png")
+        ));
+        assert!(!is_theme_wallpaper(
+            data_dir,
+            Path::new("/komet-data/wallpapers/sky.png")
+        ));
     }
 }

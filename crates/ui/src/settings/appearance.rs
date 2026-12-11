@@ -35,6 +35,7 @@ pub struct AppearancePage {
     theme_name: Entity<ComposerInput>,
     _theme_name_events: Subscription,
     saving_theme: bool,
+    editing_theme: Option<String>,
     theme_error: Option<String>,
     /// Embedded mode (first-run onboarding): the controls only — the page
     /// header and subtitle belong to the host step.
@@ -83,16 +84,39 @@ impl AppearancePage {
             theme_name,
             _theme_name_events: theme_name_events,
             saving_theme: false,
+            editing_theme: None,
             theme_error: None,
             embedded: false,
         }
     }
 
     fn begin_save_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing_theme = None;
         self.saving_theme = true;
         self.theme_error = None;
         self.theme_name
             .update(cx, |input, cx| input.set_text("", cx));
+        window.focus(&self.theme_name.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn begin_edit_theme(
+        &mut self,
+        saved: CustomTheme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(error) = appearance::apply_custom_theme(&saved, cx) {
+            tracing::warn!(%error, "could not apply a saved theme for editing");
+            self.theme_error = Some(format!("Could not edit theme: {error}"));
+            cx.notify();
+            return;
+        }
+        self.editing_theme = Some(saved.name.clone());
+        self.saving_theme = true;
+        self.theme_error = None;
+        self.theme_name
+            .update(cx, |input, cx| input.set_text(saved.name, cx));
         window.focus(&self.theme_name.focus_handle(cx), cx);
         cx.notify();
     }
@@ -114,11 +138,11 @@ impl AppearancePage {
             return;
         };
         let mut settings = UiSettings::load(&data_dir);
-        if settings
-            .custom_themes
-            .iter()
-            .any(|theme| theme.name.eq_ignore_ascii_case(&name))
-        {
+        let editing_theme = self.editing_theme.clone();
+        if settings.custom_themes.iter().any(|theme| {
+            Some(theme.name.as_str()) != editing_theme.as_deref()
+                && theme.name.eq_ignore_ascii_case(&name)
+        }) {
             self.theme_error = Some(format!("A theme named “{name}” already exists."));
             cx.notify();
             return;
@@ -143,7 +167,20 @@ impl AppearancePage {
             wallpaper_path: image.map(|path| path.to_string_lossy().into_owned()),
             wallpaper_scope: wallpaper::scope(cx),
         };
-        settings.custom_themes.push(saved.clone());
+        if let Some(original_name) = editing_theme.as_deref() {
+            let Some(existing) = settings
+                .custom_themes
+                .iter_mut()
+                .find(|theme| theme.name == original_name)
+            else {
+                self.theme_error = Some("This saved theme no longer exists.".into());
+                cx.notify();
+                return;
+            };
+            *existing = saved.clone();
+        } else {
+            settings.custom_themes.push(saved.clone());
+        }
         settings.active_custom_theme = Some(name.clone());
         if let Err(error) = settings.save(&data_dir) {
             tracing::warn!(%error, "could not save the theme");
@@ -152,8 +189,9 @@ impl AppearancePage {
             return;
         }
         let state = cx.global_mut::<AppearanceState>();
-        state.custom_themes.push(saved);
+        state.custom_themes = settings.custom_themes;
         state.active_custom = Some(name);
+        self.editing_theme = None;
         self.saving_theme = false;
         self.theme_error = None;
         self.theme_name
@@ -161,44 +199,139 @@ impl AppearancePage {
         cx.notify();
     }
 
-    /// Name field + Save/Cancel for the "save this look" flow.
+    fn cancel_theme_save(&mut self, cx: &mut Context<Self>) {
+        if let Some(name) = self.editing_theme.as_deref()
+            && let Some(saved) = appearance::custom_themes(cx)
+                .into_iter()
+                .find(|theme| theme.name == name)
+            && let Err(error) = appearance::apply_custom_theme(&saved, cx)
+        {
+            tracing::warn!(%error, "could not restore the saved theme after cancelling its edit");
+            self.theme_error = Some(format!("Could not restore theme: {error}"));
+        } else {
+            self.theme_error = None;
+        }
+        self.saving_theme = false;
+        self.editing_theme = None;
+        cx.notify();
+    }
+
+    /// Name, palette and wallpaper controls for saving or editing a look.
     fn render_theme_save_row(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h(px(30.0))
-                    .px(px(8.0))
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(crate::theme::ink(0.04))
-                    .flex()
-                    .items_center()
-                    .child(self.theme_name.clone()),
-            )
-            .child(
-                crate::popover::btn_primary(theme, "Save")
+        let editing = self.editing_theme.is_some();
+        let row = div().flex().flex_col().gap(px(10.0)).child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(30.0))
+                        .px(px(8.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(crate::theme::ink(0.04))
+                        .flex()
+                        .items_center()
+                        .child(self.theme_name.clone()),
+                )
+                .child(
+                    crate::popover::btn_primary(
+                        theme,
+                        if editing { "Save changes" } else { "Save" },
+                    )
                     .id("theme-save-confirm")
                     .on_click(cx.listener(|this, _, _, cx| this.save_theme(cx))),
+                )
+                .child(
+                    widgets::ghost_action(theme)
+                        .id("theme-save-cancel")
+                        .hover(|style| widgets::ghost_hover(theme, style))
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_theme_save(cx)))
+                        .child("Cancel"),
+                ),
+        );
+        row.when(editing, |row| {
+            row.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(7.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_muted)
+                            .child(
+                                "Choose its palette and image here; adjust Accent above, then save.",
+                            ),
+                    )
+                    .child(div().flex().flex_wrap().gap(px(6.0)).children(
+                        ThemePreset::ALL.into_iter().map(|preset| {
+                            segment(
+                                theme,
+                                SharedString::from(format!(
+                                    "edit-theme-preset-{}",
+                                    preset.label().to_lowercase().replace(' ', "-")
+                                )),
+                                preset.label(),
+                                preset == appearance::theme_preset(cx),
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    appearance::set_theme_preset(preset, cx);
+                                    appearance::set_active_custom(None, cx);
+                                    this.theme_error = None;
+                                    cx.notify();
+                                },
+                            ))
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                widgets::ghost_action(theme)
+                                    .id("theme-edit-change-image")
+                                    .hover(|style| widgets::ghost_hover(theme, style))
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.open_wallpaper_picker(cx)
+                                        }),
+                                    )
+                                    .child(
+                                        icon(crate::icons::IMAGE)
+                                            .size(px(14.0))
+                                            .text_color(theme.text_muted),
+                                    )
+                                    .child("Change image"),
+                            )
+                            .when(wallpaper::path(cx).is_some(), |row| {
+                                row.child(
+                                    widgets::ghost_action(theme)
+                                        .id("theme-edit-remove-image")
+                                        .hover(|style| widgets::ghost_hover(theme, style))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.remove_wallpaper(cx);
+                                            this.theme_error = this.wallpaper_error.clone();
+                                        }))
+                                        .child(
+                                            icon(crate::icons::TRASH_BIN_MINIMALISTIC)
+                                                .size(px(14.0))
+                                                .text_color(theme.text_muted),
+                                        )
+                                        .child("Remove image"),
+                                )
+                            }),
+                    ),
             )
-            .child(
-                widgets::ghost_action(theme)
-                    .id("theme-save-cancel")
-                    .hover(|style| widgets::ghost_hover(theme, style))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.saving_theme = false;
-                        this.theme_error = None;
-                        cx.notify();
-                    }))
-                    .child("Cancel"),
-            )
-            .into_any_element()
+        })
+        .into_any_element()
     }
 
     /// Embedded inside the onboarding's Appearance step.
@@ -616,6 +749,23 @@ fn helper(mode: AppearanceMode, system: crate::theme::Appearance) -> SharedStrin
     }
 }
 
+fn three_column_rows(mut cards: Vec<AnyElement>) -> Vec<gpui::Div> {
+    let mut rows = Vec::new();
+    while !cards.is_empty() {
+        let take = cards.len().min(3);
+        let row: Vec<AnyElement> = cards.drain(..take).collect();
+        rows.push(
+            div()
+                .flex()
+                .items_start()
+                .gap(px(16.0))
+                .children(row)
+                .children((take..3).map(|_| div().flex_1())),
+        );
+    }
+    rows
+}
+
 impl Render for AppearancePage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx).clone();
@@ -642,76 +792,165 @@ impl Render for AppearancePage {
         });
 
         let active_custom = appearance::active_custom(cx);
-        let mut theme_cards: Vec<AnyElement> = ThemePreset::ALL
+        let preset_cards: Vec<AnyElement> = ThemePreset::ALL
             .into_iter()
             .map(|preset| {
                 let palette = Theme::preview_for(theme.appearance, preset, current_accent);
                 widgets::option_card(
                     &theme,
                     preset.label(),
-                    preset == current_preset && active_custom.is_none(),
+                    preset == current_preset
+                        && active_custom.is_none()
+                        && self.editing_theme.is_none(),
                     miniature(&palette, Corners::All, None),
                 )
                 .id(SharedString::from(format!(
                     "theme-preset-{}",
                     preset.label().to_lowercase().replace(' ', "-")
                 )))
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    appearance::set_theme_preset(preset, cx);
-                    appearance::set_active_custom(None, cx);
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.editing_theme.is_some() {
+                        appearance::set_theme_preset(preset, cx);
+                        appearance::set_active_custom(None, cx);
+                        this.theme_error = None;
+                    } else {
+                        match appearance::select_theme_preset(preset, cx) {
+                            Ok(()) => this.theme_error = None,
+                            Err(error) => {
+                                tracing::warn!(%error, "could not select a built-in theme");
+                                this.theme_error = Some(format!("Could not select theme: {error}"));
+                            }
+                        }
+                    }
                     cx.notify();
                 }))
                 .into_any_element()
             })
             .collect();
-        theme_cards.extend(appearance::custom_themes(cx).into_iter().map(|saved| {
-            let palette = Theme::preview_for(theme.appearance, saved.preset, saved.accent_color);
-            let image = saved
-                .wallpaper_path
-                .as_deref()
-                .map(Path::new)
-                .filter(|path| path.is_file());
-            let selected = active_custom.as_deref() == Some(saved.name.as_str());
-            let label = saved.name.clone();
-            widgets::option_card(
-                &theme,
-                label.clone(),
-                selected,
-                miniature(
-                    &palette,
-                    Corners::All,
-                    image.map(|path| (path, saved.wallpaper_scope)),
-                ),
-            )
-            .id(SharedString::from(format!("theme-saved-{label}")))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.theme_error = appearance::apply_custom_theme(&saved, cx)
-                    .err()
-                    .map(|error| {
-                        tracing::warn!(%error, "could not apply a saved theme");
-                        format!("Could not apply theme: {error}")
-                    });
-                cx.notify();
-            }))
-            .into_any_element()
-        }));
-
-        // Built-in and saved themes share one three-column grid.
-        let mut preset_rows: Vec<gpui::Div> = Vec::new();
-        while !theme_cards.is_empty() {
-            let take = theme_cards.len().min(3);
-            let row: Vec<AnyElement> = theme_cards.drain(..take).collect();
-            preset_rows.push(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap(px(16.0))
-                    .children(row)
-                    // A short last row keeps the three-column widths by leaving
-                    // the missing slots empty instead of stretching its cards.
-                    .children((take..3).map(|_| div().flex_1())),
-            );
-        }
+        let preset_rows = three_column_rows(preset_cards);
+        let saved_themes = appearance::custom_themes(cx);
+        let editing_theme = self.editing_theme.clone();
+        let custom_cards: Vec<AnyElement> =
+            saved_themes
+                .into_iter()
+                .enumerate()
+                .map(|(index, saved)| {
+                    let palette =
+                        Theme::preview_for(theme.appearance, saved.preset, saved.accent_color);
+                    let image = saved
+                        .wallpaper_path
+                        .as_deref()
+                        .map(Path::new)
+                        .filter(|path| path.is_file());
+                    let selected = active_custom.as_deref() == Some(saved.name.as_str())
+                        || editing_theme.as_deref() == Some(saved.name.as_str());
+                    let label = saved.name.clone();
+                    let group: SharedString = format!("saved-theme-{index}").into();
+                    let edit_saved = saved.clone();
+                    let delete_name = saved.name.clone();
+                    let card = widgets::option_card(
+                        &theme,
+                        label.clone(),
+                        selected,
+                        miniature(
+                            &palette,
+                            Corners::All,
+                            image.map(|path| (path, saved.wallpaper_scope)),
+                        ),
+                    )
+                    .id(SharedString::from(format!("theme-saved-{label}")))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.saving_theme = false;
+                        this.editing_theme = None;
+                        this.theme_error =
+                            appearance::apply_custom_theme(&saved, cx)
+                                .err()
+                                .map(|error| {
+                                    tracing::warn!(%error, "could not apply a saved theme");
+                                    format!("Could not apply theme: {error}")
+                                });
+                        cx.notify();
+                    }));
+                    let actions = div()
+                .absolute()
+                .top(px(10.0))
+                .right(px(10.0))
+                .flex()
+                .gap(px(5.0))
+                .opacity(if selected { 1.0 } else { 0.0 })
+                .group_hover(group.clone(), |style| style.opacity(1.0))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("theme-edit-{index}")))
+                        .size(px(27.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(7.0))
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.surface_raised)
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme.surface))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.begin_edit_theme(edit_saved.clone(), window, cx);
+                        }))
+                        .child(
+                            icon(crate::icons::PEN)
+                                .size(px(14.0))
+                                .text_color(theme.text_muted),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("theme-delete-{index}")))
+                        .size(px(27.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(7.0))
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.surface_raised)
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme.danger.opacity(0.16)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            match appearance::remove_custom_theme(&delete_name, cx) {
+                                Ok(()) => {
+                                    if this.editing_theme.as_deref() == Some(delete_name.as_str()) {
+                                        this.editing_theme = None;
+                                        this.saving_theme = false;
+                                    }
+                                    this.theme_error = None;
+                                }
+                                Err(error) => {
+                                    tracing::warn!(%error, "could not delete a saved theme");
+                                    this.theme_error =
+                                        Some(format!("Could not delete theme: {error}"));
+                                }
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            icon(crate::icons::TRASH_BIN_MINIMALISTIC)
+                                .size(px(14.0))
+                                .text_color(theme.danger),
+                        ),
+                );
+                    div()
+                        .group(group)
+                        .relative()
+                        .flex_1()
+                        .min_w_0()
+                        .child(card)
+                        .child(actions)
+                        .into_any_element()
+                })
+                .collect();
+        let no_custom_themes = custom_cards.is_empty();
+        let custom_rows = three_column_rows(custom_cards);
 
         // Where the image is painted, as two miniatures of the app with the
         // chosen image already in place — the same skeleton the palette previews
@@ -957,13 +1196,27 @@ impl Render for AppearancePage {
                             .flex()
                             .flex_col()
                             .gap(px(12.0))
+                            .child(widgets::field_label(&theme, "Theme"))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_muted)
+                                    .child("Choose a built-in color palette."),
+                            )
+                            .children(preset_rows),
+                    )
+                    .child(
+                        div()
+                            .mt(px(28.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.0))
                             .child(
                                 div()
                                     .flex()
-                                    .flex_row()
                                     .items_center()
                                     .justify_between()
-                                    .child(widgets::field_label(&theme, "Theme"))
+                                    .child(widgets::field_label(&theme, "Personalize"))
                                     .child(
                                         widgets::ghost_action(&theme)
                                             .id("theme-save-as")
@@ -979,16 +1232,30 @@ impl Render for AppearancePage {
                                             .child("Save current"),
                                     ),
                             )
-                            .when(self.saving_theme, |el| {
-                                el.child(self.render_theme_save_row(&theme, cx))
-                            })
                             .child(
                                 div()
                                     .text_size(px(12.0))
                                     .text_color(theme.text_muted)
-                                    .child("Komet palettes and your saved looks, designed to work with the mode and accent above."),
+                                    .child("Your saved themes include their palette, accent, and wallpaper."),
                             )
-                            .children(preset_rows)
+                            .when(self.saving_theme, |el| {
+                                el.child(self.render_theme_save_row(&theme, cx))
+                            })
+                            .when(no_custom_themes && !self.saving_theme, |el| {
+                                el.child(
+                                    div()
+                                        .rounded(px(10.0))
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .bg(theme.surface.opacity(0.35))
+                                        .px(px(14.0))
+                                        .py(px(18.0))
+                                        .text_size(px(12.0))
+                                        .text_color(theme.text_muted)
+                                        .child("No saved themes yet. Save your current look to find it here."),
+                                )
+                            })
+                            .children(custom_rows)
                             .when_some(self.theme_error.clone(), |el, error| {
                                 el.child(
                                     div()

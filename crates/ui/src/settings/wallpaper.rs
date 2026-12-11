@@ -83,6 +83,12 @@ fn persist_path(data_dir: &Path, new: Option<&Path>) -> io::Result<Option<PathBu
             .as_deref()
             .is_none_or(|stored| !same_file(old, stored))
         && old.starts_with(wallpapers_dir(data_dir))
+        && !settings.custom_themes.iter().any(|theme| {
+            theme
+                .wallpaper_path
+                .as_deref()
+                .is_some_and(|saved| same_file(old, Path::new(saved)))
+        })
     {
         // Best-effort: a missing copy is not an error.
         let _ = std::fs::remove_file(old);
@@ -691,6 +697,28 @@ mod tests {
         assert!(
             saved.exists(),
             "removing the wallpaper must not delete a saved theme's copy"
+        );
+    }
+
+    #[test]
+    fn removing_a_legacy_theme_wallpaper_keeps_its_referenced_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = fixture(dir.path(), "legacy.png", b"legacy");
+        let live = persist_path(dir.path(), Some(&source)).unwrap().unwrap();
+        let mut settings = UiSettings::load(dir.path());
+        settings.custom_themes.push(crate::settings::CustomTheme {
+            name: "sky".into(),
+            accent_color: crate::settings::AccentColor::default(),
+            preset: crate::settings::ThemePreset::Komet,
+            wallpaper_path: Some(live.to_string_lossy().into_owned()),
+            wallpaper_scope: WallpaperScope::default(),
+        });
+        settings.save(dir.path()).unwrap();
+
+        persist_path(dir.path(), None).unwrap();
+        assert!(
+            live.exists(),
+            "clearing the active wallpaper must preserve a copy still used by a saved theme"
         );
     }
 

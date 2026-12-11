@@ -196,7 +196,7 @@ impl MemoryPage {
             facts_loading: false,
             facts_generation: 0,
             fact_filter: FactFilter::Current,
-            projects_open: true,
+            projects_open: false,
             confirm: None,
         };
         page.load(cx);
@@ -227,7 +227,7 @@ impl MemoryPage {
         self.facts_loading = false;
         self.facts_generation += 1;
         self.fact_filter = FactFilter::Current;
-        self.projects_open = true;
+        self.projects_open = false;
         self.confirm = None;
         self.load(cx);
     }
@@ -883,13 +883,27 @@ impl MemoryPage {
                             .flex()
                             .flex_col()
                             .child(widgets::row_title(theme, "Agent memory"))
-                            .child(widgets::meta_line(
-                                theme,
-                                vec![SharedString::from(
-                                    "Local activity index shared by agents on this device. On by default; turning it off stops recording and activity from the off period is never indexed later. Existing data is kept.",
-                                )
-                                .into_any_element()],
-                            )),
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .mt(px(4.0))
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_muted.opacity(0.65))
+                                    .child(
+                                        "Local activity index shared by agents on this device. Enabled by default.",
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_muted.opacity(0.65))
+                                    .child(
+                                        "Off pauses recording; that period is never indexed later. Existing data is kept.",
+                                    ),
+                            ),
                     )
                     .child(
                         widgets::toggle_switch(theme, enabled)
