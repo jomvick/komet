@@ -99,9 +99,8 @@ impl Shell {
     }
 
     /// `+` (sidebar header, or the titlebar while the sidebar is collapsed):
-    /// open the new-session canvas. A set sidebar filter re-homes the canvas
-    /// onto that project; under "All" the current pick (the last selected
-    /// project, restored from composer defaults) stands.
+    /// open the new-session canvas. A set sidebar filter takes precedence;
+    /// under "All", use the last selected project as the current pick.
     pub(super) fn open_new_session(&mut self, cx: &mut Context<Self>) {
         let target = {
             let state = self.state.read(cx);
@@ -109,6 +108,7 @@ impl Shell {
                 .space_filter
                 .clone()
                 .filter(|id| state.space_row(id).is_some())
+                .or_else(|| state.selected_space_row().map(|space| space.id.clone()))
         };
         self.open_new_session_in(target, cx);
     }

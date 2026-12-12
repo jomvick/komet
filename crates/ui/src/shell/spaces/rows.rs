@@ -346,15 +346,34 @@ impl Shell {
                         .text_color(theme.text.opacity(0.85))
                         .child(SharedString::from("Project")),
                 )
-                .when(!expanded && project_count > 0, |el| {
-                    el.child(
-                        div()
-                            .flex_none()
-                            .text_size(px(11.0))
-                            .text_color(theme.text_muted.opacity(0.5))
-                            .child(SharedString::from(project_count.to_string())),
-                    )
-                })
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(11.0))
+                        .text_color(theme.text_muted.opacity(0.5))
+                        .child(SharedString::from(project_count.to_string())),
+                )
+                .child(
+                    div()
+                        .id("sidebar-new-project")
+                        .size(px(24.0))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme.glass_hover()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_new_session(cx);
+                        }))
+                        .child(
+                            icon(icons::PLUS)
+                                .size(px(14.0))
+                                .text_color(theme.text_muted.opacity(0.8)),
+                        ),
+                )
                 .child(
                     icon(if expanded {
                         icons::ALT_ARROW_DOWN
