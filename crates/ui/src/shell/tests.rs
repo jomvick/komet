@@ -744,10 +744,7 @@ fn nav_settings_sections_are_distinct_entries() {
 
 #[test]
 fn settings_sections_have_general_first() {
-    #[cfg(feature = "voice")]
     assert_eq!(SettingsSection::ALL.len(), 12);
-    #[cfg(not(feature = "voice"))]
-    assert_eq!(SettingsSection::ALL.len(), 11);
     assert_eq!(
         SettingsSection::ALL.first(),
         Some(&SettingsSection::General)
@@ -758,7 +755,6 @@ fn settings_sections_have_general_first() {
     assert!(SettingsSection::ALL.contains(&SettingsSection::Archived));
     assert!(SettingsSection::ALL.contains(&SettingsSection::Memory));
     assert_eq!(SettingsSection::Memory.label(), "Memory");
-    #[cfg(feature = "voice")]
     assert!(SettingsSection::ALL.contains(&SettingsSection::Voice));
     assert_eq!(SettingsSection::Archived.label(), "Archived sessions");
     assert!(SettingsSection::ALL.contains(&SettingsSection::Integrations));

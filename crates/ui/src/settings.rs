@@ -51,7 +51,6 @@ pub mod security;
 pub mod shortcuts;
 pub mod sync;
 pub mod usage;
-#[cfg(feature = "voice")]
 pub mod voice;
 pub mod wallpaper;
 pub mod widgets;
@@ -298,7 +297,6 @@ pub struct UiSettings {
     /// the foreground case).
     pub notifications_background_only: bool,
     /// Local speech recognition model selected for composer dictation.
-    #[cfg(feature = "voice")]
     #[serde(deserialize_with = "lenient_voice_model")]
     pub voice_model: crate::voice::VoiceModel,
     pub right_pane_width: f32,
@@ -468,7 +466,6 @@ impl Default for UiSettings {
             sound_enabled: true,
             notifications_enabled: true,
             notifications_background_only: true,
-            #[cfg(feature = "voice")]
             voice_model: crate::voice::VoiceModel::default(),
             right_pane_width: RIGHT_PANE_DEFAULT,
             right_pane_open: false,
@@ -499,7 +496,6 @@ impl Default for UiSettings {
     }
 }
 
-#[cfg(feature = "voice")]
 fn lenient_voice_model<'de, D>(deserializer: D) -> Result<crate::voice::VoiceModel, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -869,7 +865,6 @@ mod tests {
             terminal_open: true,
             terminal_font_size: 15.0,
             terminal_scrollback_lines: 5_000,
-            #[cfg(feature = "voice")]
             voice_model: crate::voice::VoiceModel::default(),
             keymap: KeymapConfig {
                 toggle_sidebar: "mod-shift-s".into(),
@@ -1029,7 +1024,6 @@ mod tests {
         assert_eq!(loaded.background_effect, wallpaper::BackgroundEffect::None);
     }
 
-    #[cfg(feature = "voice")]
     #[test]
     fn voice_model_defaults_and_round_trips_leniently() {
         let legacy: UiSettings = serde_json::from_str(r#"{"soundEnabled": false}"#).unwrap();

@@ -9,12 +9,15 @@ use super::*;
 use crate::settings::RememberedNavigation;
 
 impl Shell {
-    /// Apply remembered/most-recent chat fallback only when no destination has
-    /// already been chosen; normal startup marks the new-session canvas chosen.
+    /// Apply remembered/most-recent chat fallback only after chats and projects
+    /// have both synced and no destination has already been chosen.
     pub(super) fn boot_select_chat(&mut self, cx: &mut Context<Self>) {
         let should_run = {
             let state = self.state.read(cx);
-            state.chats_synced && state.selected_chat.is_none() && !state.auto_selected
+            state.chats_synced
+                && state.spaces_synced
+                && state.selected_chat.is_none()
+                && !state.auto_selected
         };
         if !should_run {
             return;
@@ -123,8 +126,25 @@ impl Shell {
                 s.select_space(space, cx);
             }
             s.select_chat(None, cx);
+            s.auto_selected = true;
         });
         cx.notify();
+    }
+
+    /// Open a new project session from the Project header, preferring the
+    /// current filter/selection and then the last project used.
+    pub(super) fn open_new_project_session(&mut self, cx: &mut Context<Self>) {
+        let project = {
+            let state = self.state.read(cx);
+            self.settings
+                .space_filter
+                .iter()
+                .chain(state.selected_space.iter())
+                .chain(self.settings.last_space_id.iter())
+                .find(|id| state.space_row(id).is_some())
+                .cloned()
+        };
+        self.open_new_session_in(project, cx);
     }
 
     /// Open a new session explicitly outside every project.
@@ -133,6 +153,7 @@ impl Shell {
         self.state.update(cx, |s, cx| {
             s.select_space(None, cx);
             s.select_chat(None, cx);
+            s.auto_selected = true;
         });
         cx.notify();
     }
