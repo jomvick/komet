@@ -398,39 +398,35 @@ impl Shell {
             trigger.into_any_element()
         };
 
-        let new_project = div()
-            .id("sidebar-new-session")
-            .w_full()
-            .h(px(29.0))
+        let new_project_session = div()
+            .id("sidebar-new-project-session")
+            .aria_label("New project session")
+            .size(px(26.0))
+            .flex_none()
             .flex()
             .items_center()
-            .flex_row()
-            .gap(px(Theme::SPACE_SM))
-            .px(px(Theme::SPACE_SM))
+            .justify_center()
             .rounded(px(6.0))
             .cursor_pointer()
-            .bg(motion::hover_blend(
-                "sidebar-new-session",
-                crate::theme::wash(0.0),
-                crate::theme::wash(0.14),
-            ))
-            .on_hover(motion::hover_listener(
-                "sidebar-new-session",
-                cx.entity_id(),
-            ))
-            .on_click(cx.listener(|this, _, _, cx| this.open_new_session(cx)))
+            .hover(|style| style.bg(theme.glass_hover()))
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.open_new_project_session(cx);
+            }))
             .child(
                 icon(icons::PLUS)
-                    .size(px(14.0))
-                    .text_color(theme.text_muted.opacity(0.7)),
-            )
-            .child(
-                div()
-                    .text_size(px(13.0))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(theme.text.opacity(0.8))
-                    .child("New session"),
+                    .size(px(15.0))
+                    .text_color(theme.text_muted.opacity(0.8)),
             );
+        let trigger = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .child(trigger)
+            .child(new_project_session)
+            .into_any_element();
 
         let auto_active = matches!(self.route, Route::Automations);
         let automations_btn = div()
@@ -527,7 +523,6 @@ impl Shell {
             .px(px(Theme::SPACE_SM))
             .pt(px(8.0))
             .pb(px(4.0))
-            .child(new_project)
             .child(automations_btn)
             .child(extensions_btn)
             .child(trigger)

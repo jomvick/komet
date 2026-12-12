@@ -127,7 +127,6 @@ pub fn caret_visible(ms_since_activity: u64) -> bool {
     (ms_since_activity / CARET_BLINK_MS).is_multiple_of(2)
 }
 
-#[cfg(any(feature = "voice", test))]
 fn insert_dictation_text(text: &str, cursor: usize, recognized: &str) -> String {
     let recognized = recognized.trim();
     if recognized.is_empty() {
@@ -4280,15 +4279,10 @@ pub struct Composer {
     side: bool,
     /// Draft text per chat key ("" = new-chat canvas), surviving navigation.
     drafts: HashMap<String, String>,
-    #[cfg(feature = "voice")]
     voice_data_dir: Option<PathBuf>,
-    #[cfg(feature = "voice")]
     voice_model: crate::voice::VoiceModel,
-    #[cfg(feature = "voice")]
     voice_capture: Option<crate::voice::VoiceCapture>,
-    #[cfg(feature = "voice")]
     voice_target_key: Option<String>,
-    #[cfg(feature = "voice")]
     voice_transcribing: bool,
     /// Last user prompt sent as a full turn (steers excluded): the error
     /// chip's Réessayer action resubmits it verbatim.
@@ -4407,7 +4401,6 @@ fn next_access(level: komet_proto::SandboxLevel) -> komet_proto::SandboxLevel {
 }
 
 impl Composer {
-    #[cfg(feature = "voice")]
     pub fn configure_voice(
         &mut self,
         data_dir: PathBuf,
@@ -4467,7 +4460,6 @@ impl Composer {
         cx.notify();
     }
 
-    #[cfg(feature = "voice")]
     fn toggle_dictation(&mut self, cx: &mut Context<Self>) {
         if let Some(capture) = self.voice_capture.take() {
             self.voice_transcribing = true;
@@ -4561,7 +4553,6 @@ impl Composer {
         .detach();
     }
 
-    #[cfg(feature = "voice")]
     fn render_voice_button(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = Theme::of(cx);
         let recording = self.voice_capture.is_some();
@@ -4577,7 +4568,7 @@ impl Composer {
                 "Start local dictation"
             })
             .h(px(28.0))
-            .px(px(9.0))
+            .w(px(28.0))
             .flex_none()
             .rounded(px(7.0))
             .border_1()
@@ -4587,7 +4578,6 @@ impl Composer {
             .flex_row()
             .items_center()
             .justify_center()
-            .gap(px(6.0))
             .text_color(icon_color)
             .when(recording, |el| el.bg(theme.accent.opacity(0.14)))
             .when(!transcribing, |el| {
@@ -4603,18 +4593,7 @@ impl Composer {
                     .size(px(17.0))
                     .text_color(icon_color),
             )
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .child("Dictate"),
-            )
             .into_any_element()
-    }
-
-    #[cfg(not(feature = "voice"))]
-    fn render_voice_button(&mut self, _cx: &mut Context<Self>) -> gpui::AnyElement {
-        gpui::Empty.into_any_element()
     }
 
     /// Permission selector shared by the compact and expanded composer bars.
@@ -4879,15 +4858,10 @@ impl Composer {
             home_canvas: false,
             side: false,
             drafts: HashMap::new(),
-            #[cfg(feature = "voice")]
             voice_data_dir: None,
-            #[cfg(feature = "voice")]
             voice_model: crate::voice::VoiceModel::default(),
-            #[cfg(feature = "voice")]
             voice_capture: None,
-            #[cfg(feature = "voice")]
             voice_target_key: None,
-            #[cfg(feature = "voice")]
             voice_transcribing: false,
             last_sent: None,
             attachments: HashMap::new(),

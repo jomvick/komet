@@ -52,7 +52,6 @@ use crate::settings::security::{SecurityDefaults, SecurityEvent, SecurityPage};
 use crate::settings::shortcuts::{ShortcutsEvent, ShortcutsPage};
 use crate::settings::sync::{SyncEvent, SyncPage};
 use crate::settings::usage::{UsageEvent, UsagePage};
-#[cfg(feature = "voice")]
 use crate::settings::voice::{VoiceSettingsEvent, VoiceSettingsPage};
 use crate::settings::wallpaper;
 use crate::settings::{
@@ -356,7 +355,6 @@ pub struct Shell {
     files_settings_page: Option<Entity<FilesSettingsPage>>,
     browser_page: Option<Entity<BrowserPage>>,
     notifications_page: Option<Entity<NotificationsPage>>,
-    #[cfg(feature = "voice")]
     voice_page: Option<Entity<VoiceSettingsPage>>,
     shortcuts_page: Option<Entity<ShortcutsPage>>,
     providers_page: Option<Entity<ProvidersPage>>,
@@ -370,9 +368,7 @@ pub struct Shell {
     integrations_page: Option<Entity<IntegrationsPage>>,
     shortcuts_sub: Option<Subscription>,
     notifications_sub: Option<Subscription>,
-    #[cfg(feature = "voice")]
     voice_sub: Option<Subscription>,
-    #[cfg(feature = "voice")]
     voice_cancel: Option<tokio::sync::watch::Sender<bool>>,
     /// Settings → Browser page events (prefs persist + clear-data actions).
     browser_page_sub: Option<Subscription>,
@@ -654,7 +650,6 @@ impl Shell {
         browser_agent::start_bridge(cx);
         let data_dir = boot.data_dir.clone();
         let settings = UiSettings::load(&data_dir);
-        #[cfg(feature = "voice")]
         composer.update(cx, |composer, cx| {
             composer.configure_voice(data_dir.clone(), settings.voice_model, cx);
         });
@@ -689,7 +684,6 @@ impl Shell {
             Some("settings/notifications") => {
                 (Route::Settings(SettingsSection::Notifications), None)
             }
-            #[cfg(feature = "voice")]
             Some("settings/voice") => (Route::Settings(SettingsSection::Voice), None),
             Some("settings/browser") => (Route::Settings(SettingsSection::Browser), None),
             Some("settings/shortcuts") => (Route::Settings(SettingsSection::Shortcuts), None),
@@ -700,12 +694,9 @@ impl Shell {
                 state.update(cx, |s, _| s.auto_selected = true);
                 (Route::Chat, None)
             }
-            // Default startup opens the new-session canvas. Existing sessions
-            // remain available in the sidebar and are opened explicitly.
-            _ => {
-                state.update(cx, |s, _| s.auto_selected = true);
-                (Route::Chat, None)
-            }
+            // Default startup lets the boot navigation restore the last
+            // session, falling back to the newest visible chat when needed.
+            _ => (Route::Chat, None),
         };
         // More capture knobs of the same kind: `KOMET_OPEN_DIALOG=rename|delete`
         // opens that dialog for the first chat once chats land; `=model` pops
@@ -804,7 +795,6 @@ impl Shell {
             files_settings_page: None,
             browser_page: None,
             notifications_page: None,
-            #[cfg(feature = "voice")]
             voice_page: None,
             shortcuts_page: None,
             providers_page: None,
@@ -817,9 +807,7 @@ impl Shell {
             integrations_page: None,
             shortcuts_sub: None,
             notifications_sub: None,
-            #[cfg(feature = "voice")]
             voice_sub: None,
-            #[cfg(feature = "voice")]
             voice_cancel: None,
             browser_page_sub: None,
             automations_sub: None,

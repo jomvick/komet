@@ -49,7 +49,6 @@ pub mod terminal;
 pub mod theme;
 pub mod thinking_orbs;
 pub mod transcript;
-#[cfg(feature = "voice")]
 pub mod voice;
 
 use std::borrow::Cow;

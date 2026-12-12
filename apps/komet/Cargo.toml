@@ -9,9 +9,6 @@ publish.workspace = true
 name = "komet"
 path = "src/main.rs"
 
-[features]
-voice = ["komet-ui/voice"]
-
 [dependencies]
 komet-engine.workspace = true
 komet-proto.workspace = true

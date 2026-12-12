@@ -15,7 +15,6 @@ pub enum SettingsSection {
     /// Built-in browser settings (search engine, history, zoom, captures…).
     Browser,
     Notifications,
-    #[cfg(feature = "voice")]
     Voice,
     Shortcuts,
     Archived,
@@ -33,7 +32,6 @@ impl SettingsSection {
         SettingsSection::Appearance,
         SettingsSection::Browser,
         SettingsSection::Notifications,
-        #[cfg(feature = "voice")]
         SettingsSection::Voice,
         SettingsSection::Shortcuts,
         SettingsSection::Archived,
@@ -52,7 +50,6 @@ impl SettingsSection {
             SettingsSection::Appearance => "Appearance",
             SettingsSection::Browser => "Browser",
             SettingsSection::Notifications => "Notifications",
-            #[cfg(feature = "voice")]
             SettingsSection::Voice => "Voice",
             SettingsSection::Shortcuts => "Shortcuts",
             SettingsSection::Archived => "Archived sessions",
@@ -73,7 +70,6 @@ impl SettingsSection {
             SettingsSection::Appearance => icons::TUNING,
             SettingsSection::Browser => icons::GLOBAL,
             SettingsSection::Notifications => icons::BELL,
-            #[cfg(feature = "voice")]
             SettingsSection::Voice => icons::MICROPHONE,
             SettingsSection::Shortcuts => icons::KEYBOARD,
             SettingsSection::Archived => icons::ARCHIVE_MINIMALISTIC,
@@ -91,9 +87,8 @@ impl SettingsSection {
             SettingsSection::Appearance
             | SettingsSection::Browser
             | SettingsSection::Notifications
+            | SettingsSection::Voice
             | SettingsSection::Shortcuts => Some("App"),
-            #[cfg(feature = "voice")]
-            SettingsSection::Voice => Some("App"),
             SettingsSection::Archived | SettingsSection::Memory | SettingsSection::Sync => {
                 Some("Data")
             }
@@ -780,7 +775,6 @@ impl Shell {
                     None => Empty.into_any_element(),
                 }
             }
-            #[cfg(feature = "voice")]
             SettingsSection::Voice => {
                 if self.voice_page.is_none() {
                     let page = cx.new(|cx| {
@@ -893,7 +887,6 @@ impl Shell {
         }
     }
 
-    #[cfg(feature = "voice")]
     fn start_voice_install(&mut self, model: crate::voice::VoiceModel, cx: &mut Context<Self>) {
         if self.voice_cancel.is_some() {
             return;
@@ -970,7 +963,6 @@ impl Shell {
         .detach();
     }
 
-    #[cfg(feature = "voice")]
     fn start_voice_remove(&mut self, model: crate::voice::VoiceModel, cx: &mut Context<Self>) {
         let data_dir = self.data_dir.clone();
         let remove = Tokio::spawn(
@@ -1091,21 +1083,26 @@ impl Shell {
 impl Shell {
     /// Record the current navigation for the active device (session or new-task).
     pub(super) fn remember_current_navigation(&mut self, cx: &mut Context<Self>) {
-        let Some(device_id) = self.state.read(cx).local_device_id.clone() else {
+        let (device_id, selected_chat, project_id, ready) = {
+            let state = self.state.read(cx);
+            (
+                state.local_device_id.clone(),
+                state.selected_chat.clone(),
+                if state.no_project {
+                    None
+                } else {
+                    state.selected_space.clone()
+                },
+                state.chats_synced && state.spaces_synced,
+            )
+        };
+        let Some(device_id) = device_id.filter(|_| ready) else {
             return;
         };
-        let nav = if self.active_chat.is_empty() {
-            let state = self.state.read(cx);
-            let project_id = if state.no_project {
-                None
-            } else {
-                state.selected_space.clone()
-            };
-            RememberedNavigation::NewTask { project_id }
+        let nav = if let Some(id) = selected_chat {
+            RememberedNavigation::Session { id }
         } else {
-            RememberedNavigation::Session {
-                id: self.active_chat.clone(),
-            }
+            RememberedNavigation::NewTask { project_id }
         };
         if self.settings.last_session_by_device.get(&device_id) != Some(&nav) {
             self.settings.last_session_by_device.insert(device_id, nav);
@@ -1116,6 +1113,13 @@ impl Shell {
     /// Prune stale remembered entries (archived/deleted sessions, deleted projects)
     /// — same rule as `open_tabs` pruning against the doc.
     pub(super) fn prune_remembered_navigation(&mut self, cx: &mut Context<Self>) -> bool {
+        if {
+            let state = self.state.read(cx);
+            !state.chats_synced || !state.spaces_synced
+        } {
+            return false;
+        }
+
         let mut to_remove = Vec::new();
         for (device_id, nav) in &self.settings.last_session_by_device {
             let keep = match nav {
