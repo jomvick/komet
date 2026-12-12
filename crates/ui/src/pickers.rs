@@ -1930,19 +1930,23 @@ impl Pickers {
             .collect()
     }
 
-    /// Row index of the currently selected space (un-searched open) — within
-    /// the scoped order [`filtered_space_rows`] lists on an empty query.
-    /// [`NO_ACTIVE_ROW`] when nothing is selected (the no-project canvas must
-    /// not open with row 0 wearing a phantom highlight — user report).
+    /// Row index of the current selection in the picker: Chat is row 0 and
+    /// projects follow it. [`NO_ACTIVE_ROW`] means there is no current choice.
     fn selected_space_index(&self, cx: &App) -> usize {
-        let selected = self
-            .state
-            .read(cx)
-            .selected_space_row()
-            .map(|s| s.id.clone());
+        let (no_project, selected) = {
+            let state = self.state.read(cx);
+            (
+                state.no_project,
+                state.selected_space_row().map(|space| space.id.clone()),
+            )
+        };
+        if no_project {
+            return 0;
+        }
         selected
             .as_deref()
             .and_then(|id| self.scoped_space_rows(cx).iter().position(|s| s.id == id))
+            .map(|index| index + 1)
             .unwrap_or(NO_ACTIVE_ROW)
     }
 
@@ -1959,12 +1963,21 @@ impl Pickers {
                 .filtered_space_rows(cx)
                 .iter()
                 .position(|space| space.id == space_id)
+                .map(|index| index + 1)
                 .unwrap_or(NO_ACTIVE_ROW);
             cx.notify();
             return;
         }
         self.state
             .update(cx, |s, cx| s.select_space(Some(space_id), cx));
+        self.remember_target(cx);
+        self.close(cx);
+    }
+
+    fn pick_thread(&mut self, cx: &mut Context<Self>) {
+        self.state.update(cx, |state, cx| {
+            state.select_space(None, cx);
+        });
         self.remember_target(cx);
         self.close(cx);
     }
@@ -2169,10 +2182,8 @@ impl Pickers {
             .into_any_element()
     }
 
-    /// The project popover: search + one row per project on the picked device
-    /// (check on the current pick), then a "New project…" action row. Rows
-    /// are device-scoped, so no per-row `@ device` tag — the device chip next
-    /// door names the host.
+    /// The project popover: a project-independent Chat action, followed by
+    /// projects on the picked device and a "New project…" action row.
     /// The new-session canvas's project selector: a wide panel with the
     /// project list on the left and the machines of this workspace on the
     /// right. A machine click retargets the list; the bottom row adds on the
@@ -2180,11 +2191,13 @@ impl Pickers {
     fn render_space_popover(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::of(cx).clone();
         let rows = self.filtered_space_rows(cx);
-        let selected = self
-            .state
-            .read(cx)
-            .selected_space_row()
-            .map(|space| space.id.clone());
+        let (selected, chat_selected) = {
+            let state = self.state.read(cx);
+            (
+                state.selected_space_row().map(|space| space.id.clone()),
+                state.no_project,
+            )
+        };
         let active = self.active;
         let source_workspace = self
             .space_env
@@ -2195,7 +2208,7 @@ impl Pickers {
             .read(cx)
             .project_picker_spaces(&source_workspace)
             .is_some();
-        let list: AnyElement = if rows.is_empty() {
+        let projects: AnyElement = if rows.is_empty() {
             let empty = if !spaces_loaded {
                 "Loading projects…"
             } else if self.search.read(cx).text().is_empty() {
@@ -2225,7 +2238,7 @@ impl Pickers {
                     popover::menu_row_nav(
                         &theme,
                         is_selected,
-                        ix == active,
+                        ix + 1 == active,
                         format!("space-row-{ix}"),
                         cx.entity_id(),
                     )
@@ -2280,6 +2293,46 @@ impl Pickers {
                 }))
                 .into_any_element()
         };
+        let chat = div()
+            .flex()
+            .flex_col()
+            .child(popover::menu_heading(&theme, "Chat"))
+            .child(
+                popover::menu_row_nav(
+                    &theme,
+                    chat_selected,
+                    active == 0,
+                    "space-chat-row",
+                    cx.entity_id(),
+                )
+                .id("space-chat-row")
+                .on_click(cx.listener(|this, _, _, cx| this.pick_thread(cx)))
+                .child(
+                    crate::icons::icon(crate::icons::CHAT_ROUND_LINE)
+                        .size(px(15.0))
+                        .flex_none()
+                        .text_color(theme.text_muted),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .child(SharedString::from("Start a thread"))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_muted.opacity(0.7))
+                                .child(SharedString::from("Without a project")),
+                        ),
+                ),
+            )
+            .child(popover::menu_separator())
+            .child(popover::menu_heading(&theme, "Projects"))
+            .child(projects)
+            .into_any_element();
 
         let (selected_device, active_workspace, destination_device, home, devices) = {
             let state = self.state.read(cx);
@@ -2403,7 +2456,7 @@ impl Pickers {
                     .flex()
                     .flex_col()
                     .child(self.search_box(&theme))
-                    .child(list)
+                    .child(chat)
                     .child(popover::menu_separator())
                     .child(action),
             )
@@ -2428,10 +2481,16 @@ impl Pickers {
         {
             self.pick_ref(row, cx);
         }
-        if self.open_kind() == Some(PickerKind::Space)
-            && let Some(space) = self.filtered_space_rows(cx).into_iter().nth(self.active)
-        {
-            self.pick_space(space.id, cx);
+        if self.open_kind() == Some(PickerKind::Space) {
+            if self.active == 0 {
+                self.pick_thread(cx);
+            } else if let Some(space) = self
+                .filtered_space_rows(cx)
+                .into_iter()
+                .nth(self.active.saturating_sub(1))
+            {
+                self.pick_space(space.id, cx);
+            }
         }
         if self.open_kind() == Some(PickerKind::Device)
             && let Some(device) = self.filtered_device_rows(cx).into_iter().nth(self.active)
@@ -2490,7 +2549,7 @@ impl Pickers {
                     // mouse-only.
                     Some(PickerKind::HarnessModel) => self.model_rows_len(cx),
                     Some(PickerKind::ContextUsage) => 0,
-                    Some(PickerKind::Space) => self.filtered_space_rows(cx).len(),
+                    Some(PickerKind::Space) => self.filtered_space_rows(cx).len() + 1,
                     Some(PickerKind::Device) => self.filtered_device_rows(cx).len(),
                     None => 0,
                 };
@@ -2719,13 +2778,20 @@ impl Pickers {
             }
             _ => None,
         };
-        let project_label: SharedString = {
+        let (project_label, project_icon): (SharedString, &'static str) = {
             let state = self.state.read(cx);
-            state
-                .selected_space_row()
-                .map(|s| s.display_name().to_string())
-                .unwrap_or_else(|| "No project".to_string())
-                .into()
+            if state.no_project {
+                (SharedString::from("Chat"), crate::icons::CHAT_ROUND_LINE)
+            } else {
+                (
+                    state
+                        .selected_space_row()
+                        .map(|s| s.display_name().to_string())
+                        .unwrap_or_else(|| "No project".to_string())
+                        .into(),
+                    crate::icons::FOLDER,
+                )
+            }
         };
         let viewport = window.viewport_size();
         let panel = if overlay
@@ -2747,7 +2813,7 @@ impl Pickers {
         let project_chip = self.footer_chip(
             PickerKind::Space,
             "picker-project",
-            crate::icons::FOLDER,
+            project_icon,
             project_label,
             &theme,
             cx,

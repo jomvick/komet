@@ -1,4 +1,4 @@
-//! Sessions sidebar rendering: filter header, space menu, grouped rows, archive section.
+//! Sessions sidebar rendering: filter header, threads, project rows, archive section.
 
 use super::*;
 
@@ -7,6 +7,173 @@ use super::*;
 const MAX_VISIBLE_SESSIONS: usize = 5;
 
 impl Shell {
+    /// Project-independent sessions. This section remains visible regardless
+    /// of the selected project filter and creates sessions with no project.
+    pub(crate) fn render_threads_section(
+        &mut self,
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let now = Utc::now();
+        let (threads, selected) = {
+            let state = self.state.read(cx);
+            let threads = state
+                .overview_chats(now)
+                .into_iter()
+                .filter(|(_, chat)| chat.space_id.is_none())
+                .map(|(status, chat)| (status, chat.clone()))
+                .collect::<Vec<_>>();
+            (threads, state.selected_chat.clone())
+        };
+        let total = threads.len();
+        let expanded = self.settings.threads_expanded;
+        let show_all = self.show_all_sessions.contains("__threads__");
+        let visible = if show_all {
+            total
+        } else {
+            MAX_VISIBLE_SESSIONS
+        };
+
+        let header = div()
+            .id("threads-section-toggle")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .mt(px(4.0))
+            .mb(px(2.0))
+            .px(px(10.0))
+            .h(px(28.0))
+            .rounded(px(6.0))
+            .cursor_pointer()
+            .bg(motion::hover_blend(
+                "threads-section-toggle",
+                crate::theme::wash(0.0),
+                crate::theme::wash(0.14),
+            ))
+            .on_hover(motion::hover_listener(
+                "threads-section-toggle",
+                cx.entity_id(),
+            ))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.settings.threads_expanded = !this.settings.threads_expanded;
+                this.schedule_save(cx);
+                cx.notify();
+            }))
+            .child(
+                icon(icons::CHAT_ROUND_LINE)
+                    .size(px(14.0))
+                    .flex_none()
+                    .text_color(theme.text_muted.opacity(0.7)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(13.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme.text.opacity(0.85))
+                    .child(SharedString::from("Threads")),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(11.0))
+                    .text_color(theme.text_muted.opacity(0.5))
+                    .child(SharedString::from(total.to_string())),
+            )
+            .child(
+                div()
+                    .id("sidebar-new-thread")
+                    .size(px(24.0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.glass_hover()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.open_new_thread(cx);
+                    }))
+                    .child(
+                        icon(icons::PLUS)
+                            .size(px(14.0))
+                            .text_color(theme.text_muted.opacity(0.8)),
+                    ),
+            )
+            .child(
+                icon(if expanded {
+                    icons::ALT_ARROW_DOWN
+                } else {
+                    icons::ALT_ARROW_RIGHT
+                })
+                .size(px(12.0))
+                .flex_none()
+                .text_color(theme.text_muted.opacity(0.65)),
+            );
+
+        let mut section = div().id("sidebar-threads").flex().flex_col().child(header);
+        if expanded && total == 0 {
+            section = section.child(
+                div()
+                    .px(px(Theme::SPACE_SM + 6.0))
+                    .pb(px(Theme::SPACE_SM))
+                    .text_size(px(12.0))
+                    .text_color(theme.text_faint)
+                    .child(SharedString::from("No threads yet")),
+            );
+            return section.into_any_element();
+        }
+        if !expanded {
+            return section.into_any_element();
+        }
+
+        let mut rows = div().flex().flex_col().gap(px(2.0)).pb(px(Theme::SPACE_SM));
+        for (status, chat) in threads.into_iter().take(visible) {
+            let time_ago: SharedString =
+                format_time_ago(chat.last_message_at.unwrap_or(chat.created_at), now).into();
+            let harness = chat.config.as_ref().map(|config| config.harness);
+            rows = rows.child(
+                self.render_chat_row(
+                    chat.id.clone(),
+                    transcript::single_line(
+                        &chat.title.clone().unwrap_or_else(|| "New session".into()),
+                    )
+                    .into(),
+                    time_ago,
+                    "Thread".into(),
+                    chat.branch
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|branch| !branch.is_empty())
+                        .map(SharedString::from),
+                    harness,
+                    status,
+                    selected.as_deref() == Some(chat.id.as_str()),
+                    false,
+                    chat.pinned,
+                    theme,
+                    window,
+                    cx,
+                ),
+            );
+        }
+        if total > MAX_VISIBLE_SESSIONS {
+            rows = rows.child(self.render_show_more_sessions_row(
+                "__threads__".to_string(),
+                total - MAX_VISIBLE_SESSIONS,
+                show_all,
+                true,
+                theme,
+                cx,
+            ));
+        }
+        section.child(rows).into_any_element()
+    }
+
     /// The sidebar's Project tree header, project filter, and new-session
     /// control. Sits outside the scroll region so the filter dropdown never clips.
     pub(crate) fn render_spaces_filter(
@@ -801,7 +968,7 @@ impl Shell {
                     .into_iter()
                     .filter(|(_, chat)| match &filter {
                         Some(space_id) => chat.space_id.as_deref() == Some(space_id.as_str()),
-                        None => true,
+                        None => chat.space_id.is_some(),
                     })
                     .map(|(status, chat)| {
                         let space = state.space_for_chat(chat);
@@ -932,25 +1099,21 @@ impl Shell {
             .into_any_element()
     }
 
-    /// Builds one collapsible folder header for the "All projects" grouped
+    /// Builds one collapsible project header for the "All projects" grouped
     /// view: `[📁 icon] [Project name] ── [N] [▶/▼] [+]`.
     /// Clicking toggles `expanded_spaces` for the given space ID; the `+`
-    /// re-homes the new-session canvas on that folder without leaving the
-    /// grouped view (the project-less `~` group passes `None`, so it has no `+`).
+    /// re-homes the new-session canvas on that project without leaving the
+    /// grouped view.
     pub(crate) fn render_space_folder_header(
         &mut self,
-        folder_id: Option<String>,
+        folder_id: String,
         name: SharedString,
         session_count: usize,
         is_collapsed: bool,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        // The project-less "~" group has no folder (`None`): it collapses like
-        // a folder but cannot host a new session or toggle in settings.
-        let key = folder_id
-            .clone()
-            .unwrap_or_else(|| "__projectless__".to_string());
+        let key = folder_id.clone();
         let toggle_id = key.clone();
         let hover_key = format!("folder-header-{key}");
         let click_hover = hover_key.clone();
@@ -961,15 +1124,13 @@ impl Shell {
         let plus_key = format!("{hover_key}-plus");
         let plus_hover = plus_key.clone();
         let plus_space = folder_id.clone();
-        // Right-click on a real project opens its context menu (rename /
-        // remove) — the `~` project-less group has no space to manage.
         let menu_space = folder_id.clone();
-        let project_logo = folder_id.as_deref().and_then(|id| {
+        let project_logo = {
             self.state
                 .read(cx)
-                .space_row(id)
+                .space_row(&folder_id)
                 .and_then(|space| space.logo.clone())
-        });
+        };
         div()
             .id(SharedString::from(format!("folder-header-{key}")))
             .flex()
@@ -998,17 +1159,13 @@ impl Shell {
                 this.schedule_save(cx);
                 cx.notify();
             }))
-            .when(menu_space.is_some(), |el| {
-                el.on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
-                        if let Some(space) = &menu_space {
-                            this.space_menu.open((space.clone(), event.position));
-                            cx.notify();
-                        }
-                    }),
-                )
-            })
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                    this.space_menu.open((menu_space.clone(), event.position));
+                    cx.notify();
+                }),
+            )
             // User-selected project logo, falling back to the folder mark.
             .child(if let Some(logo) = project_logo {
                 div()
@@ -1051,44 +1208,39 @@ impl Shell {
                         .child(SharedString::from(format!("{session_count}"))),
                 )
             })
-            // New session in this folder (real folders only; the `~` group has
-            // no folder to start in). Kept extreme-right, always laid out so
-            // hovering never shifts the rows; it fades in with header hover.
-            .when(folder_id.is_some(), |el| {
-                el.child(
-                    div()
-                        .id(SharedString::from(format!("folder-new-{key}")))
-                        .size(px(24.0))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(6.0))
-                        .cursor_pointer()
-                        .bg(motion::hover_blend(
-                            &plus_hover,
-                            crate::theme::wash(0.0),
-                            crate::theme::wash(0.14),
-                        ))
-                        .on_hover(motion::hover_listener(plus_hover.clone(), cx.entity_id()))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            if let Some(space) = &plus_space {
-                                this.open_new_session_in(Some(space.clone()), cx);
-                            }
-                        }))
-                        .child(
-                            crate::icons::icon(crate::icons::PLUS)
-                                .size(px(14.0))
-                                .flex_none()
-                                .text_color(motion::hover_blend(
-                                    &hover_text,
-                                    theme.text_muted.opacity(0.0),
-                                    theme.text_muted.opacity(0.8),
-                                )),
-                        ),
-                )
-            })
+            // New session in this project. Kept extreme-right and always
+            // laid out so hovering never shifts the rows.
+            .child(
+                div()
+                    .id(SharedString::from(format!("folder-new-{key}")))
+                    .size(px(24.0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .bg(motion::hover_blend(
+                        &plus_hover,
+                        crate::theme::wash(0.0),
+                        crate::theme::wash(0.14),
+                    ))
+                    .on_hover(motion::hover_listener(plus_hover.clone(), cx.entity_id()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.open_new_session_in(Some(plus_space.clone()), cx);
+                    }))
+                    .child(
+                        crate::icons::icon(crate::icons::PLUS)
+                            .size(px(14.0))
+                            .flex_none()
+                            .text_color(motion::hover_blend(
+                                &hover_text,
+                                theme.text_muted.opacity(0.0),
+                                theme.text_muted.opacity(0.8),
+                            )),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -1127,11 +1279,9 @@ impl Shell {
         )
     }
 
-    /// "All projects" sidebar view: sessions grouped by project folder.
+    /// "All projects" sidebar view: project sessions grouped by folder.
     /// Each `Space` becomes a collapsible folder header; clicking toggles it.
     /// Projects with no sessions show a "No conversations yet" placeholder.
-    /// Project-less sessions (space_id = None) are listed flat at the bottom
-    /// under a "~" group, or omitted if none exist.
     pub(crate) fn render_grouped_rows(
         &mut self,
         theme: &Theme,
@@ -1152,7 +1302,7 @@ impl Shell {
             name: String,
             sessions: Vec<SessionEntry>,
         }
-        let (groups, projectless): (Vec<SpaceGroup>, Vec<SessionEntry>) = {
+        let groups: Vec<SpaceGroup> = {
             let state = self.state.read(cx);
             let spaces = state.spaces_sorted();
 
@@ -1202,38 +1352,7 @@ impl Shell {
                 })
                 .collect();
 
-            // Project-less sessions (space_id = None, or dangling space).
-            let mut orphan_chats: Vec<&komet_proto::Chat> = state
-                .chats
-                .iter()
-                .filter(|c| !c.archived && c.space_id.is_none())
-                .collect();
-            orphan_chats
-                .sort_by_key(|c| std::cmp::Reverse(c.last_message_at.unwrap_or(c.created_at)));
-            let orphan_chats = orphan_chats.into_iter().cloned();
-            let projectless_rows: Vec<(
-                komet_proto::ChatIndicator,
-                komet_proto::Chat,
-                String,
-                Option<String>,
-            )> = orphan_chats
-                .map(|chat| {
-                    let status = state.display_status_for(&chat, now);
-                    let mut folder = "~".to_string();
-                    if let Some(device) = state.device_name(&chat.device_id) {
-                        folder = format!("~ @ {device}");
-                    }
-                    let branch = chat
-                        .branch
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|b| !b.is_empty())
-                        .map(str::to_string);
-                    (status, chat, folder, branch)
-                })
-                .collect();
-
-            (space_groups, projectless_rows)
+            space_groups
         };
 
         let selected = self.state.read(cx).selected_chat.clone();
@@ -1243,7 +1362,6 @@ impl Shell {
             let selected_session = groups
                 .into_iter()
                 .flat_map(|group| group.sessions)
-                .chain(projectless)
                 .find(|(_, chat, _, _)| selected.as_deref() == Some(chat.id.as_str()));
             if let Some((status, chat, folder, branch)) = selected_session {
                 elements.push(self.render_grouped_session_row(
@@ -1265,7 +1383,7 @@ impl Shell {
             let is_collapsed = !self.expanded_spaces.contains(&group.id);
             let count = group.sessions.len();
             let header = self.render_space_folder_header(
-                Some(group.id.clone()),
+                group.id.clone(),
                 SharedString::from(group.name),
                 count,
                 is_collapsed,
@@ -1351,82 +1469,6 @@ impl Shell {
             }
         }
 
-        // Project-less sessions at the bottom (if any).
-        if !projectless.is_empty() {
-            let orphan_id = "__projectless__".to_string();
-            let is_collapsed = !self.expanded_spaces.contains(&orphan_id);
-            let count = projectless.len();
-            let header = self.render_space_folder_header(
-                None,
-                SharedString::from("~"),
-                count,
-                is_collapsed,
-                theme,
-                cx,
-            );
-            elements.push(header);
-            if is_collapsed {
-                if let Some((status, chat, folder, branch)) = projectless
-                    .into_iter()
-                    .find(|(_, chat, _, _)| selected.as_deref() == Some(chat.id.as_str()))
-                {
-                    elements.push(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .pb(px(4.0))
-                            .child(self.render_grouped_session_row(
-                                status,
-                                chat,
-                                folder,
-                                branch,
-                                selected.as_deref(),
-                                now,
-                                theme,
-                                window,
-                                cx,
-                            ))
-                            .into_any_element(),
-                    );
-                }
-            } else {
-                let total = projectless.len();
-                let expanded = self.show_all_sessions.contains(&orphan_id);
-                let visible = if expanded {
-                    total
-                } else {
-                    MAX_VISIBLE_SESSIONS
-                };
-                let mut rows_div = div().flex().flex_col().gap(px(2.0)).pb(px(4.0));
-                for (status, chat, folder, branch) in projectless.into_iter().take(visible) {
-                    let element = self.render_grouped_session_row(
-                        status,
-                        chat,
-                        folder,
-                        branch,
-                        selected.as_deref(),
-                        now,
-                        theme,
-                        window,
-                        cx,
-                    );
-                    rows_div = rows_div.child(element);
-                }
-                if total > MAX_VISIBLE_SESSIONS {
-                    rows_div = rows_div.child(self.render_show_more_sessions_row(
-                        orphan_id,
-                        total - MAX_VISIBLE_SESSIONS,
-                        expanded,
-                        true,
-                        theme,
-                        cx,
-                    ));
-                }
-                elements.push(rows_div.into_any_element());
-            }
-        }
-
         elements
     }
 
@@ -1436,7 +1478,7 @@ impl Shell {
     /// title, time-ago right — the time yields to Unarchive on row hover),
     /// and the tail pages behind an explicit "Show N more" row (initial 10,
     /// +25 a click). `None` when nothing is archived under the current
-    /// project filter.
+    /// project filter, with Threads kept independent of the selected project.
     pub(crate) fn render_archived_section(
         &mut self,
         theme: &Theme,
@@ -1453,7 +1495,10 @@ impl Shell {
                 .iter()
                 .filter(|c| c.archived)
                 .filter(|chat| match &filter {
-                    Some(space_id) => chat.space_id.as_deref() == Some(space_id.as_str()),
+                    Some(space_id) => {
+                        chat.space_id.as_deref() == Some(space_id.as_str())
+                            || chat.space_id.is_none()
+                    }
                     None => true,
                 })
                 .cloned()

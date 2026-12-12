@@ -6249,13 +6249,11 @@ impl Composer {
         )
     }
 
-    /// New-chat sends need a project: with none picked (empty device, or a
-    /// selection healed away) the send button dims and submit is a no-op —
-    /// project-less `~`-cwd sessions are no longer mintable from the canvas.
-    /// Existing chats carry their own project, so they always send.
+    /// New chats need either a project or an explicit project-less device
+    /// target. Existing chats already carry their host in the registry row.
     fn send_blocked(&self, cx: &App) -> bool {
         let state = self.state.read(cx);
-        state.selected_chat.is_none() && state.selected_space_row().is_none()
+        state.selected_chat.is_none() && !state.can_start_new_chat()
     }
 
     fn button_mode(&self, cx: &App) -> SendButtonMode {
@@ -6680,6 +6678,7 @@ impl Composer {
                 .or_else(|| self.state.read(cx).selected_chat_row())
                 .map(|c| c.device_id.clone())
         };
+        let rpc_target_device_id = self.state.read(cx).rpc_target_for_device(&device_id);
         let space_id = space.as_ref().map(|s| s.id.clone());
         let space_path = space.as_ref().map(|s| s.path.clone());
         let space_remote = space.as_ref().is_some_and(|s| {
@@ -7035,7 +7034,15 @@ impl Composer {
                 };
                 let command = serde_json::to_value(&command)
                     .map_err(|e| format!("Send failed: {e}"))?;
-                let params = serde_json::json!({ "chatId": chat_id, "command": command });
+                let mut params = serde_json::json!({ "chatId": chat_id, "command": command });
+                if let Some(target) = rpc_target_device_id
+                    && let Some(object) = params.as_object_mut()
+                {
+                    object.insert(
+                        "targetDeviceId".into(),
+                        serde_json::Value::String(target),
+                    );
+                }
                 engine
                     .client()
                     .call(methods::QUEUE_COMMAND, params)

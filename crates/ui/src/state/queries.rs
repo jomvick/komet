@@ -76,6 +76,12 @@ impl AppState {
             .or_else(|| self.local_device_id.clone())
     }
 
+    /// Whether a new chat has an explicit project or a device to host it.
+    pub fn can_start_new_chat(&self) -> bool {
+        self.selected_space_row().is_some()
+            || (self.no_project && self.effective_device_id().is_some())
+    }
+
     /// The device a per-machine RPC must name. On this computer the engine
     /// answers for itself and needs no target; inside a paired device the
     /// environment runtime has no agent installs of its own (the controller is a
@@ -341,7 +347,7 @@ impl AppState {
     /// The switcher trigger's label: the workspace being displayed.
     pub fn active_workspace_label(&self) -> String {
         if self.is_local_workspace() {
-            return self.local_workspace_label();
+            return "This computer".to_string();
         }
         self.workspace_row(&self.active_workspace)
             .map(|row| row.label.clone())

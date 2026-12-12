@@ -15,6 +15,10 @@ fn default_project_tree_expanded() -> bool {
     true
 }
 
+fn default_threads_expanded() -> bool {
+    true
+}
+
 /// Last visited location per device (waku parity: `navigation-memory.ts`).
 /// Persisted in `ui-settings.json` as `lastSessionByDevice`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -281,6 +285,9 @@ pub struct UiSettings {
     /// existed.
     #[serde(default = "default_project_tree_expanded")]
     pub project_tree_expanded: bool,
+    /// Whether the project-independent Threads section shows its sessions.
+    #[serde(default = "default_threads_expanded")]
+    pub threads_expanded: bool,
     /// Session notification chimes (done / awaiting-input). `KOMET_DISABLE_SOUND`
     /// overrides.
     pub sound_enabled: bool,
@@ -457,6 +464,7 @@ impl Default for UiSettings {
             space_order: Vec::new(),
             expanded_spaces: std::collections::HashSet::new(),
             project_tree_expanded: true,
+            threads_expanded: true,
             sound_enabled: true,
             notifications_enabled: true,
             notifications_background_only: true,
@@ -851,6 +859,7 @@ mod tests {
             space_order: vec!["space-2".to_string(), "space-1".to_string()],
             expanded_spaces: std::collections::HashSet::from(["space-1".to_string()]),
             project_tree_expanded: false,
+            threads_expanded: false,
             sound_enabled: false,
             notifications_enabled: false,
             notifications_background_only: false,
@@ -909,6 +918,7 @@ mod tests {
             "expanded folder state is written under the camelCase key"
         );
         assert_eq!(saved["projectTreeExpanded"], false);
+        assert_eq!(saved["threadsExpanded"], false);
         assert_eq!(UiSettings::load(dir.path()), settings);
     }
 
@@ -924,6 +934,7 @@ mod tests {
         let loaded = UiSettings::load(dir.path());
         assert_eq!(loaded.wallpaper_path, None);
         assert_eq!(loaded.sidebar_width, 300.0);
+        assert!(loaded.threads_expanded);
     }
 
     #[test]

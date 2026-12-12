@@ -127,6 +127,16 @@ impl Shell {
         cx.notify();
     }
 
+    /// Open a new session explicitly outside every project.
+    pub(super) fn open_new_thread(&mut self, cx: &mut Context<Self>) {
+        self.route = Route::Chat;
+        self.state.update(cx, |s, cx| {
+            s.select_space(None, cx);
+            s.select_chat(None, cx);
+        });
+        cx.notify();
+    }
+
     /// The unified titlebar in chat mode:
     /// `[fading +] [harness icon + session title] … [toggle-changes]`.
     /// Replaces the tab strip; inherits its titlebar duties (drag region,

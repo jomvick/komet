@@ -971,6 +971,7 @@ fn active_workspace_host_is_empty_locally_and_names_the_server_remotely() {
     let mut state = AppState::new();
     state.active_workspace = komet_engine::environments::LOCAL_ENV_ID.to_string();
     assert!(state.active_workspace_host().is_empty());
+    assert_eq!(state.active_workspace_label(), "This computer");
     state.active_workspace = "env-1".into();
     state.workspaces.push(crate::state::WorkspaceEntry {
         id: "env-1".into(),
@@ -1071,6 +1072,21 @@ fn chats_in_space_filters_and_orders() {
         .map(|(_, c)| c.id.as_str())
         .collect();
     assert_eq!(overview, ["old", "new", "dangling"]);
+}
+
+#[test]
+fn projectless_new_chat_can_run_on_the_selected_device() {
+    let mut state = AppState::new();
+    assert!(!state.can_start_new_chat());
+
+    state.no_project = true;
+    assert!(!state.can_start_new_chat());
+    state.local_device_id = Some("pc".into());
+    assert!(state.can_start_new_chat());
+
+    state.active_workspace = "env-vps".into();
+    state.local_device_id = Some("vps".into());
+    assert!(state.can_start_new_chat());
 }
 
 fn chat_at(id: &str, sandbox: komet_proto::SandboxLevel) -> Chat {

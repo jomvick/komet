@@ -603,6 +603,30 @@ pub fn anchored_menu_above(
     )
 }
 
+/// [`anchored_menu_above`] for content that already contains its own frosted
+/// card, avoiding a second frost layer around the menu.
+pub fn anchored_menu_above_unfrosted(
+    id: impl Into<SharedString>,
+    content: AnyElement,
+    closing: Option<std::time::Instant>,
+) -> AnyElement {
+    let exit = closing.map(exit_progress);
+    pinned_layer(
+        gpui::deferred(
+            gpui::anchored()
+                .anchor(Anchor::BottomLeft)
+                .snap_to_window_with_margin(px(8.0))
+                .child(menu_motion(
+                    id.into(),
+                    exit,
+                    div().occlude().pb(px(6.0)).child(content),
+                )),
+        )
+        .priority(1)
+        .into_any_element(),
+    )
+}
+
 /// Open an upward menu at a point inside a relative trigger. Useful for text
 /// completions, whose natural anchor is the token/caret rather than the input
 /// element's outer edge.

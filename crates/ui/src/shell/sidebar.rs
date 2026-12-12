@@ -486,6 +486,7 @@ impl Shell {
         &mut self,
         theme: &Theme,
         cx: &mut Context<Self>,
+        compact: bool,
     ) -> AnyElement {
         let (label, status, rows, active_id) = {
             let state = self.state.read(cx);
@@ -513,7 +514,7 @@ impl Shell {
             .text_color(theme.text)
             .bg(motion::hover_blend(
                 "workspace-switcher",
-                theme.element_hover,
+                gpui::transparent_black(),
                 theme.glass_hover(),
             ))
             .when(open, |el| el.bg(theme.glass_hover()))
@@ -529,16 +530,27 @@ impl Shell {
                 .flex_none()
                 .text_color(theme.text_muted),
             )
-            .child(div().flex_1().min_w_0().truncate().child(label))
+            .child(
+                div()
+                    .when(compact, |el| el.flex_none())
+                    .when(!compact, |el| el.flex_1())
+                    .min_w_0()
+                    .truncate()
+                    .child(label),
+            )
             .child(self.workspace_dot(status, theme));
         let strip = |inner: AnyElement| {
-            div()
-                .flex_none()
-                .px(px(Theme::SPACE_SM))
-                .pt(px(8.0))
-                .pb(px(2.0))
-                .child(inner)
-                .into_any_element()
+            let strip = div().w_full();
+            let strip = if compact {
+                strip.flex_1().min_w_0()
+            } else {
+                strip
+                    .flex_none()
+                    .px(px(Theme::SPACE_SM))
+                    .pt(px(8.0))
+                    .pb(px(2.0))
+            };
+            strip.child(inner).into_any_element()
         };
         if self.devices_menu.get().is_some() {
             let closing = self.devices_menu.closing_since();
@@ -546,7 +558,7 @@ impl Shell {
             return strip(
                 trigger
                     .relative()
-                    .child(popover::anchored_menu_below_unfrosted(
+                    .child(popover::anchored_menu_above_unfrosted(
                         "workspace-switcher-menu",
                         menu,
                         closing,
@@ -702,8 +714,8 @@ impl Shell {
     }
 
     /// Chat-mode sidebar (spaces overhaul): window-control strip, the Spaces
-    /// section (folder + device rows, add-space), the global Active sessions
-    /// list, the notice strip, and the UserMenu (§1.6).
+    /// section (folder + device rows, add-space), separate Project and Threads
+    /// lists, the notice strip, and the UserMenu (§1.6).
     pub(super) fn render_chat_sidebar(
         &mut self,
         theme: &Theme,
@@ -773,22 +785,28 @@ impl Shell {
                 })
                 .collect()
         };
+        let threads_section = self.render_threads_section(theme, window, cx);
 
         // t3code's archived accordion, below the active list.
         let archived_section = self.render_archived_section(theme, cx);
 
         // In Development mode (or before the engine attaches at startup, when
-        // scope is still None) show a plain Settings button instead of the
-        // profile card — there is no real account to display, and falling back
-        // to "Synced workspace" flashes the wrong label on cold boot.
+        // scope is still None) show Settings instead of the profile card —
+        // there is no real account to display, and falling back to "Synced
+        // workspace" flashes the wrong label on cold boot.
+        let is_development_scope =
+            matches!(workspace_scope, Some(WorkspaceScope::Development) | None);
         let bottom_bar: AnyElement = match workspace_scope {
             Some(WorkspaceScope::Development) | None => {
                 let open = matches!(self.route, Route::Settings(_));
                 popover::menu_row(theme, open, "sidebar-settings-btn", cx.entity_id())
                     .id("sidebar-settings-btn")
-                    .px(px(Theme::SPACE_SM))
-                    .py(px(Theme::SPACE_SM))
+                    .size(px(40.0))
+                    .px(px(0.0))
+                    .py(px(0.0))
+                    .justify_center()
                     .rounded(px(8.0))
+                    .aria_label("Settings")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.open_settings(SettingsSection::General, cx);
                     }))
@@ -796,13 +814,6 @@ impl Shell {
                         icon(icons::SETTINGS_MINIMALISTIC)
                             .size(px(16.0))
                             .text_color(if open { theme.text } else { theme.text_muted }),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(if open { theme.text } else { theme.text_muted })
-                            .child(SharedString::from("Settings")),
                     )
                     .into_any_element()
             }
@@ -822,13 +833,38 @@ impl Shell {
                 cx,
             ),
         };
-        let user_menu = bottom_bar;
-
         // Keep the project selector at the top and move the local workspace row
         // down to the footer, as in the requested sidebar layout.
         let usage_rings = self.render_sidebar_usage_rings(theme, cx);
-        let device_row = self.render_workspace_switcher(theme, cx);
+        let device_row = self.render_workspace_switcher(theme, cx, is_development_scope);
         let filter_row = self.render_spaces_filter(theme, cx);
+        let footer = if is_development_scope {
+            div()
+                .w_full()
+                .px(px(Theme::SPACE_SM))
+                .pb(px(Theme::SPACE_SM))
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(div().flex_1().min_w_0().child(device_row))
+                .child(bottom_bar)
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .px(px(Theme::SPACE_SM))
+                        .pb(px(Theme::SPACE_XS))
+                        .flex_none()
+                        .child(device_row),
+                )
+                .child(div().p(px(Theme::SPACE_SM)).flex_none().child(bottom_bar))
+                .into_any_element()
+        };
 
         div()
             .w(px(self.settings.sidebar_width))
@@ -872,6 +908,7 @@ impl Shell {
                                     .pb(px(Theme::SPACE_SM))
                                     .children(list_items),
                             )
+                            .child(threads_section)
                             .children(archived_section),
                     ),
                 )
@@ -904,14 +941,7 @@ impl Shell {
                 )
             })
             .child(usage_rings)
-            .child(
-                div()
-                    .px(px(Theme::SPACE_SM))
-                    .pb(px(Theme::SPACE_XS))
-                    .flex_none()
-                    .child(device_row),
-            )
-            .child(div().p(px(Theme::SPACE_SM)).flex_none().child(user_menu))
+            .child(footer)
             .into_any_element()
     }
 }
