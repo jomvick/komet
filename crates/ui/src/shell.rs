@@ -583,8 +583,7 @@ impl Shell {
         let transcript = cx.new(|cx| Transcript::new(state.clone(), cx));
         let composer = cx.new(|cx| Composer::new(state.clone(), cx));
         let global_search_input = cx.new(|cx| {
-            let mut input =
-                ComposerInput::with_context("Rechercher dans Komet", "PaletteSearch", cx);
+            let mut input = ComposerInput::with_context("Search in Komet", "PaletteSearch", cx);
             input.set_single_line(true, cx);
             input
         });

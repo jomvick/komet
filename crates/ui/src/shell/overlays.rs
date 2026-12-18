@@ -1150,7 +1150,7 @@ impl Shell {
                         .overflow_y_scroll()
                         .px(px(8.0))
                         .py(px(10.0))
-                        .child(popover::menu_heading(&theme, "Actions rapides"))
+                        .child(popover::menu_heading(&theme, "Quick actions"))
                         .child(
                             popover::menu_row(&theme, false, "global-search-new", cx.entity_id())
                                 .id("global-search-new")
@@ -1163,7 +1163,7 @@ impl Shell {
                                         .size(px(15.0))
                                         .text_color(theme.text_muted),
                                 )
-                                .child(div().flex_1().child("Nouveau chat"))
+                                .child(div().flex_1().child("New session"))
                                 .child(
                                     div()
                                         .text_size(px(11.0))
@@ -1188,7 +1188,7 @@ impl Shell {
                                     .size(px(15.0))
                                     .text_color(theme.text_muted),
                             )
-                            .child(div().flex_1().child("Ouvrir un dossier"))
+                            .child(div().flex_1().child("Open folder"))
                             .child(
                                 div()
                                     .text_size(px(11.0))

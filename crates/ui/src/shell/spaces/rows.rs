@@ -336,28 +336,13 @@ impl Shell {
                 .items_center()
                 .gap(px(6.0))
                 .px(px(10.0))
-                .border_1()
-                .border_color(if expanded {
-                    crate::theme::hairline(0.16)
-                } else {
-                    gpui::transparent_black()
-                })
-                .rounded(px(10.0))
+                .rounded(px(8.0))
                 .cursor_pointer()
                 .bg(motion::hover_blend(
                     "project-tree-toggle",
-                    if expanded {
-                        crate::theme::wash(0.085)
-                    } else {
-                        crate::theme::wash(0.0)
-                    },
-                    if expanded {
-                        crate::theme::wash(0.085)
-                    } else {
-                        theme.glass_hover()
-                    },
+                    crate::theme::wash(0.0),
+                    theme.glass_hover(),
                 ))
-                .when(expanded && !theme.is_glass(), |el| el.shadow_xs())
                 .on_hover(motion::hover_listener(
                     "project-tree-toggle",
                     cx.entity_id(),
