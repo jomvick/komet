@@ -2523,7 +2523,9 @@ pub struct Transcript {
     spring_kick: bool,
     /// One `on_next_frame` callback in flight at most.
     spring_scheduled: bool,
-    scroll_anim: Option<Task<()>>,
+    /// Vsync-driven rail glide. Each state advances from `Window::on_next_frame`.
+    pub(crate) scroll_glide: Option<crate::rail::ScrollGlide>,
+    pub(crate) scroll_glide_seq: u64,
     /// MessageRail width gate (set by the shell from the container width).
     rail_enabled: bool,
     /// Rail ticks paired with their row index, rebuilt lazily after each
@@ -2775,7 +2777,8 @@ impl Transcript {
             spring_settled_at: None,
             spring_kick: false,
             spring_scheduled: false,
-            scroll_anim: None,
+            scroll_glide: None,
+            scroll_glide_seq: 0,
             rail_enabled: true,
             rail_pairs: None,
             bottom_clearance: 0.0,
@@ -2848,6 +2851,7 @@ impl Transcript {
         self.side_watch = None;
         self.side_entries.clear();
         self.chat_id = None;
+        self.cancel_scroll_glide();
         self.rows.clear();
         self.rail_pairs = None;
         self.list.reset(0);
@@ -2869,6 +2873,7 @@ impl Transcript {
         self.side_watch = None;
         self.side_entries = echoes;
         self.chat_id = Some(chat_id.clone());
+        self.cancel_scroll_glide();
         self.rows.clear();
         self.rail_pairs = None;
         self.row_cache.clear();
@@ -3037,6 +3042,11 @@ impl Transcript {
         self.rail_hover = hover;
     }
 
+    pub(crate) fn cancel_scroll_glide(&mut self) {
+        self.scroll_glide_seq = self.scroll_glide_seq.wrapping_add(1);
+        self.scroll_glide = None;
+    }
+
     pub(crate) fn rows(&self) -> &[Row] {
         &self.rows
     }
@@ -3049,19 +3059,9 @@ impl Transcript {
         &self.state
     }
 
-    /// Replace the transcript's scroll animation task (rail click / jump).
-    pub(crate) fn set_scroll_task(&mut self, task: Task<()>) {
-        // Rail navigation within the session RELEASES the hold but keeps the
-        // runway (user spec: only leaving and revisiting the session clears
-        // it) — scrolling back down re-arms the hold like any restick.
-        self.release_own_turn_hold();
-        self.pinned = false;
-        self.scroll_anim = Some(task);
-    }
-
     /// Give the viewport to the user/navigation without dropping the
     /// reservation: the pad stays, the hold stands down until a restick.
-    fn release_own_turn_hold(&mut self) {
+    pub(crate) fn release_own_turn_hold(&mut self) {
         if let Some(anchor) = self.own_turn.as_mut() {
             anchor.held = false;
         }
@@ -3203,7 +3203,8 @@ impl Transcript {
         self.spring_last_tick = None;
         self.spring_settled_at = None;
         self.spring_kick = false;
-        self.scroll_anim = None;
+        self.scroll_glide_seq = self.scroll_glide_seq.wrapping_add(1);
+        self.scroll_glide = None;
         // A glued offset re-snaps to the end on EVERY layout — the pad would
         // land and the viewport hard-track its bottom in the same frame,
         // skipping the glide entirely (rig-traced). Pin the offset to a
@@ -3683,6 +3684,7 @@ impl Transcript {
 
         let attached = selected != self.chat_id;
         if attached {
+            self.cancel_scroll_glide();
             let keep_own_turn = self
                 .own_turn
                 .as_ref()
@@ -3780,12 +3782,48 @@ impl Transcript {
                 return;
             }
             Some((old_range, count)) => {
+                let rows_removed = old_range.len() > count;
                 // Any replaced row's cached flatten results are stale — and
                 // because live replies splice only the rows whose content hash
                 // changed (the tail), this is O(changed rows) per commit, never
                 // O(reply).
                 for row in &self.rows[old_range.clone()] {
                     self.render_cache.borrow_mut().invalidate_row(&row.id);
+                }
+                if rows_removed {
+                    // A transcript shrink (deleted entry or removed markdown
+                    // blocks) also drops projections that are no longer
+                    // reachable from the visible rows. Keep this off the
+                    // streaming path: there, the completed-entry caches are
+                    // intentionally retained to avoid reparsing history on
+                    // every doc delta.
+                    let active_entries: std::collections::HashSet<String> = new_rows
+                        .iter()
+                        .map(|row| row.entry_id.to_string())
+                        .collect();
+                    self.row_cache
+                        .retain(|entry_id, _| active_entries.contains(entry_id));
+
+                    let active_rows: std::collections::HashSet<SharedString> =
+                        new_rows.iter().map(|row| row.id.clone()).collect();
+                    self.highlights
+                        .entries
+                        .retain(|(row_id, _), _| active_rows.contains(row_id));
+
+                    let active_markdown_parts: std::collections::HashSet<String> = new_rows
+                        .iter()
+                        .filter(|row| {
+                            matches!(
+                                row.kind,
+                                RowKind::Markdown { .. } | RowKind::LiveMarkdown { .. }
+                            )
+                        })
+                        .filter_map(|row| row.id.rsplit_once('.').map(|(key, _)| key.to_string()))
+                        .collect();
+                    self.tree_cache
+                        .retain(|key, _| active_markdown_parts.contains(key));
+                    self.live_parsers
+                        .retain(|key, _| active_markdown_parts.contains(key));
                 }
                 if old_range.len() == count {
                     // In-place content change, same row count — notably the

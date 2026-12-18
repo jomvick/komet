@@ -9,7 +9,7 @@ use std::{
 };
 
 use komet_syntax::{HighlightedDocument, LanguageId};
-use sha2::{Digest, Sha256};
+use xxhash_rust::xxh3::xxh3_128;
 
 pub const QUERY_GENERATION: u32 = 1;
 const MAX_DOCUMENTS: usize = 96;
@@ -18,7 +18,7 @@ const MAX_RETAINED_BYTES: usize = 24 * 1024 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DocumentHighlightKey {
     pub language: LanguageId,
-    pub content_hash: [u8; 32],
+    pub content_hash: u128,
     pub query_generation: u32,
 }
 
@@ -26,7 +26,10 @@ impl DocumentHighlightKey {
     pub fn new(language: LanguageId, source: &str) -> Self {
         Self {
             language,
-            content_hash: Sha256::digest(source.as_bytes()).into(),
+            // This is an in-memory cache key, not an integrity/security digest.
+            // XXH3-128 keeps repeated preview lookups cheap while making
+            // accidental cache-key collisions negligible.
+            content_hash: xxh3_128(source.as_bytes()),
             query_generation: QUERY_GENERATION,
         }
     }

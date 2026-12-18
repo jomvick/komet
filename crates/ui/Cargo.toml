@@ -40,6 +40,7 @@ tempfile.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 sha2.workspace = true
+xxhash-rust.workspace = true
 thiserror.workspace = true
 reqwest.workspace = true
 cpal.workspace = true

@@ -4217,6 +4217,7 @@ dependencies = [
  "tungstenite",
  "unicode-segmentation",
  "uuid",
+ "xxhash-rust",
 ]
 
 [[package]]

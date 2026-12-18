@@ -115,6 +115,7 @@ clap = { version = "4", features = ["derive"] }
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = { version = "0.10", features = ["serde"] }
 sha2 = "0.10"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 dirs = "6"
 notify = "7"
 portable-pty = "0.8"
