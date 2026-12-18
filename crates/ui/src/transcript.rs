@@ -3059,13 +3059,14 @@ impl Transcript {
         &self.state
     }
 
-    /// Give the viewport to the user/navigation without dropping the
-    /// reservation: the pad stays, the hold stands down until a restick.
-    pub(crate) fn release_own_turn_hold(&mut self) {
+    /// Give the viewport to navigation without dropping the reservation:
+    /// the pad stays, the hold stands down until a restick.
+    pub(crate) fn prepare_for_navigation(&mut self) {
         if let Some(anchor) = self.own_turn.as_mut() {
             anchor.held = false;
         }
         self.own_turn_last_tick = None;
+        self.pinned = false;
     }
 
     fn remeasure_last_row(&self) {

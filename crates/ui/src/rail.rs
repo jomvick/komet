@@ -292,8 +292,7 @@ impl Transcript {
     pub fn scroll_to_row(&mut self, target: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.scroll_glide_seq = self.scroll_glide_seq.wrapping_add(1);
         self.scroll_glide = None;
-        self.release_own_turn_hold();
-        self.pinned = false;
+        self.prepare_for_navigation();
         if motion::reduced_motion(cx) {
             self.list_state().scroll_to(ListOffset {
                 item_ix: target,
