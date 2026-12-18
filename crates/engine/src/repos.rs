@@ -49,6 +49,7 @@ pub const GIT_HISTORY_MAX_LIMIT: usize = 200;
 #[serde(rename_all = "camelCase")]
 pub enum ProjectOpenTarget {
     Cursor,
+    Kiro,
     VsCode,
     Files,
 }
@@ -186,6 +187,7 @@ impl Repos {
 
         let mut command = match target {
             ProjectOpenTarget::Cursor => project_open_command("cursor", "Cursor", "cursor.exe"),
+            ProjectOpenTarget::Kiro => project_open_command("kiro", "Kiro", "kiro.exe"),
             ProjectOpenTarget::VsCode => {
                 project_open_command("code", "Visual Studio Code", "code.exe")
             }

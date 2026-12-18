@@ -1,0 +1,286 @@
+{
+  "entities": {
+    "invariant.access_policy_is_explicit": {
+      "verifier_symbols": {
+        "crates::engine::tests::sandbox_validation::other_provider_with_options_rejected": {
+          "file": "crates/engine/tests/sandbox_validation.rs",
+          "signature_hash": "5fd4177d96cee7e3f1cd2127c1706bbba152d195f60786107730306548fb331a",
+          "body_hash": "d38adf858988b84481bfadd42cf5c939cd3f8a88f5d6b28c978383a81e573e04"
+        },
+        "crates::harness::src::acp::tests::acp_access_level_auto_resolves_permissions": {
+          "file": "crates/harness/src/acp/mod.rs",
+          "signature_hash": "a1dc3208e7db11fc80cb8c0742e00a4d842984223090e9f1995a13dac451c780",
+          "body_hash": "6c53028c54d5e2e24c44a61d17060314271647a27b46b40e1418fcd8f34d2374"
+        },
+        "crates::harness::tests::acp::sandbox_surface_declares_a_native_first_branch_per_harness": {
+          "file": "crates/harness/tests/acp.rs",
+          "signature_hash": "750f99c81c154cdb2a4ede498eaca3bc53cb6fac83718b066813b28acd261a85",
+          "body_hash": "27b35160153c3abaa32d72eb167849f0844f5db0a4e3cfc90cb292455fe60cb2"
+        }
+      }
+    },
+    "invariant.blob_paths_stay_rooted": {
+      "verifier_symbols": {
+        "crates::sync-server::src::lib::tests::blob_get_rejects_paths_outside_the_blob_directory": {
+          "file": "crates/sync-server/src/lib.rs",
+          "signature_hash": "cc1014a3da1106a20920eeb80241d3097b5b622fe45eb28d88cec6965b25b379",
+          "body_hash": "9b6460c3d4b0d028e1c587a223c53586ef867f64b6202ce778d489b761524866"
+        },
+        "crates::sync-server::src::lib::tests::blob_put_rejects_paths_outside_the_blob_directory": {
+          "file": "crates/sync-server/src/lib.rs",
+          "signature_hash": "f7b2fb123446942f8c9e748358a045634304e76ccd27a3113cda31e0dd76bf99",
+          "body_hash": "c78e7e833f8d90312ea578c044911e9b2bb0ca606d4bbc2ce0044935da100406"
+        }
+      }
+    },
+    "invariant.command_claim_before_execution": {
+      "verifier_symbols": {
+        "crates::doc::src::commands::tests::processed_commands_are_skipped": {
+          "file": "crates/doc/src/commands.rs",
+          "signature_hash": "7a90b524fd92b55b28c1f75013a5f1f598140cd9df6fe77cd627b512b3ac05cd",
+          "body_hash": "2e1838c710f3db67805ef1a799983a740ababf455a3f9e3927a8d61ad859cbce"
+        },
+        "crates::engine::tests::e2e::queued_run_command_executes_end_to_end": {
+          "file": "crates/engine/tests/e2e.rs",
+          "signature_hash": "157be36ef2d52940845cd42705634e63c543e3d9b627a7ac78a13e499606948e",
+          "body_hash": "1e684cbb71da6092350552da91dff3fb16eaa81de4bac5a330e55e2e94155b9b"
+        }
+      }
+    },
+    "invariant.protected_uploads_require_bearer": {
+      "verifier_symbols": {
+        "crates::sync-server::src::lib::tests::chat2_uploads_require_the_bearer": {
+          "file": "crates/sync-server/src/lib.rs",
+          "signature_hash": "5217edb7e32f3550e0413dd8fe1b464cbf381bd59becddb402a6cf7a33068abd",
+          "body_hash": "10140fabb4255eb92f5695fc595ba764cbc2af88d9b74db34f95ac4d04a04d8d"
+        }
+      }
+    },
+    "invariant.session_doc_converges": {
+      "verifier_symbols": {
+        "crates::doc::src::schema::tests::two_peers_converge_on_concurrent_inserts": {
+          "file": "crates/doc/src/schema.rs",
+          "signature_hash": "c14cb355ea65cc8f5e53eb750a93df678a9205e08b1d66087df0f6b57dfe41d9",
+          "body_hash": "0df99d2bc7a6b21f06932f056dedc7a5d7d2c211f3abc105b272e2bfb060e7ef"
+        },
+        "crates::sync::src::room::tests::local_updates_push_ack_and_broadcast_to_peer": {
+          "file": "crates/sync/src/room/tests.rs",
+          "signature_hash": "2c56b795737a372023bc006e5d986068c5b19b4d00a62450855e0b64723c5816",
+          "body_hash": "2598644b592deafb4b8d81c421096743cf1800c06d4b6bbeeeff6ec0fd895c58"
+        }
+      }
+    },
+    "interface.loro_room_frames": {
+      "signatures": {
+        "crates::sync::src::room::RoomClient": {
+          "file": "crates/sync/src/room.rs",
+          "signature_hash": "526c068fea1f15f6803d4c69c8546e2e6f441e3c06f3831854179f3c8a1eb3c2"
+        }
+      },
+      "verifier_symbols": {
+        "crates::sync::src::room::tests::join_backfills_server_state_into_fresh_doc": {
+          "file": "crates/sync/src/room/tests.rs",
+          "signature_hash": "e6e9ab0b1db9a26601592b13166a0165a581a4a7835fdf5a066258526c516e16",
+          "body_hash": "330df895203f58808cd1a20c0d3ed5cb606ccfa4c51fd8d1730145a43906ab00"
+        }
+      }
+    },
+    "interface.rpc_frames": {
+      "signatures": {
+        "crates::rpc::src::lib::ClientFrame": {
+          "file": "crates/rpc/src/lib.rs",
+          "signature_hash": "a4cc4708d50aec01ca9219aa64e39a553f062dae32e112623a93e7a123d2d998"
+        },
+        "crates::rpc::src::lib::ServerFrame": {
+          "file": "crates/rpc/src/lib.rs",
+          "signature_hash": "4a96e8c6c5e261cc53f459b62d0ddda25137d162a3ae5fd517183831f612f413"
+        }
+      },
+      "verifier_symbols": {
+        "crates::rpc::src::lib::tests::websocket_round_trip": {
+          "file": "crates/rpc/src/lib.rs",
+          "signature_hash": "18f3a4c96c62af2690e8e0cf95f1c2baaf8bc6dafdde25982a79bd2fa2d3f5e2",
+          "body_hash": "462602870fa9e3dc43db3f0df6f08fb39c61a9e5cb7be5af1215a36886e2a5c3"
+        }
+      }
+    },
+    "interface.session_document": {
+      "signatures": {
+        "crates::doc::src::schema::SessionDoc": {
+          "file": "crates/doc/src/schema.rs",
+          "signature_hash": "02280720562b0a5526dd23aa7d64d98ca5266d2488d1fcd703e27025ea4e4d7f"
+        }
+      },
+      "verifier_symbols": {
+        "crates::doc::src::schema::tests::two_peers_converge_on_concurrent_inserts": {
+          "file": "crates/doc/src/schema.rs",
+          "signature_hash": "c14cb355ea65cc8f5e53eb750a93df678a9205e08b1d66087df0f6b57dfe41d9",
+          "body_hash": "0df99d2bc7a6b21f06932f056dedc7a5d7d2c211f3abc105b272e2bfb060e7ef"
+        }
+      }
+    },
+    "operation.komet_doc::evaluate_command": {
+      "signatures": {
+        "crates::doc::src::commands::evaluate_command": {
+          "file": "crates/doc/src/commands.rs",
+          "signature_hash": "fa7c8b5cedad65bad5179e6f4e52bd2fd980ed1c1a503eff3e2b1ee1ac67c65d"
+        }
+      },
+      "verifier_symbols": {
+        "crates::doc::src::commands::tests::processed_commands_are_skipped": {
+          "file": "crates/doc/src/commands.rs",
+          "signature_hash": "7a90b524fd92b55b28c1f75013a5f1f598140cd9df6fe77cd627b512b3ac05cd",
+          "body_hash": "2e1838c710f3db67805ef1a799983a740ababf455a3f9e3927a8d61ad859cbce"
+        }
+      }
+    },
+    "operation.komet_engine::drain_doc_commands": {
+      "signatures": {
+        "crates::engine::src::doc_host::DocHost::drain_commands": {
+          "file": "crates/engine/src/doc_host.rs",
+          "signature_hash": "ab3b62dbee70eca34d9cf26e5635b984d666b29d9d4f31a646dd768df9383516"
+        }
+      },
+      "verifier_symbols": {
+        "crates::engine::tests::e2e::queued_run_command_executes_end_to_end": {
+          "file": "crates/engine/tests/e2e.rs",
+          "signature_hash": "157be36ef2d52940845cd42705634e63c543e3d9b627a7ac78a13e499606948e",
+          "body_hash": "1e684cbb71da6092350552da91dff3fb16eaa81de4bac5a330e55e2e94155b9b"
+        }
+      }
+    },
+    "operation.komet_engine::recover_stale_runs": {
+      "signatures": {
+        "crates::engine::src::sessions::SessionsEngine::recover_stale": {
+          "file": "crates/engine/src/sessions.rs",
+          "signature_hash": "465950a20ccb0f31149a5c0ef935c1af368ec30b6b9599c8bcfa69460f4afda1"
+        }
+      },
+      "verifier_symbols": {
+        "crates::engine::tests::restart_resume::fresh_crash_auto_resumes_and_notes_the_interruption": {
+          "file": "crates/engine/tests/restart_resume.rs",
+          "signature_hash": "4338e7fb44c2a0adb79ccadabf02224075b411378bb3fab7da0fb35ff866b5a3",
+          "body_hash": "aa6f0d15a6d244c7c55db1626d216a48347cbb85ec62147a34a2b2584dbe4988"
+        },
+        "crates::engine::tests::restart_resume::kill_crash_recovers_resume_from_journal_and_stamps_aborted": {
+          "file": "crates/engine/tests/restart_resume.rs",
+          "signature_hash": "635c6511f5f6eefbbb782a304d68e348c91f13251af130469d169a2b755625f4",
+          "body_hash": "3a88f3b5cc44b1e43e9fa0ce75aa10fd4afcb77e727e0a500751343cbb7b9969"
+        }
+      }
+    },
+    "operation.komet_harness::declare_interaction_surface": {
+      "signatures": {
+        "crates::harness::src::capabilities::interaction_surface": {
+          "file": "crates/harness/src/capabilities.rs",
+          "signature_hash": "27cace3c9e37cd338c9d7806b8fd7212c06d1b9674f3d9c03c41723997618dd3"
+        }
+      },
+      "verifier_symbols": {
+        "crates::harness::tests::surfaces::every_harness_id_has_a_golden_row": {
+          "file": "crates/harness/tests/surfaces.rs",
+          "signature_hash": "77a99c038bfae36d552b0a56f458b6903f19532e037b19afe190391e5106cb39",
+          "body_hash": "b4eccaa84e7a8b361c9bc25b308cc83edfcf7169aed41e9c2ebc947a02826eb1"
+        },
+        "crates::harness::tests::surfaces::no_harness_is_declared_as_an_all_zero_silent_surface": {
+          "file": "crates/harness/tests/surfaces.rs",
+          "signature_hash": "0275cf3b5dbaa9ed1b885a8abcbe1e3923056a6c0a8fc5135114e684c97d2b66",
+          "body_hash": "403edfb3d4c6e63b2f3658d635b8525bb4005a9a29d22e29df5542ed471eebb0"
+        }
+      }
+    },
+    "operation.komet_harness::map_access_policy": {
+      "signatures": {
+        "crates::harness::src::acp::acp_auto_permission": {
+          "file": "crates/harness/src/acp/mod.rs",
+          "signature_hash": "67611d7682f11dd424b3728167f278ebf84f6d35621d029bce80c3c63c04ab0b"
+        }
+      },
+      "verifier_symbols": {
+        "crates::harness::src::acp::tests::acp_access_level_auto_resolves_permissions": {
+          "file": "crates/harness/src/acp/mod.rs",
+          "signature_hash": "a1dc3208e7db11fc80cb8c0742e00a4d842984223090e9f1995a13dac451c780",
+          "body_hash": "6c53028c54d5e2e24c44a61d17060314271647a27b46b40e1418fcd8f34d2374"
+        }
+      }
+    },
+    "operation.komet_rpc::dispatch_rpc": {
+      "signatures": {
+        "crates::rpc::src::lib::RpcService::handle": {
+          "file": "crates/rpc/src/lib.rs",
+          "signature_hash": "4b5b9cd64b92f3a7c8e31332ca83d820f5fa510008e3a3a881a18986b5e62f69"
+        }
+      },
+      "verifier_symbols": {
+        "crates::rpc::src::lib::tests::websocket_round_trip": {
+          "file": "crates/rpc/src/lib.rs",
+          "signature_hash": "18f3a4c96c62af2690e8e0cf95f1c2baaf8bc6dafdde25982a79bd2fa2d3f5e2",
+          "body_hash": "462602870fa9e3dc43db3f0df6f08fb39c61a9e5cb7be5af1215a36886e2a5c3"
+        }
+      }
+    },
+    "operation.komet_sync::exchange_room_updates": {
+      "signatures": {
+        "crates::sync::src::room::RoomClient::connect": {
+          "file": "crates/sync/src/room.rs",
+          "signature_hash": "38a30b9b4cfa660d88d22ca43d4b0da9eb7359f1e5b49af59b6992c8bb79fbf9"
+        },
+        "crates::sync::src::room::Session::handle_frame": {
+          "file": "crates/sync/src/room.rs",
+          "signature_hash": "8b3949a2e3f3326cdc6b289a8de0009ff9cd17df83c09cd216aeb6cefc78081d"
+        }
+      },
+      "verifier_symbols": {
+        "crates::sync::src::room::tests::join_backfills_server_state_into_fresh_doc": {
+          "file": "crates/sync/src/room/tests.rs",
+          "signature_hash": "e6e9ab0b1db9a26601592b13166a0165a581a4a7835fdf5a066258526c516e16",
+          "body_hash": "330df895203f58808cd1a20c0d3ed5cb606ccfa4c51fd8d1730145a43906ab00"
+        },
+        "crates::sync::src::room::tests::local_updates_push_ack_and_broadcast_to_peer": {
+          "file": "crates/sync/src/room/tests.rs",
+          "signature_hash": "2c56b795737a372023bc006e5d986068c5b19b4d00a62450855e0b64723c5816",
+          "body_hash": "2598644b592deafb4b8d81c421096743cf1800c06d4b6bbeeeff6ec0fd895c58"
+        }
+      }
+    },
+    "operation.komet_sync_server::append_room_rows": {
+      "signatures": {
+        "crates::sync-server::src::chat_log::ChatLog::append": {
+          "file": "crates/sync-server/src/chat_log.rs",
+          "signature_hash": "3dfc401834b98b4fd3d7f479881943149c7b9f720a0f96c1f4b67dd4904bf227"
+        }
+      },
+      "verifier_symbols": {
+        "crates::sync-server::src::chat_log::tests::seq_is_monotonic_from_head_seq_and_batches_dedupe": {
+          "file": "crates/sync-server/src/chat_log.rs",
+          "signature_hash": "61bc6b99318931d3729f208f34cde7ac407ad9e47ab7adf7687cef31ee8ce26c",
+          "body_hash": "e071e0ac7058f38e7cb3f3e5c29e53f34428e402415f0d41428721f83367a6b4"
+        }
+      }
+    },
+    "operation.komet_sync_server::authorize_protected_uploads": {
+      "signatures": {
+        "crates::sync-server::src::lib::blob_path": {
+          "file": "crates/sync-server/src/lib.rs",
+          "signature_hash": "226f3cc1fff70e9b4e7375e7958d5b7f4e6045b31736947749fa326897041e7b"
+        },
+        "crates::sync-server::src::lib::require_bearer": {
+          "file": "crates/sync-server/src/lib.rs",
+          "signature_hash": "e5410f101e43c4d33f49390ab0bcbb2207b6a622c9a777ef96ba1c6a7e588e35"
+        }
+      },
+      "verifier_symbols": {
+        "crates::sync-server::src::lib::tests::blob_put_rejects_paths_outside_the_blob_directory": {
+          "file": "crates/sync-server/src/lib.rs",
+          "signature_hash": "f7b2fb123446942f8c9e748358a045634304e76ccd27a3113cda31e0dd76bf99",
+          "body_hash": "c78e7e833f8d90312ea578c044911e9b2bb0ca606d4bbc2ce0044935da100406"
+        },
+        "crates::sync-server::src::lib::tests::chat2_uploads_require_the_bearer": {
+          "file": "crates/sync-server/src/lib.rs",
+          "signature_hash": "5217edb7e32f3550e0413dd8fe1b464cbf381bd59becddb402a6cf7a33068abd",
+          "body_hash": "10140fabb4255eb92f5695fc595ba764cbc2af88d9b74db34f95ac4d04a04d8d"
+        }
+      }
+    }
+  }
+}

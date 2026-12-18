@@ -41,7 +41,6 @@ impl Shell {
             .flex_row()
             .items_center()
             .gap(px(6.0))
-            .mt(px(4.0))
             .mb(px(2.0))
             .px(px(10.0))
             .h(px(28.0))
@@ -301,6 +300,29 @@ impl Shell {
         } else {
             trigger
         };
+        // Same metrics as the Threads header's `+` (24px button, 14px glyph):
+        // one new-session control per section, in the header.
+        let new_project_session = div()
+            .id("sidebar-new-project-session")
+            .aria_label("New project session")
+            .size(px(24.0))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.0))
+            .cursor_pointer()
+            .hover(|style| style.bg(theme.glass_hover()))
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.open_new_project_session(cx);
+            }))
+            .child(
+                icon(icons::PLUS)
+                    .size(px(14.0))
+                    .text_color(theme.text_muted.opacity(0.8)),
+            );
+
         let trigger = if filter.is_none() {
             let expanded = self.settings.project_tree_expanded;
             let project_count = self.state.read(cx).spaces.len();
@@ -346,34 +368,16 @@ impl Shell {
                         .text_color(theme.text.opacity(0.85))
                         .child(SharedString::from("Project")),
                 )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(px(11.0))
-                        .text_color(theme.text_muted.opacity(0.5))
-                        .child(SharedString::from(project_count.to_string())),
-                )
-                .child(
-                    div()
-                        .id("sidebar-new-project")
-                        .size(px(24.0))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(6.0))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(theme.glass_hover()))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.open_new_session(cx);
-                        }))
-                        .child(
-                            icon(icons::PLUS)
-                                .size(px(14.0))
-                                .text_color(theme.text_muted.opacity(0.8)),
-                        ),
-                )
+                .when(!expanded && project_count > 0, |el| {
+                    el.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(11.0))
+                            .text_color(theme.text_muted.opacity(0.5))
+                            .child(SharedString::from(project_count.to_string())),
+                    )
+                })
+                .child(new_project_session)
                 .child(
                     icon(if expanded {
                         icons::ALT_ARROW_DOWN
@@ -386,8 +390,7 @@ impl Shell {
                 );
 
             div()
-                .flex_1()
-                .min_w_0()
+                .w_full()
                 .flex()
                 .flex_row()
                 .items_center()
@@ -395,38 +398,16 @@ impl Shell {
                 .child(project_header)
                 .into_any_element()
         } else {
-            trigger.into_any_element()
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .child(trigger)
+                .child(new_project_session)
+                .into_any_element()
         };
-
-        let new_project_session = div()
-            .id("sidebar-new-project-session")
-            .aria_label("New project session")
-            .size(px(26.0))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(6.0))
-            .cursor_pointer()
-            .hover(|style| style.bg(theme.glass_hover()))
-            .on_click(cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                this.open_new_project_session(cx);
-            }))
-            .child(
-                icon(icons::PLUS)
-                    .size(px(15.0))
-                    .text_color(theme.text_muted.opacity(0.8)),
-            );
-        let trigger = div()
-            .w_full()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(4.0))
-            .child(trigger)
-            .child(new_project_session)
-            .into_any_element();
 
         let auto_active = matches!(self.route, Route::Automations);
         let automations_btn = div()
@@ -515,6 +496,53 @@ impl Shell {
                     .child("Extensions"),
             );
 
+        let new_session_active =
+            matches!(self.route, Route::Chat) && self.state.read(cx).selected_chat.is_none();
+        let new_session_btn =
+            div()
+                .id("sidebar-new-session")
+                .w_full()
+                .h(px(29.0))
+                .flex()
+                .items_center()
+                .flex_row()
+                .gap(px(Theme::SPACE_SM))
+                .px(px(Theme::SPACE_SM))
+                .rounded(px(6.0))
+                .cursor_pointer()
+                .bg(if new_session_active {
+                    crate::theme::glass_selected_bg()
+                } else {
+                    motion::hover_blend(
+                        "sidebar-new-session",
+                        crate::theme::wash(0.0),
+                        crate::theme::wash(0.14),
+                    )
+                })
+                .on_hover(motion::hover_listener(
+                    "sidebar-new-session",
+                    cx.entity_id(),
+                ))
+                .on_click(cx.listener(|this, _, _, cx| this.open_new_session(cx)))
+                .child(icon(icons::PEN_NEW_SQUARE).size(px(14.0)).text_color(
+                    if new_session_active {
+                        theme.text
+                    } else {
+                        theme.text_muted.opacity(0.7)
+                    },
+                ))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(if new_session_active {
+                            theme.text
+                        } else {
+                            theme.text.opacity(0.8)
+                        })
+                        .child("New session"),
+                );
+
         div()
             .flex_none()
             .flex()
@@ -523,6 +551,7 @@ impl Shell {
             .px(px(Theme::SPACE_SM))
             .pt(px(8.0))
             .pb(px(4.0))
+            .child(new_session_btn)
             .child(automations_btn)
             .child(extensions_btn)
             .child(trigger)
@@ -1114,10 +1143,11 @@ impl Shell {
     }
 
     /// Builds one collapsible project header for the "All projects" grouped
-    /// view: `[📁 icon] [Project name] ── [N] [▶/▼] [+]`.
-    /// Clicking toggles `expanded_spaces` for the given space ID; the `+`
-    /// re-homes the new-session canvas on that project without leaving the
-    /// grouped view.
+    /// view: `[📁 icon] [Project name] ── [N]`.
+    /// Clicking toggles `expanded_spaces` for the given space ID. No `+` here:
+    /// the section header's single `+` (like the Threads header) is the one
+    /// new-session control — a per-folder `+` showed up as a second `+`
+    /// alongside it (user report).
     pub(crate) fn render_space_folder_header(
         &mut self,
         folder_id: String,
@@ -1132,12 +1162,6 @@ impl Shell {
         let hover_key = format!("folder-header-{key}");
         let click_hover = hover_key.clone();
         let hover_text = hover_key.clone();
-        // The + fades in with the header's own hover, so it is discoverable
-        // without hunting for an invisible target; its wash follows its own
-        // hover for the click affordance.
-        let plus_key = format!("{hover_key}-plus");
-        let plus_hover = plus_key.clone();
-        let plus_space = folder_id.clone();
         let menu_space = folder_id.clone();
         let project_logo = {
             self.state
@@ -1151,7 +1175,6 @@ impl Shell {
             .flex_row()
             .items_center()
             .gap(px(6.0))
-            .mt(px(4.0))
             .mb(px(2.0))
             .px(px(10.0))
             .h(px(28.0))
@@ -1222,39 +1245,6 @@ impl Shell {
                         .child(SharedString::from(format!("{session_count}"))),
                 )
             })
-            // New session in this project. Kept extreme-right and always
-            // laid out so hovering never shifts the rows.
-            .child(
-                div()
-                    .id(SharedString::from(format!("folder-new-{key}")))
-                    .size(px(24.0))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(6.0))
-                    .cursor_pointer()
-                    .bg(motion::hover_blend(
-                        &plus_hover,
-                        crate::theme::wash(0.0),
-                        crate::theme::wash(0.14),
-                    ))
-                    .on_hover(motion::hover_listener(plus_hover.clone(), cx.entity_id()))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.open_new_session_in(Some(plus_space.clone()), cx);
-                    }))
-                    .child(
-                        crate::icons::icon(crate::icons::PLUS)
-                            .size(px(14.0))
-                            .flex_none()
-                            .text_color(motion::hover_blend(
-                                &hover_text,
-                                theme.text_muted.opacity(0.0),
-                                theme.text_muted.opacity(0.8),
-                            )),
-                    ),
-            )
             .into_any_element()
     }
 

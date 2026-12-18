@@ -304,10 +304,10 @@ impl Shell {
         } else {
             content_left
         };
-        // GitHub (PR/worktree/open-in-Cursor) controls sit just to the LEFT
-        // of the right pane while it is open, on the workspace side of its
-        // boundary.
-        let github = self.render_github_button(&theme, cx);
+        // Overview (Terminal + GitHub PR/worktree/open-in-Cursor) controls sit
+        // just to the LEFT of the right pane while it is open, on the
+        // workspace side of its boundary.
+        let overview = self.render_overview_button(&theme, cx);
         let panel_toggle = header_icon_button(
             "toggle-changes",
             icons::SIDEBAR_MINIMALISTIC,
@@ -316,16 +316,16 @@ impl Shell {
             cx.listener(|this, _, _, cx| this.toggle_right_pane(cx)),
         );
         let pane_open = self.right_pane_open(cx);
-        let (left_of_pane_actions, trailing_github, pane_panel_toggle, trailing_panel_toggle) =
+        let (left_of_pane_actions, trailing_overview, pane_panel_toggle, trailing_panel_toggle) =
             if pane_open {
                 (
-                    github.map(|button| div().flex_none().child(button).into_any_element()),
+                    Some(div().flex_none().child(overview).into_any_element()),
                     None,
                     Some(panel_toggle),
                     None,
                 )
             } else {
-                (None, github, None, Some(panel_toggle))
+                (None, Some(overview), None, Some(panel_toggle))
             };
         let trailing: Option<gpui::AnyElement> = if pane_open {
             let right_now = self.eval_tween(self.right_tween, self.right_target(cx));
@@ -460,7 +460,7 @@ impl Shell {
             .child(div().flex_1())
             .children(left_of_pane_actions)
             .children(trailing)
-            .children(trailing_github)
+            .children(trailing_overview)
             .children(trailing_panel_toggle);
 
         // The unified window titlebar: full-width on the glass shell, ABOVE

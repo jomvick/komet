@@ -178,7 +178,7 @@ pub struct AppState {
     /// online dot, the workspace's device rows, and its connection.
     env_presence: HashMap<String, Task<()>>,
     /// Device rows of the paired devices, kept warm for status and switching.
-    env_devices: HashMap<String, Vec<Device>>,
+    pub(crate) env_devices: HashMap<String, Vec<Device>>,
     /// Project rows of paired workspaces, kept warm so the canvas can import
     /// a project from another device without switching away from its target.
     env_spaces: HashMap<String, Vec<Space>>,

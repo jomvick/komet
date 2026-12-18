@@ -159,6 +159,14 @@ impl Shell {
                     .subagent_tabs
                     .get(id)
                     .map(|panel| (*surface, panel.read(cx).tab_title(), false, None)),
+                RightSurface::PullRequest(id) => self.pull_requests.get(id).map(|pr| {
+                    (
+                        *surface,
+                        SharedString::from(format!("PR #{}", pr.pr.number)),
+                        false,
+                        None,
+                    )
+                }),
             })
             .collect()
     }
@@ -345,7 +353,7 @@ impl Shell {
                     panel.update(cx, |panel, cx| panel.ensure_started(cx));
                 }
             }
-            RightSurface::Browser | RightSurface::Picker => {}
+            RightSurface::Browser | RightSurface::Picker | RightSurface::PullRequest(_) => {}
         }
         cx.notify();
     }
@@ -530,7 +538,8 @@ impl Shell {
             | RightSurface::Diff(_)
             | RightSurface::Picker
             | RightSurface::Terminal(_)
-            | RightSurface::Subagent(_) => {
+            | RightSurface::Subagent(_)
+            | RightSurface::PullRequest(_) => {
                 return None;
             }
         };
@@ -722,6 +731,9 @@ impl Shell {
                 // is closed is a feed nobody is watching.
                 self.subagent_tabs.remove(&id);
                 self.subagent_subs.remove(&id);
+            }
+            RightSurface::PullRequest(id) => {
+                self.pull_requests.remove(&id);
             }
             RightSurface::Picker => {}
         }
@@ -957,6 +969,50 @@ impl Shell {
             .or_default()
             .push(RightSurface::Diff(id));
         self.set_right_active(RightSurface::Diff(id), cx);
+    }
+
+    /// Open a pull request's details inside the right pane instead of launching
+    /// an external browser. Reuses an existing tab for the same PR number.
+    pub(super) fn open_pull_request_surface(
+        &mut self,
+        surface_data: super::github::PullRequestSurface,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_right_pane(cx);
+        let key = self.panel_key(cx);
+        let existing_id = self
+            .right_tabs
+            .get(&key)
+            .into_iter()
+            .flatten()
+            .find_map(|surface| match surface {
+                RightSurface::PullRequest(id) => self
+                    .pull_requests
+                    .get(id)
+                    .is_some_and(|existing| {
+                        existing.pr.number == surface_data.pr.number
+                            && existing.repo_url == surface_data.repo_url
+                    })
+                    .then_some(*id),
+                _ => None,
+            });
+        let id = match existing_id {
+            Some(id) => {
+                self.pull_requests.insert(id, surface_data);
+                id
+            }
+            None => {
+                self.pr_seq += 1;
+                let id = self.pr_seq;
+                self.pull_requests.insert(id, surface_data);
+                self.right_tabs
+                    .entry(key)
+                    .or_default()
+                    .push(RightSurface::PullRequest(id));
+                id
+            }
+        };
+        self.set_right_active(RightSurface::PullRequest(id), cx);
     }
 
     /// A spawn chip's badge click: the child's transcript opens as its own

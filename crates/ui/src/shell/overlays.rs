@@ -1061,6 +1061,201 @@ impl Shell {
         let theme = Theme::of(cx).clone();
         let mut overlays: Vec<AnyElement> = Vec::new();
 
+        if self.global_search_open {
+            if std::mem::take(&mut self.global_search_focus_pending) {
+                window.focus(&self.global_search_input.focus_handle(cx), cx);
+            }
+            let query = self
+                .global_search_input
+                .read(cx)
+                .text()
+                .trim()
+                .to_lowercase();
+            let chats: Vec<_> = self
+                .state
+                .read(cx)
+                .chats
+                .iter()
+                .filter(|chat| !chat.archived)
+                .filter(|chat| {
+                    query.is_empty()
+                        || chat
+                            .title
+                            .as_deref()
+                            .unwrap_or("New chat")
+                            .to_lowercase()
+                            .contains(&query)
+                })
+                .take(6)
+                .map(|chat| {
+                    (
+                        chat.id.clone(),
+                        chat.title.clone().unwrap_or_else(|| "New chat".into()),
+                    )
+                })
+                .collect();
+            let input = self.global_search_input.clone();
+            let card = div()
+                .w(px(760.0))
+                .max_h(px(620.0))
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .rounded(px(16.0))
+                .border_1()
+                .border_color(theme.border)
+                .bg(if theme.is_glass() {
+                    theme.glass_overlay()
+                } else {
+                    theme.surface_raised
+                })
+                .shadow_lg()
+                .occlude()
+                .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
+                    if ev.keystroke.key == "escape" {
+                        this.global_search_open = false;
+                        cx.notify();
+                    }
+                }))
+                .child(
+                    div()
+                        .px(px(16.0))
+                        .py(px(13.0))
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .flex()
+                        .items_center()
+                        .gap(px(12.0))
+                        .child(
+                            icon(icons::SEARCH)
+                                .size(px(17.0))
+                                .text_color(theme.text_muted),
+                        )
+                        .child(div().flex_1().child(input.into_any_element()))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_faint)
+                                .child("ESC"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("global-search-results")
+                        .flex_1()
+                        .overflow_y_scroll()
+                        .px(px(8.0))
+                        .py(px(10.0))
+                        .child(popover::menu_heading(&theme, "Actions rapides"))
+                        .child(
+                            popover::menu_row(&theme, false, "global-search-new", cx.entity_id())
+                                .id("global-search-new")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.global_search_open = false;
+                                    this.open_new_session(cx);
+                                }))
+                                .child(
+                                    icon(icons::PLUS)
+                                        .size(px(15.0))
+                                        .text_color(theme.text_muted),
+                                )
+                                .child(div().flex_1().child("Nouveau chat"))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_faint)
+                                        .child("Ctrl+N"),
+                                ),
+                        )
+                        .child(
+                            popover::menu_row(
+                                &theme,
+                                false,
+                                "global-search-folder",
+                                cx.entity_id(),
+                            )
+                            .id("global-search-folder")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.global_search_open = false;
+                                this.open_project_folder_picker(cx);
+                            }))
+                            .child(
+                                icon(icons::FOLDER)
+                                    .size(px(15.0))
+                                    .text_color(theme.text_muted),
+                            )
+                            .child(div().flex_1().child("Ouvrir un dossier"))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_faint)
+                                    .child("Ctrl+O"),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .px(px(8.0))
+                                .pt(px(12.0))
+                                .pb(px(5.0))
+                                .text_size(px(11.0))
+                                .text_color(theme.text_faint)
+                                .child("Chats"),
+                        )
+                        .children(chats.into_iter().map(|(id, title)| {
+                            let row_id = id.clone();
+                            popover::menu_row(
+                                &theme,
+                                false,
+                                format!("global-search-chat-{id}"),
+                                cx.entity_id(),
+                            )
+                            .id(SharedString::from(format!("global-search-chat-{id}")))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.global_search_open = false;
+                                this.open_chat(row_id.clone(), cx);
+                            }))
+                            .child(
+                                icon(icons::CHAT_ROUND_LINE)
+                                    .size(px(15.0))
+                                    .text_color(theme.text_muted),
+                            )
+                            .child(div().flex_1().truncate().child(title))
+                            .into_any_element()
+                        })),
+                );
+            let backdrop = div()
+                .absolute()
+                .inset_0()
+                .bg(popover::scrim_alpha(0.5))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.global_search_open = false;
+                        cx.notify();
+                    }),
+                );
+            overlays.push(
+                gpui::deferred(
+                    gpui::anchored()
+                        .position(gpui::point(px(0.0), px(0.0)))
+                        .child(
+                            div()
+                                .relative()
+                                .occlude()
+                                .w(viewport.width)
+                                .h(viewport.height)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(backdrop)
+                                .child(card.into_any_element()),
+                        ),
+                )
+                .priority(1)
+                .into_any_element(),
+            );
+        }
+
         if let Some((chat_id, position)) = self.chat_menu.get().cloned() {
             let chat_menu_closing = self.chat_menu.closing_since();
             let rename_id = chat_id.clone();

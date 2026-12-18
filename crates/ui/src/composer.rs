@@ -45,32 +45,19 @@ use crate::theme::Theme;
 
 /// Expanded-mode textarea vertical padding: `pt-4 pb-1` (komet composer.tsx
 /// line 578) = 16 + 4.
-pub const TEXTAREA_PAD_V: f32 = 20.0;
-/// The expanded textarea BOX (content + padding) is clamped by the original's
-/// auto-grow effect: `ta.style.height = Math.min(Math.max(scrollHeight, 76),
-/// 260)` (komet composer.tsx line 235). The 76px floor applies even when
-/// empty — it's what makes the always-expanded new-chat composer tall.
-pub const TEXTAREA_MIN: f32 = 76.0;
-pub const TEXTAREA_MAX: f32 = 260.0;
-/// Expanded actions row: `pt-1` (4) + h-8 picker chips (32 — the tallest
-/// children; composer/styles.tsx pickerChip) + `pb-2.5` (10) — komet
-/// composer-actions.tsx line 60.
-pub const ACTIONS_ROW_HEIGHT: f32 = 46.0;
-/// The pill's 1px hairline, top + bottom (`rounded-[26px] border`).
+pub const TEXTAREA_PAD_V: f32 = 14.0;
+pub const TEXTAREA_MIN: f32 = 54.0;
+pub const TEXTAREA_MAX: f32 = 240.0;
+pub const ACTIONS_ROW_HEIGHT: f32 = 40.0;
 pub const PILL_BORDER_V: f32 = 2.0;
-/// Expanded composer bounds, border-box: 76 + 46 + 2 = 124 when empty (the
-/// new-chat canvas), 260 + 46 + 2 = 308 at the content cap.
 pub const COMPOSER_MIN_HEIGHT: f32 = TEXTAREA_MIN + ACTIONS_ROW_HEIGHT + PILL_BORDER_V;
 pub const COMPOSER_MAX_HEIGHT: f32 = TEXTAREA_MAX + ACTIONS_ROW_HEIGHT + PILL_BORDER_V;
-/// Compact pill, border-box: one-line textarea `py-3` (24) + one 22.75px line
-/// (scrollHeight rounds to 47 in the original) + the 2px hairline = 49. The
-/// compact cluster (`py-1.5` + h-8 = 44) is shorter, so the textarea wins.
-pub const COMPACT_TOTAL_HEIGHT: f32 = 49.0;
+pub const COMPACT_TOTAL_HEIGHT: f32 = 45.0;
 /// Below this pill input width the composer always expands.
 pub const MIN_COMPACT_INPUT_WIDTH: f32 = 200.0;
-/// Input text metrics: `text-[14px] leading-relaxed` = 14 × 1.625 = 22.75.
-pub const INPUT_LINE_HEIGHT: f32 = 22.75;
-pub const INPUT_TEXT_SIZE: f32 = 14.0;
+/// Input text metrics: `text-[13.5px] leading-relaxed`.
+pub const INPUT_LINE_HEIGHT: f32 = 21.0;
+pub const INPUT_TEXT_SIZE: f32 = 13.5;
 /// Single-select questions auto-advance after this long.
 pub const AUTO_ADVANCE_MS: u64 = 220;
 /// Drag-selection autoscroll runs at the display-friendly 60fps cadence.
@@ -382,7 +369,7 @@ pub fn morph_cluster_inset(expanded: bool, progress: f32) -> f32 {
 /// inset (12 ≈ `py-3`) and eases to `pt-4` (16) — the first line glides with
 /// the rising top edge instead of jumping at the commit.
 pub fn morph_text_pad(progress: f32) -> f32 {
-    motion::lerp(12.0, 16.0, progress)
+    motion::lerp(9.0, 11.0, progress)
 }
 
 /// Collapse-morph text glide: the committed compact row is bottom-anchored
@@ -4557,7 +4544,11 @@ impl Composer {
         let theme = Theme::of(cx);
         let recording = self.voice_capture.is_some();
         let transcribing = self.voice_transcribing;
-        let icon_color = if recording { theme.accent } else { theme.text };
+        let icon_color = if recording {
+            theme.accent
+        } else {
+            theme.text_muted
+        };
         div()
             .id("composer-dictation")
             .aria_label(if recording {
@@ -4567,13 +4558,9 @@ impl Composer {
             } else {
                 "Start local dictation"
             })
-            .h(px(28.0))
-            .w(px(28.0))
+            .size(px(28.0))
             .flex_none()
-            .rounded(px(7.0))
-            .border_1()
-            .border_color(theme.border_strong)
-            .bg(theme.surface_raised)
+            .rounded_full()
             .flex()
             .flex_row()
             .items_center()
@@ -4583,14 +4570,14 @@ impl Composer {
             .when(!transcribing, |el| {
                 el.cursor_pointer()
                     .when(!recording, |style| {
-                        style.hover(|style| style.bg(theme.surface))
+                        style.hover(|style| style.bg(crate::theme::ink(0.10)))
                     })
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_dictation(cx)))
             })
             .when(transcribing, |el| el.opacity(0.55))
             .child(
                 icon(icons::MICROPHONE)
-                    .size(px(17.0))
+                    .size(px(15.0))
                     .text_color(icon_color),
             )
             .into_any_element()
@@ -8579,7 +8566,6 @@ impl Render for Composer {
             motion::reduced_motion(cx),
             route_snap,
         );
-        let expanded = self.expanded_mode;
 
         let failure = self.failure.clone();
         // Centered composer column (komet `mx-auto w-full max-w-3xl`).
@@ -8744,10 +8730,9 @@ impl Render for Composer {
             container
         };
 
-        // New chats always use the expanded layout: the repo/branch pickers
-        // need the full-width actions row (komet composer-actions.tsx
-        // `mustExpand = isNew || …`).
-        let expanded = expanded || new_chat;
+        // Always use the expanded two-row composer layout (input above, actions
+        // below) in both new and existing sessions, matching Antigravity.
+        let expanded = true;
 
         // Committed-height morph: the layout below is already the NEW mode's;
         // only the pill's height (and the entrance fade/text glide driven by
@@ -8865,7 +8850,7 @@ impl Render for Composer {
         // shows through as an inner glow (theme.rs's card_selected_shadows
         // lesson; user report).
         let pill = div()
-            .rounded(px(26.0))
+            .rounded(px(18.0))
             .bg(pill_bg)
             .border_1()
             .border_color(theme.border)
@@ -8899,9 +8884,9 @@ impl Render for Composer {
                         .h(px(
                             (base_height - PILL_BORDER_V - ACTIONS_ROW_HEIGHT).max(0.0)
                         ))
-                        .px(px(16.0))
+                        .px(px(14.0))
                         .pt(px(text_pt))
-                        .pb(px(4.0))
+                        .pb(px(2.0))
                         .child(self.render_input_with_completion(&theme, window, cx)),
                 )
                 .child(
@@ -8914,18 +8899,14 @@ impl Render for Composer {
                         .flex()
                         .flex_row()
                         .items_center()
-                        // Shared cluster metrics (see CLUSTER_X_DELTA): gap-1
-                        // internals identical to compact; only the right
-                        // inset (`px-3` 12) differs, and it GLIDES in from
-                        // the compact 8 so the buttons never step sideways.
                         .gap(px(4.0))
-                        .pl(px(12.0))
+                        .pl(px(10.0))
                         .pr(px(morph_cluster_inset(true, morph_t)))
-                        .pt(px(4.0))
-                        .pb(px(10.0))
+                        .pt(px(2.0))
+                        .pb(px(6.0))
                         .child(attach)
-                        .child(self.render_access_mode_control(&theme, cx))
                         .child(div().flex_1().min_w_0().child(self.pickers.clone()))
+                        .child(self.render_access_mode_control(&theme, cx))
                         .child(voice_button)
                         .child(send_button),
                 )
@@ -8997,20 +8978,37 @@ impl Render for Composer {
         // Frosted: the pill backdrop-blurs the transcript scrolling under it
         // (the popover glass treatment; radius matches the pill's rounding).
         let input_surface =
-            crate::frost::frosted(26.0, 16.0, motion::fade_quick("composer-input", body));
-        // Queueing remains an internal delivery detail. The composer itself
-        // stays focused on the current draft, without a queue panel.
-        let container = container.child(input_surface);
-        // Branch/worktree toolbar under the pill (t3code BranchToolbar): the
-        // checkout-kind selector + ref picker for new sessions, read-only
-        // labels once the session exists. Git spaces only.
-        let footer = (!self.home_canvas)
+            crate::frost::frosted(18.0, 16.0, motion::fade_quick("composer-input", body));
+        // Antigravity-inspired two-tier composer frame: outer rounded envelope
+        // with visible padding (`p-1`) surrounding both the top picker bar
+        // (`Device`, `Project`, `Branch`, `ContextUsage`) and the inner chat pill.
+        let top_bar = self
+            .pickers
+            .update(cx, |pickers, cx| pickers.render_top_bar(window, cx));
+        let composer_frame = if let Some(top_bar) = top_bar {
+            div()
+                .w_full()
+                .p(px(4.0))
+                .rounded(px(22.0))
+                .bg(crate::theme::wash(0.025))
+                .border_1()
+                .border_color(theme.border.opacity(0.65))
+                .flex()
+                .flex_col()
+                .child(top_bar)
+                .child(input_surface)
+                .into_any_element()
+        } else {
+            input_surface.into_any_element()
+        };
+        let container = container.child(composer_frame);
+        let context_footer = (!self.home_canvas)
             .then(|| {
                 self.pickers
-                    .update(cx, |pickers, cx| pickers.render_footer(window, cx))
+                    .update(cx, |pickers, cx| pickers.render_session_context_footer(cx))
             })
             .flatten();
-        let container = match footer {
+        let container = match context_footer {
             Some(footer) => container.child(footer),
             None => container,
         };
@@ -9773,12 +9771,12 @@ mod tests {
     fn morph_anchoring_holds_controls_and_glides_text() {
         // Steady state (progress 1): no offsets, everything at rest.
         assert_eq!(morph_cluster_dy(1.0), 0.0);
-        assert_eq!(morph_text_pad(1.0), 16.0);
+        assert_eq!(morph_text_pad(1.0), 11.0);
         assert_eq!(collapse_text_glide(124.0, 1.0), 0.0);
         // At the commit instant the pieces start from the OLD mode's resting
-        // geometry: text pad at the compact 12px inset, cluster displaced by
+        // geometry: text pad at the compact 9px inset, cluster displaced by
         // exactly the 2.5px centering delta.
-        assert_eq!(morph_text_pad(0.0), 12.0);
+        assert_eq!(morph_text_pad(0.0), 9.0);
         assert_eq!(morph_cluster_dy(0.0), CLUSTER_Y_DELTA);
         // Collapse glide: starts where the expanded text sat (17px below the
         // committed pill top → `from − 53` above the compact resting spot)…

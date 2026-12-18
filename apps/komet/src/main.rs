@@ -160,6 +160,12 @@ fn edge_url_from_env() -> String {
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() -> anyhow::Result<()> {
+    // Debug builds of komet-engine/komet-rpc can produce deep unoptimized async
+    // frames that exceed Tokio's default 2 MiB worker stack.
+    if std::env::var_os("RUST_MIN_STACK").is_none() {
+        // SAFETY: called at the very start of main() before any threads are spawned.
+        unsafe { std::env::set_var("RUST_MIN_STACK", "8388608") };
+    }
     let cli = Cli::parse();
     // Service mode re-applies the environment captured at install time (SCM
     // starts services with a minimal env) BEFORE logging init reads it.

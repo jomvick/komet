@@ -169,8 +169,12 @@ pub fn device_room_ws_url(
     conn_id: Option<&str>,
     token: &str,
 ) -> String {
-    let ws_base = edge_url.replacen("http", "ws", 1);
-    let ws_base = ws_base.trim_end_matches('/');
+    let trimmed = edge_url.trim().trim_end_matches('/');
+    let ws_base = match trimmed.split_once("://") {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("https") => format!("wss://{rest}"),
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") => format!("ws://{rest}"),
+        _ => trimmed.to_string(),
+    };
     let conn = conn_id.map(|c| format!("&connId={c}")).unwrap_or_default();
     format!("{ws_base}/device/{device_id}/ws?role={role}{conn}&token={token}")
 }
@@ -970,5 +974,12 @@ mod tests {
         );
         let host = device_room_ws_url("http://localhost:26640", "d", "host", None, "t");
         assert_eq!(host, "ws://localhost:26640/device/d/ws?role=host&token=t");
+        let wss_host = device_room_ws_url("wss://http.example.com/", "d", "host", None, "t");
+        assert_eq!(
+            wss_host,
+            "wss://http.example.com/device/d/ws?role=host&token=t"
+        );
+        let upper = device_room_ws_url("HTTPS://edge.example/", "d", "host", None, "t");
+        assert_eq!(upper, "wss://edge.example/device/d/ws?role=host&token=t");
     }
 }

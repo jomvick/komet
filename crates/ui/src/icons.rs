@@ -225,6 +225,20 @@ icon_assets![
     (SUPABASE_MARK, "supabase-mark"),
     (HUBSPOT_MARK, "hubspot-mark"),
     (MICROSOFT_OUTLOOK_MARK, "microsoft-outlook-mark"),
+    // Language & framework file icons.
+    (LANG_RUST, "lang-rust"),
+    (LANG_TYPESCRIPT, "lang-typescript"),
+    (LANG_JAVASCRIPT, "lang-javascript"),
+    (LANG_REACT, "lang-react"),
+    (LANG_PYTHON, "lang-python"),
+    (LANG_GO, "lang-go"),
+    (LANG_JSON, "lang-json"),
+    (LANG_HTML, "lang-html"),
+    (LANG_CSS, "lang-css"),
+    (LANG_MARKDOWN, "lang-markdown"),
+    (LANG_TOML, "lang-toml"),
+    (LANG_VUE, "lang-vue"),
+    (LANG_SVELTE, "lang-svelte"),
 ];
 
 /// The Claude mark's brand orange (`#D97757`) — komet keeps it even on the
@@ -242,6 +256,37 @@ pub fn muse_brand() -> Hsla {
 /// `[&_svg]:size-4` idiom.
 pub fn icon(path: &'static str) -> Svg {
     svg().path(path).flex_none()
+}
+
+/// Official language/framework icon and brand tint for a workspace file path.
+pub fn file_icon_for_path(path: &str) -> (&'static str, Option<Hsla>) {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let lower = name.to_ascii_lowercase();
+    if lower == "dockerfile" || lower.starts_with("dockerfile.") {
+        return (COMMAND, Some(gpui::rgb(0x2496ED).into()));
+    }
+    let ext = lower.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("");
+    match ext {
+        "rs" => (LANG_RUST, Some(gpui::rgb(0xDEA584).into())),
+        "ts" | "mts" | "cts" => (LANG_TYPESCRIPT, Some(gpui::rgb(0x3178C6).into())),
+        "tsx" | "jsx" => (LANG_REACT, Some(gpui::rgb(0x61DAFB).into())),
+        "js" | "mjs" | "cjs" => (LANG_JAVASCRIPT, Some(gpui::rgb(0xF7DF1E).into())),
+        "py" | "pyi" => (LANG_PYTHON, Some(gpui::rgb(0x4B8BBE).into())),
+        "go" => (LANG_GO, Some(gpui::rgb(0x00ADD8).into())),
+        "json" | "jsonc" => (LANG_JSON, Some(gpui::rgb(0xCBCB41).into())),
+        "html" | "htm" => (LANG_HTML, Some(gpui::rgb(0xE34F26).into())),
+        "css" | "scss" | "sass" | "less" => (LANG_CSS, Some(gpui::rgb(0x42A5F5).into())),
+        "md" | "mdx" => (LANG_MARKDOWN, Some(gpui::rgb(0x79B8FF).into())),
+        "toml" => (LANG_TOML, Some(gpui::rgb(0xE07A5F).into())),
+        "yml" | "yaml" => (LIST, Some(gpui::rgb(0xCB171E).into())),
+        "vue" => (LANG_VUE, Some(gpui::rgb(0x42B883).into())),
+        "svelte" => (LANG_SVELTE, Some(gpui::rgb(0xFF3E00).into())),
+        "sh" | "bash" | "zsh" | "fish" => (TERMINAL, Some(gpui::rgb(0x89E051).into())),
+        "svg" | "png" | "jpg" | "jpeg" | "webp" | "gif" => {
+            (IMAGE, Some(gpui::rgb(0xA78BFA).into()))
+        }
+        _ => (DOCUMENT, None),
+    }
 }
 
 #[cfg(test)]

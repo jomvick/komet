@@ -3819,6 +3819,7 @@ impl Render for BrowserSurface {
         let can_forward = self.can_forward && !retry;
 
         let entity_select = cx.entity().clone();
+        let entity_find = cx.entity().clone();
         let entity_devtools = cx.entity().clone();
         let entity_clear = cx.entity().clone();
         let entity_dots = cx.entity().clone();
@@ -4045,6 +4046,21 @@ impl Render for BrowserSurface {
                                     None,
                                     None,
                                 ),
+                            ))
+                            .child(browser_button_toggle(
+                                icons::SEARCH,
+                                self.find_open,
+                                theme.text_muted,
+                                move |_, window, cx| {
+                                    entity_find.update(cx, |this, cx| {
+                                        if this.find_open {
+                                            this.close_find(window, cx);
+                                        } else {
+                                            this.open_find(window, cx);
+                                        }
+                                    });
+                                },
+                                hint("Find in page", None, Some("Ctrl+F")),
                             ))
                             .child(browser_button(
                                 icons::REFRESH,

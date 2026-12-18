@@ -9,6 +9,7 @@ import AgentSwitch from "@/components/AgentSwitch";
 import Topology from "@/components/Topology";
 import UsageTable from "@/components/UsageTable";
 import Faq from "@/components/Faq";
+import Changelog from "@/components/Changelog";
 import Footer from "@/components/Footer";
 
 export default function Home() {
@@ -26,6 +27,7 @@ export default function Home() {
         <Topology />
         <UsageTable />
         <Faq />
+        <Changelog />
       </main>
       <Footer />
     </>

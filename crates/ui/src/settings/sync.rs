@@ -988,13 +988,19 @@ impl Render for SyncPage {
                 .into_any_element()
         };
 
-        let edge_url = std::env::var("KOMET_EDGE_URL").unwrap_or_else(|_| "local".into());
-        let has_token = std::env::var("KOMET_SYNC_TOKEN")
-            .map(|token| !token.is_empty())
-            .unwrap_or(false);
-        let insecure_self = std::env::var("KOMET_EDGE_URL")
+        let configured_url = std::env::var("KOMET_EDGE_URL")
             .ok()
-            .is_some_and(|url| needs_insecure_consent(&url));
+            .map(|url| url.trim().to_string())
+            .filter(|url| !url.is_empty());
+        let has_url = configured_url.is_some();
+        let edge_url = configured_url.clone().unwrap_or_else(|| "local".into());
+        let has_token = std::env::var("KOMET_SYNC_TOKEN")
+            .map(|token| !token.trim().is_empty())
+            .unwrap_or(false);
+        let synced = has_url && has_token;
+        let insecure_self = configured_url
+            .as_deref()
+            .is_some_and(needs_insecure_consent);
         let local_card = widgets::section_card(theme)
             .child(
                 widgets::card_row(theme, true)
@@ -1007,7 +1013,7 @@ impl Render for SyncPage {
                             .flex_col()
                             .child(widgets::row_title(
                                 theme,
-                                if has_token {
+                                if synced {
                                     "Synced to your own server"
                                 } else {
                                     "Local only"

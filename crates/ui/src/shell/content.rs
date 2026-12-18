@@ -123,34 +123,60 @@ impl Shell {
         let has_menu = kind != WidgetKind::Changes;
         div()
             .id(id)
-            .h(px(24.0))
-            .rounded(px(12.0))
+            .h(px(26.0))
+            .rounded_full()
             .border_1()
-            .border_color(theme.border)
-            .px(px(9.0))
+            .border_color(if open {
+                crate::theme::hairline(0.24)
+            } else {
+                crate::theme::hairline(0.14)
+            })
+            .px(px(8.0))
             .flex()
             .flex_none()
             .items_center()
             .gap(px(6.0))
             .text_size(px(11.5))
-            .text_color(theme.text_muted)
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(if open { theme.text } else { theme.text_muted })
             .bg(if open {
-                crate::theme::ink(0.10)
+                crate::theme::wash(0.14)
             } else {
-                crate::theme::ink(0.04)
+                crate::theme::wash(0.065)
             })
-            .when(!open, |el| el.hover(|s| s.bg(crate::theme::ink(0.07))))
+            .when(!theme.is_glass(), |el| el.shadow_sm())
+            .when(!open, |el| {
+                el.hover(|s| {
+                    s.bg(crate::theme::wash(0.11))
+                        .border_color(crate::theme::hairline(0.20))
+                        .text_color(theme.text)
+                })
+            })
             .cursor_pointer()
-            .child(
-                icon(content.icon)
-                    .size(px(14.0))
-                    .text_color(theme.text_muted),
-            )
+            .when(kind != WidgetKind::Changes, |el| {
+                el.child(
+                    div()
+                        .size(px(17.0))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(crate::theme::wash(0.10))
+                        .border_1()
+                        .border_color(crate::theme::hairline(0.12))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(content.icon).size(px(10.5)).text_color(if open {
+                            theme.text
+                        } else {
+                            theme.text_muted
+                        })),
+                )
+            })
             .child(self.widget_chip_label(content, theme))
             .when(has_menu, |el| {
                 el.child(
                     icon(icons::ALT_ARROW_DOWN)
-                        .size(px(12.0))
+                        .size(px(11.0))
                         .text_color(theme.text_faint),
                 )
             })
@@ -383,26 +409,19 @@ impl Shell {
     fn render_home_canvas(
         &mut self,
         composer: &Entity<Composer>,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
         narrow: bool,
     ) -> AnyElement {
         let theme_owned = Theme::of(cx).clone();
         let theme = &theme_owned;
-        let pickers = composer.read(cx).pickers().clone();
-        let sidebar_width = self.settings.sidebar_width;
-        let (target_selectors, checkout_selectors) = pickers.update(cx, |p, cx| {
-            (
-                p.render_target_selectors(window, sidebar_width, cx),
-                p.render_footer(window, cx),
-            )
-        });
         div()
             .size_full()
             .flex()
             .flex_col()
             .items_center()
             .justify_center()
+            .pb(px(96.0))
             .child(motion::fade_in(
                 "new-chat-canvas",
                 div()
@@ -413,9 +432,9 @@ impl Shell {
                     .items_center()
                     .child(
                         div()
-                            .mb(px(if narrow { 18.0 } else { 28.0 }))
+                            .mb(px(if narrow { 14.0 } else { 20.0 }))
                             .relative()
-                            .top(px(-16.0))
+                            .top(px(-4.0))
                             .text_size(px(if narrow { 17.0 } else { 20.0 }))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(theme.text)
@@ -426,31 +445,6 @@ impl Shell {
                             .w_full()
                             .flex()
                             .flex_col()
-                            .child(
-                                div()
-                                    .w_full()
-                                    .px(px(Theme::SPACE_LG))
-                                    .flex()
-                                    // Narrow columns stack the destination and
-                                    // checkout rows instead of clipping them.
-                                    .when(narrow, |el| el.flex_col().gap(px(8.0)))
-                                    .when(!narrow, |el| {
-                                        el.flex_row().items_center().gap(px(Theme::SPACE_MD))
-                                    })
-                                    .child(
-                                        div()
-                                            .when(!narrow, |el| el.flex_none())
-                                            .child(target_selectors),
-                                    )
-                                    .when_some(checkout_selectors, |el, controls| {
-                                        el.child(
-                                            div()
-                                                .when(!narrow, |el| el.flex_1().min_w_0())
-                                                .child(controls),
-                                        )
-                                    }),
-                            )
-                            .child(div().h(px(12.0)).flex_none())
                             .child(self.render_widget_strip(cx))
                             .child(composer.clone()),
                     ),
@@ -1246,6 +1240,13 @@ impl Shell {
                         self.render_surface_picker(cx)
                     }
                 }
+                RightSurface::PullRequest(id) => {
+                    if let Some(pr) = self.pull_requests.get(&id).cloned() {
+                        self.render_pull_request_surface(&pr, &theme, cx)
+                    } else {
+                        self.render_surface_picker(cx)
+                    }
+                }
                 _ => self.render_surface_picker(cx),
             };
             main
@@ -1313,28 +1314,39 @@ impl Shell {
         let row = |id: &'static str, icon_path: &'static str, title: &'static str| {
             div()
                 .id(id)
-                .w_full()
-                .h(px(44.0))
-                .px(px(14.0))
-                .rounded(px(10.0))
+                .flex_1()
+                .min_w_0()
+                .p(px(12.0))
+                .rounded(px(Theme::PANEL_RADIUS))
                 .border_1()
                 .border_color(border)
-                .bg(crate::theme::ink(0.02))
+                .bg(crate::theme::ink(0.025))
                 .flex()
-                .flex_row()
-                .items_center()
+                .flex_col()
                 .gap(px(10.0))
                 .cursor_pointer()
-                .hover(move |s| s.bg(crate::theme::ink(0.05)).border_color(border_strong))
-                .child(icon(icon_path).size(px(15.0)).flex_none().text_color(muted))
+                .hover(move |s| s.bg(crate::theme::ink(0.055)).border_color(border_strong))
                 .child(
                     div()
-                        .text_size(px(13.0))
+                        .size(px(28.0))
+                        .rounded(px(Theme::CONTROL_RADIUS))
+                        .border_1()
+                        .border_color(border)
+                        .bg(crate::theme::ink(0.03))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(icon_path).size(px(14.0)).flex_none().text_color(muted)),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(text)
                         .child(SharedString::from(title)),
                 )
         };
+        let has_git = self.space_git_detected(cx);
         div()
             .size_full()
             .flex()
@@ -1344,10 +1356,18 @@ impl Shell {
             .child(
                 div()
                     .w_full()
-                    .max_w(px(280.0))
+                    .max_w(px(320.0))
                     .flex()
                     .flex_col()
                     .items_center()
+                    .child(
+                        div()
+                            .mb(px(6.0))
+                            .font_family(theme.font_mono.clone())
+                            .text_size(px(10.5))
+                            .text_color(muted.opacity(0.65))
+                            .child(SharedString::from("┌─ SURFACES ─┐")),
+                    )
                     .child(
                         div()
                             .text_center()
@@ -1374,35 +1394,51 @@ impl Shell {
                             .flex_col()
                             .gap(px(8.0))
                             .child(
-                                row("surface-card-terminal", icons::TERMINAL, "Terminal").on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.add_terminal_surface(cx);
-                                    }),
-                                ),
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(8.0))
+                                    .child(
+                                        row("surface-card-terminal", icons::TERMINAL, "Terminal")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.add_terminal_surface(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        row(
+                                            "surface-card-files",
+                                            icons::FOLDER_WITH_FILES,
+                                            "Files",
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.add_files_surface(window, cx);
+                                            }),
+                                        ),
+                                    ),
                             )
                             .child(
-                                row("surface-card-files", icons::FOLDER_WITH_FILES, "Files")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.add_files_surface(window, cx);
-                                    })),
-                            )
-                            .child(
-                                row("surface-card-browser", icons::GLOBAL, "Browser").on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.add_browser_surface(cx);
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(8.0))
+                                    .child(
+                                        row("surface-card-browser", icons::GLOBAL, "Browser")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.add_browser_surface(cx);
+                                            })),
+                                    )
+                                    .when(has_git, |el| {
+                                        el.child(
+                                            row("surface-card-review", icons::GIT_BRANCH, "Review")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.add_diff_surface(cx);
+                                                })),
+                                        )
                                     }),
-                                ),
-                            )
-                            // Review only where there IS git — the pane itself
-                            // no longer gates on it (terminals work anywhere).
-                            .when(self.space_git_detected(cx), |el| {
-                                el.child(
-                                    row("surface-card-review", icons::GIT_BRANCH, "Review")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.add_diff_surface(cx);
-                                        })),
-                                )
-                            }),
+                            ),
                     ),
             )
             .into_any_element()
@@ -1497,6 +1533,7 @@ impl Shell {
                 RightSurface::File(_) => icons::DOCUMENT,
                 RightSurface::Diff(_) => icons::GIT_BRANCH,
                 RightSurface::Subagent(_) => icons::DOCUMENT,
+                RightSurface::PullRequest(_) => icons::PULL_REQUEST,
                 _ => icons::TERMINAL,
             };
             // t3 tab hover: the surface icon swaps IN PLACE for the close ✕

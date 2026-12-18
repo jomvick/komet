@@ -101,9 +101,9 @@ fn persist_path(data_dir: &Path, new: Option<&Path>) -> io::Result<Option<PathBu
 #[serde(rename_all = "camelCase")]
 pub enum WallpaperScope {
     /// Behind the whole window — sidebar and titlebar included.
-    #[default]
     Window,
-    /// Inside the main content card only.
+    /// Inside the main content card only (native workspace backdrop).
+    #[default]
     Panel,
 }
 
@@ -118,9 +118,10 @@ impl WallpaperScope {
     }
 }
 
-/// Default opacity of the panel tint; older settings files inherit this value.
-pub const DEFAULT_PANEL_SCRIM_ALPHA: f32 = 0.86;
-pub const MIN_PANEL_SCRIM_ALPHA: f32 = 0.50;
+/// Default opacity of the panel tint; balanced so added images look native
+/// and crisp while keeping workspace text readable.
+pub const DEFAULT_PANEL_SCRIM_ALPHA: f32 = 0.42;
+pub const MIN_PANEL_SCRIM_ALPHA: f32 = 0.15;
 pub const MAX_PANEL_SCRIM_ALPHA: f32 = 0.98;
 
 // ---------------------------------------------------------------------------

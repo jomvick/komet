@@ -71,9 +71,11 @@ impl FilesSurface {
                 } else {
                     theme.text_muted
                 };
-                let file_icon = match node.entry.kind {
-                    WorkspaceEntryKind::Directory => icons::FOLDER,
-                    WorkspaceEntryKind::File | WorkspaceEntryKind::Symlink => icons::DOCUMENT,
+                let (file_icon, file_icon_tint) = match node.entry.kind {
+                    WorkspaceEntryKind::Directory => (icons::FOLDER, None),
+                    WorkspaceEntryKind::File | WorkspaceEntryKind::Symlink => {
+                        icons::file_icon_for_path(&node.entry.name)
+                    }
                 };
                 let git_status = self.git_status.get(&path).map(|status| {
                     let (label, color) = git_status_badge(status, &theme);
@@ -141,12 +143,12 @@ impl FilesSurface {
                     )
                     .child(
                         icon(file_icon)
-                            .size(px(13.0))
+                            .size(px(15.0))
                             .flex_none()
                             .text_color(if is_directory {
                                 theme.text_muted
                             } else {
-                                text_color
+                                file_icon_tint.unwrap_or(text_color)
                             }),
                     )
                     .child(

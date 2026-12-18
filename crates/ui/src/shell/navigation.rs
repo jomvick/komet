@@ -157,6 +157,9 @@ pub enum RightSurface {
     /// A subagent's transcript, read-only (per-subagent viz) — the handle
     /// keys [`Shell::subagent_tabs`].
     Subagent(u64),
+    /// GitHub pull request details opened from the Overview menu (no `+`
+    /// surface-picker button — opened exclusively from PR links).
+    PullRequest(u64),
 }
 
 pub fn push_unique_right_surface(tabs: &mut Vec<RightSurface>, surface: RightSurface) -> bool {

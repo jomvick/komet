@@ -2788,8 +2788,14 @@ impl FilesSurface {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let width = f32::from(event.bounds.right() - event.event.position.x);
-        self.preview.tree_width = width.clamp(220.0, 360.0);
+        if self.presentation.is_editor() {
+            let width = f32::from(event.bounds.right() - event.event.position.x);
+            self.preview.tree_width = width.clamp(160.0, 480.0);
+        } else {
+            let width = f32::from(event.event.position.x - event.bounds.left());
+            let max_w = (f32::from(event.bounds.size.width) - 140.0).max(160.0);
+            self.preview.tree_width = width.clamp(140.0, max_w);
+        }
         cx.notify();
     }
 

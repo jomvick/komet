@@ -86,6 +86,7 @@ actions!(
         ToggleChanges,
         PickProjectFolder,
         ImportProject,
+        OpenAddMachine,
         NewSession,
         FocusBrowserAddress
     ]
@@ -241,6 +242,10 @@ pub struct Shell {
     /// corresponding editor surface on this frame.
     pending_workspace_file: Option<(String, Option<u32>)>,
     composer: Entity<Composer>,
+    global_search_open: bool,
+    global_search_input: Entity<ComposerInput>,
+    global_search_focus_pending: bool,
+    global_search_subscription: Subscription,
     /// External file drag hovering the conversation column — shows the
     /// "Drop files or images to attach" veil; a drop stages them in the composer.
     file_drag_active: bool,
@@ -311,6 +316,9 @@ pub struct Shell {
     /// own tab, one level deeper).
     subagent_subs: std::collections::HashMap<u64, Subscription>,
     subagent_seq: u64,
+    /// Pull request detail surfaces opened from Overview PR links.
+    pull_requests: std::collections::HashMap<u64, github::PullRequestSurface>,
+    pr_seq: u64,
     /// One Servo browser surface per chat/panel key. Dropping the entity stops
     /// its RPC client and terminates the child browser engine.
     browsers: std::collections::HashMap<String, Entity<crate::browser::BrowserSurface>>,
@@ -574,6 +582,14 @@ impl Shell {
         });
         let transcript = cx.new(|cx| Transcript::new(state.clone(), cx));
         let composer = cx.new(|cx| Composer::new(state.clone(), cx));
+        let global_search_input = cx.new(|cx| {
+            let mut input =
+                ComposerInput::with_context("Rechercher dans Komet", "PaletteSearch", cx);
+            input.set_single_line(true, cx);
+            input
+        });
+        let global_search_subscription =
+            cx.subscribe(&global_search_input, |_this, _, _, cx| cx.notify());
         transcript.update(cx, |t, _| t.bind_composer(composer.downgrade()));
         let transcript_events = cx.subscribe(
             &transcript,
@@ -621,7 +637,14 @@ impl Shell {
             }
         });
         let pickers = composer.read(cx).pickers().clone();
-        let pickers_observation = cx.observe(&pickers, |_, _, cx| cx.notify());
+        let pickers_observation = cx.observe(&pickers, |this, pickers, cx| {
+            let pending = pickers.update(cx, |p, _| p.pending_workspace_switch.take());
+            if let Some(env_id) = pending {
+                this.select_workspace(&env_id, cx);
+            } else {
+                cx.notify();
+            }
+        });
         // Working-indicator heartbeat: notify once a second while a session is
         // live so elapsed time and the flavour word stay fresh.
         let ticker = cx.spawn(async move |this, cx| {
@@ -743,6 +766,10 @@ impl Shell {
             transcript,
             pending_workspace_file: None,
             composer,
+            global_search_open: false,
+            global_search_input,
+            global_search_focus_pending: false,
+            global_search_subscription,
             file_drag_active: false,
             file_drag_bounds: Bounds::default(),
             drop_confirm: None,
@@ -770,6 +797,8 @@ impl Shell {
             subagent_tabs: std::collections::HashMap::new(),
             subagent_subs: std::collections::HashMap::new(),
             subagent_seq: 0,
+            pull_requests: std::collections::HashMap::new(),
+            pr_seq: 0,
             browsers: std::collections::HashMap::new(),
             browser_subs: std::collections::HashMap::new(),
             files: std::collections::HashMap::new(),
@@ -1630,6 +1659,9 @@ impl Shell {
             }))
             .on_action(cx.listener(|this, _: &ImportProject, _, cx| {
                 this.open_import_dialog(cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenAddMachine, _, cx| {
+                this.open_settings(SettingsSection::Sync, cx);
             }))
             // Error-chip actions (transcript rows): Auth opens the Providers
             // settings section, Billing/ModelUnavailable opens the model

@@ -3061,7 +3061,7 @@ impl Render for ProvidersPage {
             .size_full()
             .overflow_y_scroll()
             .w_full()
-            .max_w(px(1120.0))
+            .max_w(px(680.0))
             .mx_auto()
             .px(px(16.0))
             .pt(px(16.0))

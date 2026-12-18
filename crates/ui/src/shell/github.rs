@@ -1,9 +1,8 @@
-//! Titlebar GitHub control (issue #50): a GitHub mark + chevron left of the
-//! right-pane toggle, shown only when the active checkout has a GitHub
-//! remote. Its dropdown mirrors t3code's git card — branch, the branch's pull
-//! request with its checks, recent commits, and the uncommitted/branch diff
-//! stats — and routes clicks to GitHub (browser) or the right pane's Git
-//! surfaces.
+//! Titlebar Overview control: a single document mark left of the right-pane
+//! toggle, always visible in session views. Its dropdown combines the Terminal
+//! toggle with the active checkout's GitHub card — branch, pull request with
+//! checks, recent commits, and uncommitted/branch diff stats — routing clicks to
+//! the terminal dock, GitHub (browser), or the right pane's Git surfaces.
 
 use gpui::InteractiveElement;
 use komet_proto::{GitHistoryCommit, GitHubPullRequest, GitHubStatus};
@@ -13,10 +12,14 @@ use super::*;
 /// `(repo_path, target_device_id)` — the checkout the control describes.
 type GitHubKey = (String, Option<String>);
 
-/// Button footprint, budgeted by the titlebar strip so the pane header never
-/// overflows when the control is visible.
-pub(super) const GITHUB_BUTTON_WIDTH: f32 = 44.0;
-const GITHUB_RETRY_WIDTH: f32 = 78.0;
+#[derive(Clone)]
+pub(super) struct PullRequestSurface {
+    pub pr: GitHubPullRequest,
+    pub branch: String,
+    pub repo_url: String,
+    pub insertions: u64,
+    pub deletions: u64,
+}
 
 #[derive(Default)]
 pub(super) struct GitHubHeader {
@@ -33,6 +36,7 @@ pub(super) struct GitHubHeader {
     branches_error: Option<SharedString>,
     branches_task: Option<Task<()>>,
     branch_picker_open: bool,
+    ide_picker_open: bool,
     pr_expanded: bool,
     commits_expanded: bool,
     open_project_error: Option<SharedString>,
@@ -74,6 +78,7 @@ impl Shell {
             self.github.branches_key = None;
             self.github.branches_error = None;
             self.github.branch_picker_open = false;
+            self.github.ide_picker_open = false;
             self.github.pr_expanded = false;
             self.github.commits_expanded = false;
         }
@@ -211,13 +216,14 @@ impl Shell {
     }
 
     fn close_github_menu(&mut self, cx: &mut Context<Self>) {
+        self.github.ide_picker_open = false;
         if self.github_menu.begin_close() {
             popover::reap_popup(cx, |shell: &mut Self| &mut shell.github_menu);
         }
         cx.notify();
     }
 
-    fn request_open_in_cursor(&mut self, cx: &mut Context<Self>) {
+    fn request_open_project(&mut self, target: &'static str, cx: &mut Context<Self>) {
         let Some(key) = self.github_target(cx) else {
             return;
         };
@@ -234,7 +240,7 @@ impl Shell {
             if let Some(device_id) = key.1.clone() {
                 params.insert("targetDeviceId".into(), device_id.into());
             }
-            params.insert("target".into(), "cursor".into());
+            params.insert("target".into(), target.into());
             let result = engine
                 .client()
                 .call(
@@ -272,7 +278,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn open_right_pane(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn open_right_pane(&mut self, cx: &mut Context<Self>) {
         if !self.right_pane_open(cx) {
             self.toggle_right_pane(cx);
         }
@@ -302,40 +308,33 @@ impl Shell {
         self.add_commit_diff_surface(commit, cx);
     }
 
-    /// The titlebar trigger plus its dropdown; `None` (no slot at all) when
-    /// the checkout has no GitHub remote or the lookup hasn't resolved yet.
-    /// Returns the trigger with its exact width so the pane strip can budget it.
-    pub(super) fn render_github_button(
+    /// The titlebar Overview trigger plus its dropdown, always visible in
+    /// session views so Terminal and GitHub actions are accessible everywhere.
+    pub(super) fn render_overview_button(
         &mut self,
         theme: &Theme,
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let Some(key) = self.github_target(cx) else {
+    ) -> AnyElement {
+        let target = self.github_target(cx);
+        if let Some(key) = target.clone() {
+            self.ensure_github_status(key, false, cx);
+        } else {
             self.github.key = None;
             self.github.status = None;
             self.github.status_checked = false;
             self.github.status_error = None;
             self.github.task = None;
-            return None;
-        };
-        self.ensure_github_status(key, false, cx);
-        let Some(status) = self.github.status.clone() else {
-            let failed = self.github.status_error.is_some();
-            return failed.then(|| self.render_github_status_retry(theme, cx));
-        };
+        }
 
-        let width = trigger_width(None);
-        let fade = "github-menu-trigger-fade";
+        let fade = "overview-menu-trigger-fade";
         let open = self.github_menu.get().is_some();
         let mut trigger = div()
-            .id("github-menu-trigger")
-            .h(px(28.0))
-            .w(px(width))
+            .id("overview-menu-trigger")
+            .size(px(28.0))
             .flex_none()
             .flex()
             .items_center()
             .justify_center()
-            .gap(px(5.0))
             .rounded(px(8.0))
             .border_1()
             .border_color(if open {
@@ -351,7 +350,7 @@ impl Shell {
             })
             .on_hover(motion::hover_listener(fade, cx.entity_id()))
             .tab_index(0)
-            .aria_label("GitHub: pull request, commits and changes")
+            .aria_label("Overview: terminal, pull request, commits and changes")
             // Inside the titlebar drag region: carve the rect out of it.
             .occlude()
             .on_mouse_down(
@@ -372,120 +371,194 @@ impl Shell {
                     _ => {}
                 }
             }))
-            .child(
-                icon(icons::DOCUMENT)
-                    .size(px(15.0))
-                    .text_color(theme.text.opacity(0.9)),
-            )
-            .child(chevron(open, theme));
+            .child(icon(icons::DOCUMENT).size(px(15.0)).text_color(if open {
+                theme.text
+            } else {
+                theme.text.opacity(0.9)
+            }));
         if open {
             let closing = self.github_menu.closing_since();
-            let menu = self.render_github_menu(&status, theme, cx);
+            let menu = self.render_overview_menu(target, theme, cx);
             // Right-aligned to the trigger: the card grows LEFT over the
             // conversation instead of covering the right pane.
             trigger = trigger.relative().child(popover::anchored_menu_below_end(
-                "github-menu",
+                "overview-menu",
                 menu,
                 closing,
                 8.0,
             ));
         }
-        let terminal_toggle = div()
-            .id("github-terminal-toggle")
-            .size(px(28.0))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(crate::theme::hairline(0.10))
-            .bg(motion::hover_blend(
-                "github-terminal-toggle-fade",
-                crate::theme::wash(0.03),
-                crate::theme::wash(0.11),
-            ))
-            .on_hover(motion::hover_listener(
-                "github-terminal-toggle-fade",
-                cx.entity_id(),
-            ))
-            .cursor_pointer()
-            .occlude()
-            .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
-                window.prevent_default()
-            })
-            .on_click(cx.listener(|this, _, window, cx| {
-                cx.stop_propagation();
-                this.toggle_terminal(window, cx);
-            }))
-            .child(
-                icon(icons::TERMINAL)
-                    .size(px(15.0))
-                    .text_color(theme.text_muted),
-            );
-        let controls = div()
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .child(trigger)
-            .child(terminal_toggle);
-        Some(controls.into_any_element())
+        trigger.into_any_element()
     }
 
-    /// The status lookup failed: keep a control in the slot so the lookup can
-    /// be retried instead of the button silently vanishing for the session.
-    fn render_github_status_retry(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let fade = "github-retry-trigger";
-        div()
-            .id("github-retry-trigger")
-            .h(px(28.0))
-            .w(px(GITHUB_RETRY_WIDTH))
-            .flex_none()
+    fn render_overview_menu(
+        &mut self,
+        target: Option<GitHubKey>,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let has_target = target.is_some();
+        let terminal_btn =
+            popover::menu_row(theme, false, "overview-terminal-toggle", cx.entity_id())
+                .id("overview-terminal-toggle")
+                .flex_1()
+                .min_w_0()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.close_github_menu(cx);
+                    this.toggle_terminal(window, cx);
+                }))
+                .child(
+                    icon(icons::TERMINAL)
+                        .size(px(15.0))
+                        .text_color(theme.text_muted),
+                )
+                .child(SharedString::from("Terminal"));
+
+        let mut action_bar = div()
             .flex()
+            .flex_row()
             .items_center()
-            .justify_center()
-            .gap(px(5.0))
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(crate::theme::hairline(0.10))
-            .bg(motion::hover_blend(
-                fade,
-                crate::theme::wash(0.03),
-                crate::theme::wash(0.11),
-            ))
-            .on_hover(motion::hover_listener(fade, cx.entity_id()))
-            .cursor_pointer()
-            .occlude()
-            .tab_index(0)
-            .aria_label("GitHub status unavailable — retry")
-            // Inside the titlebar drag region: carve the rect out of it.
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(|_, _, window, _| window.prevent_default()),
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                if let Some(key) = this.github_target(cx) {
-                    this.ensure_github_status(key, true, cx);
-                }
-                cx.notify();
-            }))
-            .child(
-                icon(icons::REFRESH)
-                    .size(px(15.0))
-                    .text_color(theme.warning),
-            )
-            .child(
+            .gap(px(4.0))
+            .mx(px(4.0))
+            .mb(px(2.0))
+            .child(terminal_btn);
+
+        if has_target {
+            let open_kiro = popover::menu_row(theme, false, "overview-open-kiro", cx.entity_id())
+                .id("overview-open-kiro")
+                .flex_none()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.close_github_menu(cx);
+                    this.request_open_project("kiro", cx);
+                }))
+                .child(
+                    icon(icons::FOLDER)
+                        .size(px(14.0))
+                        .text_color(theme.text_muted),
+                )
+                .child(SharedString::from("Open in Kiro"));
+
+            let ide_arrow = div()
+                .id("overview-open-ide-arrow")
+                .size(px(26.0))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.0))
+                .cursor_pointer()
+                .bg(motion::hover_blend(
+                    "overview-open-ide-arrow",
+                    crate::theme::wash(0.0),
+                    crate::theme::wash(0.10),
+                ))
+                .on_hover(motion::hover_listener(
+                    "overview-open-ide-arrow",
+                    cx.entity_id(),
+                ))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.github.ide_picker_open = !this.github.ide_picker_open;
+                    cx.notify();
+                }))
+                .child(chevron(self.github.ide_picker_open, theme));
+
+            action_bar = action_bar.child(open_kiro).child(ide_arrow);
+        }
+
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .child(popover::menu_heading(theme, "Overview"))
+            .child(action_bar);
+
+        if has_target && self.github.ide_picker_open {
+            body = body.child(
+                popover::menu_row(theme, false, "overview-open-vscode", cx.entity_id())
+                    .id("overview-open-vscode")
+                    .mx(px(4.0))
+                    .mb(px(2.0))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.close_github_menu(cx);
+                        this.request_open_project("vsCode", cx);
+                    }))
+                    .child(
+                        icon(icons::ARROW_UP_RIGHT)
+                            .size(px(14.0))
+                            .text_color(theme.text_muted),
+                    )
+                    .child(SharedString::from("Open in VS Code")),
+            );
+        }
+
+        if let Some(error) = &self.github.open_project_error {
+            body = body.child(
                 div()
-                    .text_size(px(11.5))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(theme.warning)
-                    .child(SharedString::from("Retry")),
-            )
+                    .px(px(12.0))
+                    .pb(px(4.0))
+                    .text_size(px(11.0))
+                    .text_color(theme.danger)
+                    .child(error.clone()),
+            );
+        }
+
+        if let Some(key) = target {
+            if let Some(status) = self.github.status.clone() {
+                body = body
+                    .child(divider())
+                    .child(self.render_github_menu_sections(&status, theme, cx));
+            } else if let Some(error) = self.github.status_error.clone() {
+                body = body.child(divider()).child(
+                    popover::menu_row(theme, false, "overview-github-retry", cx.entity_id())
+                        .id("overview-github-retry")
+                        .mx(px(4.0))
+                        .mb(px(2.0))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.ensure_github_status(key.clone(), true, cx);
+                            cx.notify();
+                        }))
+                        .child(
+                            icon(icons::REFRESH)
+                                .size(px(15.0))
+                                .text_color(theme.warning),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.0))
+                                .text_color(theme.text_muted)
+                                .child(error),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(11.5))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.warning)
+                                .child(SharedString::from("Retry")),
+                        ),
+                );
+            } else if self.github.task.is_some() {
+                body = body
+                    .child(divider())
+                    .child(empty_note("Loading GitHub status…", theme));
+            }
+        }
+
+        popover::popover_card(theme)
+            .w(px(MENU_WIDTH))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_github_menu(cx)))
+            .child(body)
             .into_any_element()
     }
 
-    fn render_github_menu(
+    fn render_github_menu_sections(
         &mut self,
         status: &GitHubStatus,
         theme: &Theme,
@@ -549,44 +622,6 @@ impl Shell {
 
         let mut body = div().flex().flex_col().child(header).child(divider());
 
-        body = body.child(
-            popover::menu_row(theme, false, "github-open-cursor", cx.entity_id())
-                .id("github-open-cursor")
-                .mx(px(4.0))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.close_github_menu(cx);
-                    this.request_open_in_cursor(cx);
-                }))
-                .child(
-                    div()
-                        .size(px(22.0))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(crate::theme::hairline(0.14))
-                        .child(
-                            icon(icons::CURSOR_MARK)
-                                .size(px(12.0))
-                                .text_color(theme.text),
-                        ),
-                )
-                .child(SharedString::from("Open in Cursor")),
-        );
-        if let Some(error) = &self.github.open_project_error {
-            body = body.child(
-                div()
-                    .px(px(12.0))
-                    .pb(px(4.0))
-                    .text_size(px(11.0))
-                    .text_color(theme.danger)
-                    .child(error.clone()),
-            );
-        }
-
         if self.github.branch_picker_open {
             body = body.child(self.github_branch_picker(status, theme, cx));
         }
@@ -614,20 +649,32 @@ impl Shell {
         );
         if self.github.pr_expanded {
             match &status.pull_request {
-                Some(pr) => body = body.child(self.github_pr_card(pr, &status.branch, theme, cx)),
+                Some(pr) => {
+                    body = body.child(self.github_pr_card(
+                        pr,
+                        &status.branch,
+                        &status.repo_url,
+                        status.insertions,
+                        status.deletions,
+                        theme,
+                        cx,
+                    ))
+                }
                 None if !detached => {
-                    let url = format!(
-                        "{}/compare/{}?expand=1",
-                        status.repo_url,
-                        encode_ref(&status.branch)
-                    );
+                    let branch = status.branch.clone();
                     body = body.child(
                         popover::menu_row(theme, false, "github-create-pr", cx.entity_id())
                             .id("github-create-pr")
                             .mx(px(4.0))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.open_url(&url);
+                                cx.stop_propagation();
                                 this.close_github_menu(cx);
+                                let prompt = format!(
+                                    "Create a pull request for the current changes on branch `{branch}`."
+                                );
+                                this.composer.update(cx, |composer, cx| {
+                                    composer.submit_text(prompt, cx);
+                                });
                             }))
                             .child(
                                 div()
@@ -845,11 +892,7 @@ impl Shell {
                 }),
         );
 
-        popover::popover_card(theme)
-            .w(px(MENU_WIDTH))
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_github_menu(cx)))
-            .child(body)
-            .into_any_element()
+        body.into_any_element()
     }
 
     /// Branch selector for read-only browsing of the repo's branches.
@@ -1027,6 +1070,9 @@ impl Shell {
         &self,
         pr: &GitHubPullRequest,
         branch: &str,
+        repo_url: &str,
+        insertions: u64,
+        deletions: u64,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -1040,7 +1086,13 @@ impl Shell {
         } else {
             (theme.success, "All checks passed".to_string())
         };
-        let url = pr.url.clone();
+        let pr_surface = PullRequestSurface {
+            pr: pr.clone(),
+            branch: branch.to_string(),
+            repo_url: repo_url.to_string(),
+            insertions,
+            deletions,
+        };
         let fade = "github-pr-card";
         div()
             .id("github-pr-card")
@@ -1061,8 +1113,9 @@ impl Shell {
             ))
             .on_hover(motion::hover_listener(fade, cx.entity_id()))
             .on_click(cx.listener(move |this, _, _, cx| {
-                cx.open_url(&url);
+                cx.stop_propagation();
                 this.close_github_menu(cx);
+                this.open_pull_request_surface(pr_surface.clone(), cx);
             }))
             .child(
                 div()
@@ -1142,18 +1195,267 @@ impl Shell {
                     }),
             )
     }
+
+    pub(super) fn render_pull_request_surface(
+        &self,
+        surface: &PullRequestSurface,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pr = &surface.pr;
+        let color = pr_state_color(pr, theme);
+        let state = pr_state_label(pr);
+        let checks = pr.checks;
+        let (checks_color, checks_label) = if checks.failed > 0 {
+            (theme.danger, format!("{} failing", checks.failed))
+        } else if checks.pending > 0 {
+            (theme.warning, format!("{} running", checks.pending))
+        } else {
+            (theme.success, "All checks passed".to_string())
+        };
+        let repo_name = surface
+            .repo_url
+            .strip_prefix("https://github.com/")
+            .unwrap_or(&surface.repo_url)
+            .to_string();
+        let can_open_working_tree_diff = self.state.read(cx).selected_chat_row().is_some()
+            && self.github.checkout_branch.as_deref() == Some(surface.branch.as_str());
+        let url = pr.url.clone();
+
+        div()
+            .size_full()
+            .p(px(16.0))
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .px(px(8.0))
+                            .py(px(2.0))
+                            .rounded_full()
+                            .bg(color.opacity(0.16))
+                            .text_size(px(11.5))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(color)
+                            .child(icon(icons::PULL_REQUEST).size(px(12.0)).text_color(color))
+                            .child(SharedString::from(state)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(theme.text_muted)
+                            .child(SharedString::from(format!("#{}", pr.number))),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("pr-surface-open-browser")
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(crate::theme::hairline(0.12))
+                            .text_size(px(11.5))
+                            .text_color(theme.text_muted)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(crate::theme::wash(0.08)).text_color(theme.text))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.open_url(&url);
+                            }))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child("GitHub")
+                            .child(
+                                icon(icons::ARROW_UP_RIGHT)
+                                    .size(px(11.0))
+                                    .text_color(theme.text_muted),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(16.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme.text)
+                    .child(SharedString::from(pr.title.clone())),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .p(px(12.0))
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(crate::theme::hairline(0.10))
+                    .bg(crate::theme::wash(0.03))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_muted)
+                                    .child("Repository"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.text)
+                                    .child(SharedString::from(repo_name)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_muted)
+                                    .child("Branches"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_family(theme.font_mono.clone())
+                                    .text_color(theme.text)
+                                    .child(SharedString::from(if pr.base_ref.is_empty() {
+                                        surface.branch.clone()
+                                    } else {
+                                        format!("{} ← {}", pr.base_ref, surface.branch)
+                                    })),
+                            ),
+                    )
+                    .when(checks.total() > 0, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(theme.text_muted)
+                                        .child("Checks"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .text_size(px(12.0))
+                                        .child(check_dot(checks_color))
+                                        .child(SharedString::from(checks_label))
+                                        .child(div().text_color(theme.text_faint).child(
+                                            SharedString::from(format!(
+                                                "{}/{}",
+                                                checks.passed,
+                                                checks.total()
+                                            )),
+                                        )),
+                                ),
+                        )
+                    })
+                    .when_some(pr.review_decision.as_ref(), |el, decision| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(theme.text_muted)
+                                        .child("Review"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(theme.text)
+                                        .child(SharedString::from(decision.replace('_', " "))),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_muted)
+                                    .child("Changes"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .font_family(theme.font_mono.clone())
+                                    .text_size(px(12.0))
+                                    .child(div().text_color(theme.success).child(
+                                        SharedString::from(format!("+{}", surface.insertions)),
+                                    ))
+                                    .child(div().text_color(theme.danger).child(
+                                        SharedString::from(format!("−{}", surface.deletions)),
+                                    )),
+                            ),
+                    ),
+            )
+            .when(can_open_working_tree_diff, |el| {
+                el.child(
+                    div()
+                        .id("pr-surface-open-diff")
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(crate::theme::hairline(0.12))
+                        .bg(crate::theme::wash(0.05))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(crate::theme::wash(0.10)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_working_tree_diff(cx);
+                        }))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.0))
+                        .text_size(px(12.5))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .child(
+                            icon(icons::FILE_DIFF)
+                                .size(px(14.0))
+                                .text_color(theme.text_muted),
+                        )
+                        .child("View working tree diff"),
+                )
+            })
+            .into_any_element()
+    }
 }
 
 const MENU_WIDTH: f32 = 340.0;
-
-/// Exact trigger width: icon + chevron, plus the `#N` badge when a PR exists.
-fn trigger_width(badge: Option<&str>) -> f32 {
-    match badge {
-        // dot 6 + gap 4 + ~7px per glyph at 11.5px + gap 5
-        Some(label) => GITHUB_BUTTON_WIDTH + 15.0 + 7.0 * label.chars().count() as f32,
-        None => GITHUB_BUTTON_WIDTH,
-    }
-}
 
 fn pr_state_color(pr: &GitHubPullRequest, theme: &Theme) -> gpui::Hsla {
     match pr.state.as_str() {
@@ -1262,6 +1564,7 @@ fn check_dot(color: gpui::Hsla) -> impl IntoElement {
 }
 
 /// Percent-encode the few characters that would break a GitHub ref URL.
+#[cfg(test)]
 fn encode_ref(branch: &str) -> String {
     let mut out = String::with_capacity(branch.len());
     for ch in branch.chars() {

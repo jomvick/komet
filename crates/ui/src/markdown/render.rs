@@ -510,6 +510,7 @@ pub struct FlatText {
     pub runs: Vec<TextRun>,
     pub links: Vec<(Range<usize>, String)>,
     pub code_ranges: Vec<Range<usize>>,
+    pub file_ranges: Vec<Range<usize>>,
 }
 
 /// Inline-code tint (round 9): the original is neutral (chat-view.tsx mdTheme
@@ -547,6 +548,7 @@ fn flatten_runs_weighted(runs: &[InlineRun], theme: &Theme, base_weight: FontWei
     let mut out: Vec<TextRun> = Vec::with_capacity(runs.len());
     let mut links: Vec<(Range<usize>, String)> = Vec::new();
     let mut code_ranges: Vec<Range<usize>> = Vec::new();
+    let mut file_ranges: Vec<Range<usize>> = Vec::new();
     for run in runs {
         if run.text.is_empty() {
             continue;
@@ -568,19 +570,28 @@ fn flatten_runs_weighted(runs: &[InlineRun], theme: &Theme, base_weight: FontWei
         } else {
             FontStyle::Normal
         };
-        // Links take the accent marker tone with a thin underline — the hue
-        // is gone (ivory/slate), so the underline carries the affordance.
         let is_link = run.style.link.is_some();
-        // Inline code reads as the selected accent (see `inline_code_text`); links take the
-        // accent; everything else stays the monochrome foreground.
-        let color = if run.style.code {
-            inline_code_text(theme)
-        } else if is_link {
+        let is_file_link = run
+            .style
+            .link
+            .as_deref()
+            .is_some_and(|url| url.starts_with(super::parser::WORKSPACE_FILE_SCHEME));
+        // Inline code reads as the selected accent (see `inline_code_text`);
+        // indexed workspace file pills and links take Komet's accent color;
+        // everything else stays the monochrome foreground.
+        let color = if is_file_link || is_link {
             theme.accent
+        } else if run.style.code {
+            inline_code_text(theme)
         } else {
             theme.text
         };
-        if run.style.code {
+        if is_file_link {
+            match file_ranges.last_mut() {
+                Some(range) if range.end == start => range.end = text.len(),
+                _ => file_ranges.push(start..text.len()),
+            }
+        } else if run.style.code {
             // Merge adjacent code runs into one wash box (like links below).
             match code_ranges.last_mut() {
                 Some(range) if range.end == start => range.end = text.len(),
@@ -609,7 +620,7 @@ fn flatten_runs_weighted(runs: &[InlineRun], theme: &Theme, base_weight: FontWei
             // underlay (`code_wash_underlay`) — a run background here could
             // only be a square box.
             background_color: None,
-            underline: is_link.then_some(UnderlineStyle {
+            underline: (is_link && !is_file_link).then_some(UnderlineStyle {
                 color: Some(theme.accent),
                 thickness: px(1.0),
                 wavy: false,
@@ -625,6 +636,7 @@ fn flatten_runs_weighted(runs: &[InlineRun], theme: &Theme, base_weight: FontWei
         runs: out,
         links,
         code_ranges,
+        file_ranges,
     }
 }
 
@@ -701,8 +713,11 @@ fn flat_text_element(
     // that drive text selection (round 18; see markdown/selection.rs).
     let sel_key: std::sync::Arc<str> = format!("{}:{ix}", opts.row_key).into();
     let code_ranges = flat.code_ranges.clone();
+    let file_ranges = flat.file_ranges.clone();
     let flat_text = flat.text.clone();
     let wash = inline_code_wash(theme);
+    let file_wash = theme.accent.opacity(0.11);
+    let file_border = theme.accent.opacity(0.28);
     let sel_wash = selection_wash(theme);
     let underlay = canvas(
         |_, _, _| (),
@@ -715,6 +730,18 @@ fn flat_text_element(
                         wash,
                         px(0.0),
                         gpui::transparent_black(),
+                        BorderStyle::default(),
+                    ));
+                }
+            }
+            for range in &file_ranges {
+                for rect in range_rects(&layout, range, 3.0, 1.5) {
+                    window.paint_quad(quad(
+                        rect,
+                        px(5.0),
+                        file_wash,
+                        px(1.0),
+                        file_border,
                         BorderStyle::default(),
                     ));
                 }

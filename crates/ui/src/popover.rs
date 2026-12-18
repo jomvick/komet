@@ -302,7 +302,7 @@ pub fn classify_key(key: &str, cmd: bool, ctrl: bool) -> MenuKey {
 /// tone the reference composites to on the dark panels (~#161616).
 /// Corner radius of every floating card. The frost wrapper masks its backdrop
 /// blur to the same value, so the two must agree.
-pub const CARD_RADIUS: f32 = 12.0;
+pub const CARD_RADIUS: f32 = 14.0;
 
 pub fn popover_card(theme: &Theme) -> gpui::Div {
     let card = div()

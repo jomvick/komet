@@ -79,6 +79,67 @@ export const faq = [
   },
 ];
 
+export const releases = [
+  {
+    version: "v1.3.9",
+    date: "Dec 12, 2026",
+    highlights: [
+      "Standalone threads and a device switcher for moving between machines",
+      "Local speech dictation for prompts",
+      "Browser history and profile import",
+      "Live quota for Antigravity via `agy usage --json`",
+      "Redesigned settings, theme controls and model picker",
+      "Project quick actions; simplified voice and shell navigation",
+    ],
+  },
+  {
+    version: "v1.3.8",
+    date: "Dec 6, 2026",
+    highlights: [
+      "Local automation workflows — scheduled and event-triggered runs with read-only and edit modes",
+      "Model selection and run history per automation",
+      "CodexBar-style usage pace and live usage motion",
+      "Sharper frames on HiDPI displays; fused model and traits pickers",
+    ],
+  },
+  {
+    version: "v1.3.7",
+    date: "Nov 27, 2026",
+    highlights: [
+      "Browser surface rewritten on CDP — downloads, network log, agent-driven browsing and user annotations",
+      "`komet sync migrate` drives the s2 → chat2 cutover on demand",
+      "Second chat, context surfaces and responsive panes",
+    ],
+  },
+  {
+    version: "v1.3.6",
+    date: "Nov 18, 2026",
+    highlights: [
+      "First-run onboarding flow",
+      "ASCII wallpaper and background effect controls",
+      "Settings consolidated into General, plus a dedicated Browser page",
+      "Account-aware local usage for all agents; native folder picker",
+    ],
+  },
+  {
+    version: "v1.3.5",
+    date: "Nov 13, 2026",
+    highlights: [
+      "Opt-in semantic memory and predictive context",
+      "Multi-account switching for CLI providers with hardened login flows",
+      "Usage dashboard gauges, per-account attribution and quota history",
+    ],
+  },
+  {
+    version: "v1.3.4",
+    date: "Nov 10, 2026",
+    highlights: [
+      "Browser rewritten on CDP — Chrome headless plus screencast",
+      "Bounded CPU and RAM: wake channels, CDP parking, shared Chrome pool",
+    ],
+  },
+];
+
 export const platforms = [
   {
     os: "Linux",

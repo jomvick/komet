@@ -851,6 +851,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/registry/:room/ws", get(registry_ws_handler))
         .route("/device/:room/ws", get(device_ws_handler))
+        .route("/device/:room/status", get(device_relay::status_handler))
         .route("/device/:room/nudge", post(device_relay::nudge_handler))
         .route("/blob/:chat/:part", get(get_blob).put(put_blob))
         .with_state(state)
@@ -1170,6 +1171,29 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn device_status_requires_bearer_and_reports_host_connection() {
+        let root = tempfile::tempdir().unwrap();
+        let state = test_state(root.path());
+        let app = router(state);
+
+        let unauthenticated = Request::builder()
+            .uri("/device/dev-1/status")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(unauthenticated).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let response = app
+            .oneshot(request(Method::GET, "/device/dev-1/status", ""))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["hostConnected"], false);
     }
 
     #[tokio::test]

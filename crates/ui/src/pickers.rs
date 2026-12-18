@@ -403,6 +403,7 @@ pub struct Pickers {
     /// Models-list scroll — keyboard nav keeps the highlighted row in view
     /// (`scroll_to_item`; the add-space palette standard).
     model_scroll: gpui::ScrollHandle,
+    pub(crate) pending_workspace_switch: Option<String>,
     /// Reasoning and model options can outgrow their popover's fixed height.
     model_traits_scroll: gpui::ScrollHandle,
     /// Shared search / URL / name input, reused across popovers.
@@ -574,6 +575,7 @@ impl Pickers {
             space_device: None,
             space_env: None,
             model_scroll: gpui::ScrollHandle::new(),
+            pending_workspace_switch: None,
             model_traits_scroll: gpui::ScrollHandle::new(),
             search,
             search_reset_muted: false,
@@ -842,6 +844,11 @@ impl Pickers {
         self.worktrees_only = true;
         self.active = self.selected_ref_index(cx);
         cx.notify();
+    }
+
+    /// Open the searchable project switcher from the global titlebar.
+    pub fn open_project_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle(PickerKind::Space, window, cx);
     }
 
     fn toggle(&mut self, kind: PickerKind, window: &mut Window, cx: &mut Context<Self>) {
@@ -2099,86 +2106,128 @@ impl Pickers {
             .unwrap_or(0)
     }
 
-    /// The device popover: search + one row per device (name, muted "offline"
-    /// tag, check on the canvas's effective device).
+    /// The machine/workspace popover: search + one row per machine (This Computer
+    /// plus any paired/VM workspaces), and `+ Add machine…` at the bottom.
     fn render_device_popover(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::of(cx).clone();
-        let now = chrono::Utc::now();
-        let rows = self.filtered_device_rows(cx);
-        let (effective, local, online): (Option<String>, Option<String>, Vec<bool>) = {
+        let query = self.search.read(cx).text().to_string().to_lowercase();
+        let (workspaces, active_workspace, env_devices) = {
             let state = self.state.read(cx);
             (
-                state.effective_device_id(),
-                state.local_device_id.clone(),
-                rows.iter()
-                    .map(|d| state.device_online(&d.id, now))
-                    .collect(),
+                state.workspace_switcher(),
+                state.active_workspace.clone(),
+                state.env_devices.clone(),
             )
         };
+        let filtered: Vec<_> = workspaces
+            .into_iter()
+            .filter(|w| {
+                if query.is_empty() {
+                    return true;
+                }
+                let device_name = env_devices
+                    .get(&w.id)
+                    .and_then(|devs| devs.first())
+                    .map(|d| d.name.as_str())
+                    .unwrap_or("");
+                let display = if w.id == komet_engine::environments::LOCAL_ENV_ID {
+                    format!("this computer {}", w.label)
+                } else {
+                    format!("{} {}", w.label, device_name)
+                };
+                display.to_lowercase().contains(&query)
+            })
+            .collect();
         let active = self.active;
-        let body: AnyElement =
-            if rows.is_empty() {
-                div()
-                    .p(px(Theme::SPACE_SM))
-                    .text_size(px(12.0))
-                    .text_color(theme.text_faint)
-                    .child(SharedString::from("No devices match."))
-                    .into_any_element()
-            } else {
-                div()
-                    .id("device-list")
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .max_h(px(224.0))
-                    .overflow_y_scroll()
-                    .children(rows.into_iter().zip(online).enumerate().map(
-                        |(ix, (device, online))| {
-                            let is_local = local.as_deref() == Some(device.id.as_str());
-                            let label: SharedString = device.name.clone().into();
-                            let is_selected = effective.as_deref() == Some(device.id.as_str());
-                            let pick_id = device.id.clone();
-                            popover::menu_row_nav(
-                                &theme,
-                                is_selected,
-                                ix == active,
-                                format!("device-row-{ix}"),
-                                cx.entity_id(),
-                            )
-                            .id(("device-row", ix))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.pick_device(pick_id.clone(), cx);
-                            }))
-                            .child(div().flex_1().min_w_0().truncate().child(label))
-                            // The local device wears a muted right-aligned "You"
-                            // instead of a "(this device)" suffix in the name.
-                            .when(is_local, |el| {
-                                el.child(
-                                    div()
-                                        .flex_none()
-                                        .text_size(px(10.0))
-                                        .text_color(theme.text_muted.opacity(0.45))
-                                        .child(SharedString::from("You")),
-                                )
-                            })
-                            // Disconnected glyph, not the word (user request).
-                            .when(!online, |el| {
-                                el.child(
-                                    crate::icons::icon(crate::icons::WIFI_OFF)
-                                        .size(px(12.0))
-                                        .flex_none()
-                                        .text_color(theme.warning.opacity(0.8)),
-                                )
-                            })
-                        },
-                    ))
-                    .into_any_element()
-            };
+        let body: AnyElement = if filtered.is_empty() {
+            div()
+                .p(px(Theme::SPACE_SM))
+                .text_size(px(12.0))
+                .text_color(theme.text_faint)
+                .child(SharedString::from("No machines match."))
+                .into_any_element()
+        } else {
+            div()
+                .id("device-list")
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .max_h(px(224.0))
+                .overflow_y_scroll()
+                .children(filtered.into_iter().enumerate().map(|(ix, ws)| {
+                    let is_local = ws.id == komet_engine::environments::LOCAL_ENV_ID;
+                    let is_selected = ws.id == active_workspace;
+                    let device_name = env_devices
+                        .get(&ws.id)
+                        .and_then(|devs| devs.first())
+                        .map(|d| d.name.clone());
+                    let label: SharedString = if is_local {
+                        SharedString::from("This Computer")
+                    } else if !ws.label.trim().is_empty() {
+                        ws.label.clone().into()
+                    } else {
+                        device_name
+                            .clone()
+                            .unwrap_or_else(|| "Remote machine".to_string())
+                            .into()
+                    };
+                    let secondary: Option<SharedString> = if is_local {
+                        Some(SharedString::from(ws.label.clone()))
+                    } else {
+                        device_name
+                            .filter(|name| name != label.as_ref())
+                            .map(SharedString::from)
+                    };
+                    let env_id = ws.id.clone();
+                    popover::menu_row_nav(
+                        &theme,
+                        is_selected,
+                        ix == active,
+                        format!("device-row-{ix}"),
+                        cx.entity_id(),
+                    )
+                    .id(("device-row", ix))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.pending_workspace_switch = Some(env_id.clone());
+                        this.close(cx);
+                        cx.notify();
+                    }))
+                    .child(div().flex_1().min_w_0().truncate().child(label))
+                    .when_some(secondary, |el, text| {
+                        el.child(
+                            div()
+                                .flex_none()
+                                .max_w(px(90.0))
+                                .truncate()
+                                .text_size(px(10.0))
+                                .text_color(theme.text_muted.opacity(0.45))
+                                .child(text),
+                        )
+                    })
+                }))
+                .into_any_element()
+        };
         div()
             .flex()
             .flex_col()
             .child(self.search_box(&theme))
             .child(body)
+            .child(popover::menu_separator())
+            .child(
+                popover::menu_row(&theme, false, "device-add-machine", cx.entity_id())
+                    .id("device-add-machine")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close(cx);
+                        window.dispatch_action(Box::new(crate::shell::OpenAddMachine), cx);
+                    }))
+                    .child(
+                        crate::icons::icon(crate::icons::PLUS)
+                            .size(px(13.0))
+                            .flex_none()
+                            .text_color(theme.text_muted),
+                    )
+                    .child(SharedString::from("Add machine…")),
+            )
             .into_any_element()
     }
 
@@ -2615,7 +2664,7 @@ impl Pickers {
         // hover/open wash — no border, no caret; the actions row stays quiet.
         div()
             .id(id)
-            .h(px(32.0))
+            .h(px(26.0))
             .max_w(px(208.0))
             // Shrinkable under row pressure — four footer chips share one
             // line; without min_w_0 they overflowed and painted overlapped.
@@ -2623,9 +2672,9 @@ impl Pickers {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(6.0))
-            .px(px(10.0))
-            .rounded(px(8.0))
+            .gap(px(5.0))
+            .px(px(8.0))
+            .rounded(px(7.0))
             .text_size(px(12.0))
             .font_weight(gpui::FontWeight::MEDIUM)
             // komet composer/styles.tsx `pill`: `transition-colors` — the wash
@@ -2656,7 +2705,7 @@ impl Pickers {
             .when_some(chip_icon, |el, (path, tint)| {
                 el.child(
                     crate::icons::icon(path)
-                        .size(px(16.0))
+                        .size(px(13.0))
                         .text_color(tint.unwrap_or(theme.text_muted)),
                 )
             })
@@ -2694,15 +2743,15 @@ impl Pickers {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(6.0))
-            .px(px(8.0))
+            .gap(px(5.0))
+            .px(px(6.0))
             .rounded(px(6.0))
-            .text_size(px(12.0))
+            .text_size(px(11.5))
             .font_weight(gpui::FontWeight::MEDIUM)
             .text_color(motion::hover_blend(
                 id,
                 theme.text_muted.opacity(0.7),
-                theme.text.opacity(0.8),
+                theme.text.opacity(0.85),
             ))
             .bg(if open {
                 theme.element_hover
@@ -2720,17 +2769,15 @@ impl Pickers {
             .on_click(cx.listener(move |this, _, window, cx| this.toggle(kind, window, cx)))
             .child(
                 crate::icons::icon(icon_path)
-                    .size(px(12.0))
+                    .size(px(11.5))
                     .text_color(theme.text_muted.opacity(0.7)),
             )
             .child(div().min_w_0().truncate().child(label))
-            .when(kind != PickerKind::Space, |el| {
-                el.child(
-                    crate::icons::icon(crate::icons::ALT_ARROW_DOWN)
-                        .size(px(12.0))
-                        .text_color(theme.text_muted.opacity(0.5)),
-                )
-            })
+            .child(
+                crate::icons::icon(crate::icons::ALT_ARROW_DOWN)
+                    .size(px(10.0))
+                    .text_color(theme.text_muted.opacity(0.5)),
+            )
     }
 
     /// A read-only footer label (locked sessions — t3code's
@@ -2747,14 +2794,14 @@ impl Pickers {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(6.0))
-            .px(px(8.0))
-            .text_size(px(12.0))
+            .gap(px(5.0))
+            .px(px(6.0))
+            .text_size(px(11.5))
             .font_weight(gpui::FontWeight::MEDIUM)
             .text_color(theme.text_muted.opacity(0.6))
             .child(
                 crate::icons::icon(icon_path)
-                    .size(px(12.0))
+                    .size(px(11.5))
                     .text_color(theme.text_muted.opacity(0.6)),
             )
             .child(div().min_w_0().truncate().child(label))
@@ -2875,6 +2922,236 @@ impl Pickers {
     /// The checkout-kind + ref toolbar, only when the picked (or session's)
     /// project has git. Draft controls sit above the new-session prompt;
     /// existing sessions keep their read-only toolbar below the composer.
+    /// Antigravity-inspired top bar above the composer input box for new
+    /// sessions (`[Device ⌄] [Project ⌄] [Branch ⌄]`). Open sessions omit the
+    /// top bar and render only the context sphere below the composer.
+    pub fn render_top_bar(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let theme = Theme::of(cx).clone();
+        let (space, has_session) = {
+            let state = self.state.read(cx);
+            let space = state.selected_space_row().cloned();
+            let has_session = state
+                .selected_chat
+                .as_ref()
+                .and_then(|_| state.selected_chat_row())
+                .is_some();
+            (space, has_session)
+        };
+        if has_session {
+            return None;
+        }
+        let closing = self.open.closing_since();
+
+        // New-session draft: interactive Device, Project, and (when git) Branch/Checkout pickers.
+        let git = space.as_ref().is_some_and(|s| s.git_detected);
+        if git {
+            self.ensure_refs(false, cx);
+        }
+        let mut overlay: Option<(PickerKind, AnyElement)> = match self.mounted_kind() {
+            Some(PickerKind::Device) => {
+                let content = self.render_device_popover(cx);
+                Some((PickerKind::Device, self.popover_frame(224.0, content, cx)))
+            }
+            Some(PickerKind::Space) => {
+                let content = self.render_space_popover(cx);
+                Some((PickerKind::Space, self.popover_frame(480.0, content, cx)))
+            }
+            Some(PickerKind::Branch) if git => {
+                let content = self.render_branch_popover(window, cx);
+                Some((PickerKind::Branch, self.popover_frame(320.0, content, cx)))
+            }
+            Some(PickerKind::Checkout) if git => {
+                let content = self.render_checkout_popover(cx);
+                Some((PickerKind::Checkout, self.popover_frame(224.0, content, cx)))
+            }
+            _ => None,
+        };
+
+        let (device_label, offline) = {
+            let state = self.state.read(cx);
+            let label = if state.is_local_workspace() {
+                "This Computer".to_string()
+            } else {
+                state.active_workspace_label()
+            };
+            let offline = !state.is_local_workspace()
+                && state
+                    .workspace_row(&state.active_workspace)
+                    .is_some_and(|w| w.status != crate::state::WorkspaceStatus::Online);
+            (SharedString::from(label), offline)
+        };
+        let device_chip = self
+            .footer_chip(
+                PickerKind::Device,
+                "picker-device-top",
+                crate::icons::MONITOR,
+                device_label,
+                &theme,
+                cx,
+            )
+            .when(offline, |el| el.text_color(theme.warning.opacity(0.8)));
+
+        let (project_label, project_icon): (SharedString, &'static str) = {
+            let state = self.state.read(cx);
+            if state.no_project {
+                (SharedString::from("Chat"), crate::icons::CHAT_ROUND_LINE)
+            } else {
+                (
+                    state
+                        .selected_space_row()
+                        .map(|s| s.display_name().to_string())
+                        .unwrap_or_else(|| "No project".to_string())
+                        .into(),
+                    crate::icons::FOLDER,
+                )
+            }
+        };
+        let project_chip = self.footer_chip(
+            PickerKind::Space,
+            "picker-project-top",
+            project_icon,
+            project_label,
+            &theme,
+            cx,
+        );
+
+        let mut left = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .min_w_0()
+            .gap(px(6.0))
+            .child(attach_overlay(
+                device_chip,
+                &mut overlay,
+                PickerKind::Device,
+                "device-popover",
+                closing,
+            ))
+            .child(attach_overlay(
+                project_chip,
+                &mut overlay,
+                PickerKind::Space,
+                "project-popover",
+                closing,
+            ));
+
+        if git {
+            let ref_chip = self.footer_chip(
+                PickerKind::Branch,
+                "picker-branch-top",
+                crate::icons::GIT_BRANCH,
+                self.ref_label(),
+                &theme,
+                cx,
+            );
+            left = left.child(attach_overlay(
+                ref_chip,
+                &mut overlay,
+                PickerKind::Branch,
+                "branch-popover",
+                closing,
+            ));
+        }
+
+        Some(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .px(px(8.0))
+                .pt(px(2.0))
+                .pb(px(5.0))
+                .child(left)
+                .into_any_element(),
+        )
+    }
+
+    /// Context-usage sphere rendered below the composer in an open session.
+    pub fn render_session_context_footer(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let theme = Theme::of(cx).clone();
+        let (chat_harness, chat_model, context_stats) = {
+            let state = self.state.read(cx);
+            let session = state
+                .selected_chat
+                .as_ref()
+                .and_then(|_| state.selected_chat_row())?;
+            (
+                session.config.as_ref().map(|c| c.harness),
+                session
+                    .config
+                    .as_ref()
+                    .and_then(|c| c.model.as_deref())
+                    .map(str::to_string),
+                state.current_context_usage(),
+            )
+        };
+        let closing = self.open.closing_since();
+        let is_context_open = self.open_kind() == Some(PickerKind::ContextUsage);
+        let context_chip = div()
+            .id("context-usage-ring")
+            .flex()
+            .items_center()
+            .justify_center()
+            .px(px(6.0))
+            .py(px(2.0))
+            .rounded_lg()
+            .cursor_pointer()
+            .hover(|s| s.bg(theme.element_hover))
+            .when(is_context_open, |s| s.bg(theme.element_active))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.toggle(PickerKind::ContextUsage, window, cx);
+                }),
+            )
+            .child(crate::context_usage::render_context_ring(
+                &context_stats,
+                &theme,
+            ));
+        let mut overlay: Option<(PickerKind, AnyElement)> = if is_context_open {
+            let popover_theme = Theme::of(cx).clone();
+            let content = crate::context_usage::render_context_popover(
+                &context_stats,
+                &self.state.read(cx).thread_compactions(),
+                chat_harness,
+                chat_model.as_deref(),
+                &popover_theme,
+            );
+            Some((
+                PickerKind::ContextUsage,
+                self.popover_frame(280.0, content, cx),
+            ))
+        } else {
+            None
+        };
+        Some(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .px(px(10.0))
+                .mb(px(-8.0))
+                .child(attach_overlay_end(
+                    context_chip,
+                    &mut overlay,
+                    PickerKind::ContextUsage,
+                    "context-popover",
+                    closing,
+                ))
+                .into_any_element(),
+        )
+    }
+
     pub fn render_footer(
         &mut self,
         window: &mut Window,
@@ -4604,16 +4881,6 @@ impl Render for Pickers {
             None => None,
         };
 
-        // Left cluster: empty — the device/project pickers live in the
-        // composer FOOTER row alongside checkout + ref.
-        // The model chip opens the list; hovering a row previews its traits.
-        // The composer appends attach + send after this element.
-        let left = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .min_w_0()
-            .gap(px(4.0));
         let model_chip = self.trigger_chip(
             PickerKind::HarnessModel,
             model_label,
@@ -4623,19 +4890,25 @@ impl Render for Pickers {
             &theme,
             cx,
         );
-        let right = div()
+        let left = div()
             .flex()
             .flex_row()
             .items_center()
-            .flex_none()
+            .min_w_0()
             .gap(px(4.0))
-            .child(attach_overlay_end(
+            .child(attach_overlay(
                 model_chip,
                 &mut overlay,
                 PickerKind::HarnessModel,
                 "model-popover",
                 closing,
             ));
+        let right = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_none()
+            .gap(px(4.0));
         div()
             .w_full()
             .min_w_0()

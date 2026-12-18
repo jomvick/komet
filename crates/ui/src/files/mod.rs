@@ -308,19 +308,27 @@ impl Render for FilesSurface {
                     .child("Select a file from the navigation")
                     .into_any_element()
             };
+            let total_w = self.preview.width_cell().get();
+            let max_tree_w = if total_w > 320.0 {
+                (total_w - 140.0).max(160.0)
+            } else {
+                260.0
+            };
+            let tree_w = self.preview.tree_width().clamp(140.0, max_tree_w);
             div()
                 .size_full()
                 .min_w_0()
                 .flex()
                 .child(
                     div()
-                        .w(px(220.0))
+                        .w(px(tree_w))
                         .h_full()
                         .flex_none()
                         .border_r_1()
                         .border_color(theme.border)
                         .child(tree_pane),
                 )
+                .child(self.preview_split_handle(cx))
                 .child(div().flex_1().min_w_0().h_full().child(main))
                 .into_any_element()
         } else if wide {
@@ -383,24 +391,21 @@ impl Render for FilesSurface {
             .relative()
             .flex()
             .bg(crate::theme::ink(0.0))
-            .when(is_editor, |element| {
-                element
-                    .on_drag_move(cx.listener(Self::on_preview_split_drag))
-                    .child(
-                        gpui::canvas(
-                            move |bounds, _, cx| {
-                                let width = f32::from(bounds.size.width);
-                                if (measured_width.get() - width).abs() > 1.0 {
-                                    measured_width.set(width);
-                                    entity.update(cx, |_, cx| cx.notify());
-                                }
-                            },
-                            |_, _, _, _| {},
-                        )
-                        .absolute()
-                        .inset_0(),
-                    )
-            })
+            .on_drag_move(cx.listener(Self::on_preview_split_drag))
+            .child(
+                gpui::canvas(
+                    move |bounds, _, cx| {
+                        let width = f32::from(bounds.size.width);
+                        if (measured_width.get() - width).abs() > 1.0 {
+                            measured_width.set(width);
+                            entity.update(cx, |_, cx| cx.notify());
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
             .child(body)
             .children(editor_context_menu)
     }

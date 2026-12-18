@@ -489,10 +489,10 @@ impl Theme {
     pub const TRANSCRIPT_FADE_BAND: f32 = 24.0;
     /// Message bubble corner radius.
     pub const BUBBLE_RADIUS: f32 = 16.0;
-    /// Panel / card corner radius.
-    pub const PANEL_RADIUS: f32 = 10.0;
-    /// Small control radius (buttons, chips).
-    pub const CONTROL_RADIUS: f32 = 6.0;
+    /// Panel / card corner radius (`--radius-card`).
+    pub const PANEL_RADIUS: f32 = 14.0;
+    /// Small control radius (buttons, chips, `--radius-control`).
+    pub const CONTROL_RADIUS: f32 = 8.0;
     /// Base spacing steps.
     pub const SPACE_XS: f32 = 4.0;
     pub const SPACE_SM: f32 = 8.0;
@@ -639,19 +639,19 @@ impl Theme {
     pub fn dark() -> Self {
         Self {
             appearance: Appearance::Dark,
-            bg: grey(25),      // main panel — sampled #191919
-            surface: grey(31), // shell / sidebar — sampled #1f1f1f
-            surface_raised: neutral(0.27),
-            surface_card: grey(26),
-            surface_dialog: grey(29),
-            surface_overlay: grey(32),
-            element_hover: hsla(0.0, 0.0, 0.92, 0.11),
-            element_active: hsla(0.0, 0.0, 0.92, 0.16),
-            border: hsla(0.0, 0.0, 1.0, 0.08),
-            border_strong: hsla(0.0, 0.0, 1.0, 0.14),
-            text: neutral(0.968),      // ~16:1 on #191919
-            text_muted: neutral(0.75), // ~7.9:1 on #191919
-            text_faint: neutral(0.60), // ~4.3:1 on #191919
+            bg: rgb8(0x13, 0x13, 0x16), // soft charcoal workspace canvas
+            surface: rgb8(0x18, 0x18, 0x1c), // sidebar / shell chrome
+            surface_raised: rgb8(0x26, 0x26, 0x2e), // elevated control plate
+            surface_card: rgb8(0x1a, 0x1a, 0x20), // bento card surface
+            surface_dialog: rgb8(0x20, 0x20, 0x26), // elevated popover / dialog
+            surface_overlay: rgb8(0x20, 0x20, 0x26),
+            element_hover: hsla(0.0, 0.0, 0.92, 0.09),
+            element_active: hsla(0.0, 0.0, 0.92, 0.14),
+            border: hsla(0.0, 0.0, 1.0, 0.08), // --color-border-subtle
+            border_strong: hsla(0.0, 0.0, 1.0, 0.16), // --color-border-strong
+            text: neutral(0.968),              // ~16:1 on #191919
+            text_muted: neutral(0.75),         // ~7.9:1 on #191919
+            text_faint: neutral(0.60),         // ~4.3:1 on #191919
             text_dim: grey(0x98),
             solid: neutral(0.922), // near-white plate
             on_solid: grey(0x0e),  // near-black label

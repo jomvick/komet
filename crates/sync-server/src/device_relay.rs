@@ -124,6 +124,15 @@ impl DeviceRelay {
         Self::default()
     }
 
+    /// Whether `room` currently has a live host WebSocket attached.
+    pub fn host_connected(&self, room: &str) -> bool {
+        let rooms = lock(&self.rooms);
+        rooms
+            .get(room)
+            .and_then(|entry| entry.host.as_ref())
+            .is_some_and(|host| !host.is_closed())
+    }
+
     fn prune_inactive_rooms(rooms: &mut HashMap<String, DeviceRoom>) {
         let now = Instant::now();
         rooms.retain(|_, room| {
@@ -373,6 +382,22 @@ fn send_nudge(socket: &UnboundedSender<Out>, chat_id: &str) {
         &DeviceFrameHeader::new(chat_id, NUDGE_KIND),
         payload.as_bytes(),
     );
+}
+
+/// `GET /device/{deviceId}/status` — authoritative live-socket check used
+/// by `workspace_host::relay_probe_task` when registry heartbeats go stale.
+pub(crate) async fn status_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(device): Path<String>,
+) -> Response {
+    if !crate::check_auth(&state, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    Json(serde_json::json!({
+        "hostConnected": state.device.host_connected(&device)
+    }))
+    .into_response()
 }
 
 /// `POST /device/{deviceId}/nudge` — "chat X has pending commands: open its

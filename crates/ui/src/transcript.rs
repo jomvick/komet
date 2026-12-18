@@ -4654,6 +4654,7 @@ impl Transcript {
                 .rounded(px(8.0))
                 .overflow_hidden();
             let thumb: AnyElement = if !att.is_image {
+                let (att_icon, att_tint) = crate::icons::file_icon_for_path(&att.name);
                 frame
                     .border_1()
                     .border_color(crate::theme::hairline(0.10))
@@ -4664,9 +4665,9 @@ impl Transcript {
                     .gap(px(8.0))
                     .px(px(8.0))
                     .child(
-                        crate::icons::icon(crate::icons::DOCUMENT)
+                        crate::icons::icon(att_icon)
                             .size(px(18.0))
-                            .text_color(crate::theme::Theme::of(cx).text_muted),
+                            .text_color(att_tint.unwrap_or(crate::theme::Theme::of(cx).text_muted)),
                     )
                     .child(
                         div()
@@ -5173,20 +5174,36 @@ impl Transcript {
                             .w_full()
                             .flex()
                             .justify_end()
-                            .child(
+                            .child(crate::frost::frosted(
+                                Theme::BUBBLE_RADIUS,
+                                14.0,
                                 div()
                                     .min_w_0()
                                     .max_w(px(MAX_CONTENT_WIDTH * 0.8))
-                                    .bg(crate::theme::user_bubble_bg())
+                                    .relative()
+                                    .overflow_hidden()
+                                    .bg(crate::theme::wash(0.075))
+                                    .border_1()
+                                    .border_color(crate::theme::hairline(0.16))
                                     .rounded(px(Theme::BUBBLE_RADIUS))
                                     .px(px(16.0))
                                     .py(px(10.0))
                                     .text_size(px(14.0))
                                     .line_height(px(22.0))
                                     .text_color(theme.text)
+                                    .when(!theme.is_glass(), |el| el.shadow_sm())
                                     .when(pending, |el| el.opacity(0.65))
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .left(px(12.0))
+                                            .right(px(12.0))
+                                            .h(px(1.0))
+                                            .bg(crate::theme::wash(0.18)),
+                                    )
                                     .child(user_bubble_text(&row.id, text, mentions, &theme)),
-                            )
+                            ))
                             .into_any_element()
                     });
                 }
@@ -5486,19 +5503,18 @@ impl Transcript {
                 // text's first-character x, user label's right edge on the
                 // bubble's right edge (user-reported 4px drift).
                 .when(is_user_row, |el| el.justify_end())
-                .when(hovered, |el| {
-                    el.child(motion::fade_quick(
-                        SharedString::from(format!("ts-{}", row.id)),
-                        self.hover_strip_contents(
-                            &row.id,
-                            ms,
-                            copy_text.clone(),
-                            edit_source.clone(),
-                            &theme,
-                            cx,
-                        ),
-                    ))
-                })
+                .child(motion::fade_quick(
+                    SharedString::from(format!("ts-{}", row.id)),
+                    self.hover_strip_contents(
+                        &row.id,
+                        ms,
+                        hovered.then_some(copy_text.clone()).flatten(),
+                        hovered.then_some(edit_source.clone()).flatten(),
+                        hovered,
+                        &theme,
+                        cx,
+                    ),
+                ))
         });
         let entry_id = row.entry_id.clone();
         let row_id = row.id.clone();
@@ -5567,8 +5583,13 @@ impl Transcript {
                     .min_w_0()
                     .w_full()
                     .max_w(px(MAX_CONTENT_WIDTH * 0.8))
-                    .bg(crate::theme::user_bubble_bg())
+                    .relative()
+                    .overflow_hidden()
+                    .bg(crate::theme::wash(0.075))
+                    .border_1()
+                    .border_color(crate::theme::hairline(0.18))
                     .rounded(px(Theme::BUBBLE_RADIUS))
+                    .when(!theme.is_glass(), |el| el.shadow_sm())
                     .px(px(16.0))
                     .pt(px(12.0))
                     .pb(px(12.0))
@@ -5645,6 +5666,7 @@ impl Transcript {
         timestamp_ms: i64,
         copy_text: Option<SharedString>,
         edit_source: Option<SharedString>,
+        hovered: bool,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
@@ -5653,14 +5675,15 @@ impl Transcript {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(4.0))
+            .gap(px(6.0))
             .children(copy_text.map(|clipboard| {
                 self.prompt_action_buttons(row_id, clipboard, edit_source, copied, theme, cx)
             }))
             .child(
                 div()
-                    .text_size(px(11.0))
-                    .text_color(theme.text_muted.opacity(0.55))
+                    .font_family(theme.font_mono.clone())
+                    .text_size(px(10.5))
+                    .text_color(theme.text_muted.opacity(if hovered { 0.72 } else { 0.42 }))
                     .child(SharedString::from(format_timestamp(
                         timestamp_ms,
                         &chrono::Local,
@@ -6213,6 +6236,50 @@ impl Transcript {
                                 }))
                                 .into_any_element()
                         })
+                    })
+                    .or_else(|| {
+                        let path = match &tool.call {
+                            ToolCall::ReadFile { path }
+                            | ToolCall::WriteFile { path, .. }
+                            | ToolCall::EditFile { path, .. } => Some(path.clone()),
+                            ToolCall::ApplyPatch {
+                                path: Some(path), ..
+                            } => Some(path.clone()),
+                            _ => None,
+                        }?;
+                        let open_handler = self.workspace_file_handler(cx);
+                        let (file_icon, file_tint) = crate::icons::file_icon_for_path(&path);
+                        let label = path.rsplit('/').next().unwrap_or(&path).to_string();
+                        Some(
+                            div()
+                                .id(SharedString::from(format!("{key}-file-open")))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .px(px(6.0))
+                                .py(px(1.5))
+                                .rounded(px(5.0))
+                                .border_1()
+                                .border_color(theme.accent.opacity(0.28))
+                                .bg(theme.accent.opacity(0.10))
+                                .text_size(px(10.5))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.accent)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.accent.opacity(0.18)))
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    open_handler(path.clone(), None, cx);
+                                })
+                                .child(
+                                    crate::icons::icon(file_icon)
+                                        .size(px(11.0))
+                                        .text_color(file_tint.unwrap_or(theme.accent)),
+                                )
+                                .child(SharedString::from(label))
+                                .into_any_element(),
+                        )
                     });
                 let mut action = div()
                     .h(px(action_height))
@@ -7201,17 +7268,21 @@ fn compaction_has_recap(summary: Option<&str>, summary_in_journal: bool) -> bool
 /// A small glyph standing in for the tool's icon (komet uses an icon set; a
 /// quiet monochrome character keeps the tile without shipping SVGs).
 /// The glyph for a tool call (komet tool-chip.tsx `toolIcon`, Solar set).
-fn tool_icon_path(call: &ToolCall) -> &'static str {
+fn tool_icon_spec(call: &ToolCall) -> (&'static str, Option<gpui::Hsla>) {
     match call {
-        ToolCall::Exec { .. } => crate::icons::COMMAND,
-        ToolCall::ReadFile { .. } | ToolCall::ApplyPatch { .. } => crate::icons::DOCUMENT,
-        ToolCall::WriteFile { .. } => crate::icons::DOCUMENT_ADD,
-        ToolCall::EditFile { .. } => crate::icons::PEN,
-        ToolCall::Search { .. } => crate::icons::MAGNIFER,
-        ToolCall::Glob { .. } => crate::icons::FOLDER_WITH_FILES,
-        ToolCall::WebFetch { .. } | ToolCall::WebSearch { .. } => crate::icons::GLOBAL,
-        ToolCall::Todo { .. } => crate::icons::CHECKLIST,
-        ToolCall::Mcp { .. } | ToolCall::Unknown { .. } => crate::icons::WIDGET,
+        ToolCall::Exec { .. } => (crate::icons::COMMAND, None),
+        ToolCall::ReadFile { path }
+        | ToolCall::WriteFile { path, .. }
+        | ToolCall::EditFile { path, .. } => crate::icons::file_icon_for_path(path),
+        ToolCall::ApplyPatch { path, .. } => path
+            .as_deref()
+            .map(crate::icons::file_icon_for_path)
+            .unwrap_or((crate::icons::DOCUMENT, None)),
+        ToolCall::Search { .. } => (crate::icons::MAGNIFER, None),
+        ToolCall::Glob { .. } => (crate::icons::FOLDER_WITH_FILES, None),
+        ToolCall::WebFetch { .. } | ToolCall::WebSearch { .. } => (crate::icons::GLOBAL, None),
+        ToolCall::Todo { .. } => (crate::icons::CHECKLIST, None),
+        ToolCall::Mcp { .. } | ToolCall::Unknown { .. } => (crate::icons::WIDGET, None),
     }
 }
 
@@ -7423,12 +7494,13 @@ pub(crate) fn chip_header_row<B: gpui::IntoElement + 'static>(
         .items_center()
         .gap(px(7.0))
         .text_size(px(12.0))
-        .child(
-            crate::icons::icon(tool_icon_path(&tool.call))
+        .child({
+            let (icon_path, icon_tint) = tool_icon_spec(&tool.call);
+            crate::icons::icon(icon_path)
                 .size(px(14.0))
                 .flex_none()
-                .text_color(theme.text_muted),
-        )
+                .text_color(icon_tint.unwrap_or(theme.text_muted))
+        })
         .child(
             div()
                 .flex_none()

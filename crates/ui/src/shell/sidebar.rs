@@ -340,7 +340,6 @@ impl Shell {
                 .into_any_element()
         };
         let (hover, text) = (theme.glass_hover(), theme.text);
-        let selected_wash = crate::theme::glass_selected_bg();
         let subline = theme.text_muted.opacity(0.5);
         let select_id = id.clone();
         let menu_id = id.clone();
@@ -348,26 +347,29 @@ impl Shell {
         // the wash and the title brighten ride the same 150ms blend.
         let fade_key = format!("chat-row-{id}");
         let rest_bg = if selected {
-            selected_wash
+            crate::theme::wash(0.085)
         } else {
             crate::theme::wash(0.0)
         };
-        // A selected row must NOT drift toward the hover wash: in dark the two
-        // fills are identical so the blend is a no-op, but light's hover sits
-        // below its near-opaque selected fill, and blending toward it visibly
-        // dimmed the active row under the pointer (user report).
-        let hover_bg = if selected { selected_wash } else { hover };
+        let hover_bg = if selected { rest_bg } else { hover };
         let rest_text = if selected { text } else { text.opacity(0.8) };
         div()
             .id(SharedString::from(format!("chat-{id}")))
             .flex()
             .flex_col()
             .gap(px(2.0))
-            .rounded(px(8.0))
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(if selected {
+                crate::theme::hairline(0.16)
+            } else {
+                gpui::transparent_black()
+            })
             .px(px(Theme::SPACE_SM))
             .py(px(6.0))
             .text_color(motion::hover_blend(&fade_key, rest_text, text))
             .bg(motion::hover_blend(&fade_key, rest_bg, hover_bg))
+            .when(selected && !theme.is_glass(), |el| el.shadow_xs())
             // No selection ring (user request) — the wash alone marks the
             // active row.
             // Row hover drives BOTH the wash blend and the corner's
@@ -482,6 +484,7 @@ impl Shell {
     /// and the one click that moves the whole column onto another device. Rows
     /// carry their reachability dot; pairing a new device happens in Settings →
     /// Sync, which the menu's footer opens.
+    #[allow(dead_code)]
     pub(super) fn render_workspace_switcher(
         &mut self,
         theme: &Theme,
@@ -569,6 +572,7 @@ impl Shell {
         strip(trigger.into_any_element())
     }
 
+    #[allow(dead_code)]
     pub(super) fn render_devices_menu(
         &mut self,
         rows: Vec<WorkspaceEntry>,
@@ -661,6 +665,7 @@ impl Shell {
     }
 
     /// Reachability of one workspace: emerald live, amber still dialing, faint gone.
+    #[allow(dead_code)]
     pub(super) fn workspace_dot(&self, status: WorkspaceStatus, theme: &Theme) -> AnyElement {
         let color = match status {
             WorkspaceStatus::Online => theme.success,
@@ -675,6 +680,7 @@ impl Shell {
             .into_any_element()
     }
 
+    #[allow(dead_code)]
     pub(super) fn toggle_devices_menu(&mut self, cx: &mut Context<Self>) {
         if self.devices_menu.is_open() {
             self.close_devices_menu(cx);
@@ -794,17 +800,17 @@ impl Shell {
         // scope is still None) show Settings instead of the profile card —
         // there is no real account to display, and falling back to "Synced
         // workspace" flashes the wrong label on cold boot.
-        let is_development_scope =
-            matches!(workspace_scope, Some(WorkspaceScope::Development) | None);
         let bottom_bar: AnyElement = match workspace_scope {
             Some(WorkspaceScope::Development) | None => {
                 let open = matches!(self.route, Route::Settings(_));
                 popover::menu_row(theme, open, "sidebar-settings-btn", cx.entity_id())
                     .id("sidebar-settings-btn")
-                    .size(px(40.0))
-                    .px(px(0.0))
+                    .w_full()
+                    .h(px(32.0))
+                    .px(px(10.0))
                     .py(px(0.0))
-                    .justify_center()
+                    .gap(px(8.0))
+                    .justify_start()
                     .rounded(px(8.0))
                     .aria_label("Settings")
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -812,8 +818,20 @@ impl Shell {
                     }))
                     .child(
                         icon(icons::SETTINGS_MINIMALISTIC)
-                            .size(px(16.0))
+                            .size(px(15.0))
+                            .flex_none()
                             .text_color(if open { theme.text } else { theme.text_muted }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(if open {
+                                theme.text
+                            } else {
+                                theme.text.opacity(0.85)
+                            })
+                            .child(SharedString::from("Settings")),
                     )
                     .into_any_element()
             }
@@ -833,38 +851,18 @@ impl Shell {
                 cx,
             ),
         };
-        // Keep the project selector at the top and move the local workspace row
-        // down to the footer, as in the requested sidebar layout.
         let usage_rings = self.render_sidebar_usage_rings(theme, cx);
-        let device_row = self.render_workspace_switcher(theme, cx, is_development_scope);
         let filter_row = self.render_spaces_filter(theme, cx);
-        let footer = if is_development_scope {
-            div()
-                .w_full()
-                .px(px(Theme::SPACE_SM))
-                .pb(px(Theme::SPACE_SM))
-                .flex_none()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(div().flex_1().min_w_0().child(device_row))
-                .child(bottom_bar)
-                .into_any_element()
-        } else {
-            div()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .px(px(Theme::SPACE_SM))
-                        .pb(px(Theme::SPACE_XS))
-                        .flex_none()
-                        .child(device_row),
-                )
-                .child(div().p(px(Theme::SPACE_SM)).flex_none().child(bottom_bar))
-                .into_any_element()
-        };
+        let footer = div()
+            .w_full()
+            .px(px(Theme::SPACE_SM))
+            .pb(px(Theme::SPACE_SM))
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .child(bottom_bar)
+            .into_any_element();
 
         div()
             .w(px(self.settings.sidebar_width))
@@ -897,17 +895,16 @@ impl Shell {
                             .px(px(Theme::SPACE_SM))
                             .flex()
                             .flex_col()
-                            // No "Sessions" header (user request) — the list
-                            // is the whole column; a little air stands in.
-                            .pt(px(4.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .pb(px(Theme::SPACE_SM))
-                                    .children(list_items),
-                            )
+                            .when(!list_items.is_empty(), |el| {
+                                el.pt(px(4.0)).child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .pb(px(Theme::SPACE_SM))
+                                        .children(list_items),
+                                )
+                            })
                             .child(threads_section)
                             .children(archived_section),
                     ),

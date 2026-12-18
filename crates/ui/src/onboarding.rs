@@ -10,11 +10,12 @@
 //! script and styling passes use it.
 
 use gpui::{
-    AnyElement, App, Context, Empty, Entity, EventEmitter, IntoElement, Render, SharedString,
-    Subscription, Window, div, prelude::*, px,
+    AnyElement, App, Context, Empty, Entity, EventEmitter, ImageFormat, IntoElement, Render,
+    SharedString, Subscription, Task, Window, div, prelude::*, px,
 };
 use komet_engine::registry::HarnessDescriptor;
 use komet_proto::{HarnessId, SandboxLevel};
+use std::{sync::Arc, time::Duration};
 
 use crate::appearance;
 use crate::settings::appearance::AppearancePage;
@@ -24,6 +25,20 @@ use crate::settings::sync::SyncPage;
 use crate::settings::widgets;
 use crate::state::AppState;
 use crate::theme::Theme;
+
+static KOMET_MARK: std::sync::LazyLock<Arc<gpui::Image>> = std::sync::LazyLock::new(|| {
+    Arc::new(gpui::Image::from_bytes(
+        ImageFormat::Png,
+        include_bytes!("../assets/komet-mark.png").to_vec(),
+    ))
+});
+
+static ONBOARDING_LIGHT: std::sync::LazyLock<Arc<gpui::Image>> = std::sync::LazyLock::new(|| {
+    Arc::new(gpui::Image::from_bytes(
+        ImageFormat::Png,
+        include_bytes!("../assets/onboarding-light.png").to_vec(),
+    ))
+});
 
 /// One page of the tour. Transitions are pure so the order is unit-testable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +151,9 @@ pub struct Onboarding {
     _security_sub: Option<Subscription>,
     /// The sandbox level chosen during the tour, mirrored for the Done summary.
     sandbox: SandboxLevel,
+    /// 0→0.67 draws the comet; 0.67→1.0 moves it into the welcome layout.
+    intro_progress: f32,
+    _intro_task: Option<Task<()>>,
 }
 
 impl EventEmitter<OnboardingEvent> for Onboarding {}
@@ -153,7 +171,7 @@ impl Onboarding {
             .ok()
             .and_then(|value| Step::parse(&value))
             .unwrap_or(Step::Welcome);
-        Self {
+        let mut onboarding = Self {
             state,
             data_dir,
             step,
@@ -164,7 +182,31 @@ impl Onboarding {
             permissions_page: None,
             _security_sub: None,
             sandbox,
+            intro_progress: if step == Step::Welcome { 0.0 } else { 1.0 },
+            _intro_task: None,
+        };
+        if step == Step::Welcome {
+            onboarding._intro_task = Some(cx.spawn(async move |this, cx| {
+                // 36 ticks draw the mark (~900 ms), then 18 ticks bring in the
+                // welcome copy and move the logo to its final position (~450 ms).
+                for frame in 1..=54 {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(25))
+                        .await;
+                    let progress = frame as f32 / 54.0;
+                    if this
+                        .update(cx, |onboarding, cx| {
+                            onboarding.intro_progress = progress;
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }));
         }
+        onboarding
     }
 
     fn advance(&mut self, cx: &mut Context<Self>) {
@@ -241,36 +283,7 @@ impl Onboarding {
 
     fn render_body(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         match self.step {
-            Step::Welcome => div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .text_center()
-                .pt(px(48.0))
-                .child(crate::blobatar::blobatar(
-                    "onboarding-logo",
-                    48.0,
-                    Some(theme.text),
-                ))
-                .child(
-                    div()
-                        .mt(px(24.0))
-                        .text_size(px(24.0))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(SharedString::from("Welcome to Komet")),
-                )
-                .child(
-                    div()
-                        .mt(px(10.0))
-                        .max_w(px(480.0))
-                        .text_size(px(14.0))
-                        .line_height(px(22.0))
-                        .text_color(theme.text_muted)
-                        .child(SharedString::from(
-                            "One window for every coding agent on this machine. Your work stays local; pair another device now or later in Settings.",
-                        )),
-                )
-                .into_any_element(),
+            Step::Welcome => self.render_welcome(theme),
             Step::Agents => {
                 if self.agents_page.is_none() {
                     self.agents_page =
@@ -281,11 +294,6 @@ impl Onboarding {
                 div()
                     .flex()
                     .flex_col()
-                    .child(widgets::page_header(theme, "Connect your agents", None))
-                    .child(widgets::page_subtitle(
-                        theme,
-                        "Choose an agent, check its install options, then sign in to start using it.",
-                    ))
                     .child(
                         div()
                             .mt(px(10.0))
@@ -308,11 +316,6 @@ impl Onboarding {
                 div()
                     .flex()
                     .flex_col()
-                    .child(widgets::page_header(theme, "Appearance", None))
-                    .child(widgets::page_subtitle(
-                        theme,
-                        "Choose a theme for this device.",
-                    ))
                     .child(div().mt(px(20.0)).children(self.appearance_page.clone()))
                     .into_any_element()
             }
@@ -324,11 +327,6 @@ impl Onboarding {
                 div()
                     .flex()
                     .flex_col()
-                    .child(widgets::page_header(theme, "Connect a VPS", None))
-                    .child(widgets::page_subtitle(
-                        theme,
-                        "Optional: run Komet on your VPS, then paste its pairing link. You can also skip this and connect it later from Settings.",
-                    ))
                     .child(div().mt(px(20.0)).children(self.devices_page.clone()))
                     .into_any_element()
             }
@@ -358,17 +356,15 @@ impl Onboarding {
                 div()
                     .flex()
                     .flex_col()
-                    .child(widgets::page_header(theme, "Permissions", None))
-                    .child(widgets::page_subtitle(
-                        theme,
-                        "Default agent access for new chats. The composer can still override it per chat.",
-                    ))
                     .child(div().mt(px(20.0)).children(self.permissions_page.clone()))
                     .into_any_element()
             }
             Step::Done => {
                 let agents = self.agents_page.as_ref().and_then(|page| {
-                    page.read(cx).harnesses().ready().map(|list| agents_summary(list))
+                    page.read(cx)
+                        .harnesses()
+                        .ready()
+                        .map(|list| agents_summary(list))
                 });
                 let agents_label: SharedString = match agents {
                     Some(summary) if summary.installed > 0 => {
@@ -378,22 +374,21 @@ impl Onboarding {
                     None => "Not detected".into(),
                 };
                 let appearance = appearance::mode(cx).label().to_string();
-                let devices_label: SharedString =
-                    match self.state.read(cx).paired_envs.len() {
-                        0 => "Not configured".into(),
-                        1 => "1 paired".into(),
-                        count => format!("{count} paired").into(),
-                    };
+                let devices_label: SharedString = match self.state.read(cx).paired_envs.len() {
+                    0 => "Not configured".into(),
+                    1 => "1 paired".into(),
+                    count => format!("{count} paired").into(),
+                };
                 div()
                     .flex()
                     .flex_col()
                     .items_center()
                     .pt(px(24.0))
-                    .child(crate::blobatar::blobatar(
-                        "onboarding-done",
-                        40.0,
-                        Some(theme.text),
-                    ))
+                    .child(
+                        gpui::img(KOMET_MARK.clone())
+                            .size(px(96.0))
+                            .object_fit(gpui::ObjectFit::Contain),
+                    )
                     .child(
                         div()
                             .mt(px(20.0))
@@ -434,6 +429,86 @@ impl Onboarding {
                     .into_any_element()
             }
         }
+    }
+
+    fn render_welcome(&self, theme: &Theme) -> AnyElement {
+        let progress = self.intro_progress.clamp(0.0, 1.0);
+        let reveal = (progress / 0.67).clamp(0.0, 1.0);
+        let transition = ((progress - 0.67) / 0.33).clamp(0.0, 1.0);
+        let logo_size = 236.0 - 54.0 * transition;
+        let logo_left = 326.0 - 246.0 * transition;
+        let logo_top = 48.0 - 4.0 * transition;
+        let visible_width = logo_size * reveal;
+
+        div()
+            .relative()
+            .w_full()
+            .max_w(px(860.0))
+            .h(px(320.0))
+            .mx_auto()
+            .child(
+                div()
+                    .absolute()
+                    .left(px(logo_left))
+                    .top(px(logo_top))
+                    .size(px(logo_size))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .w(px(visible_width))
+                            .h(px(logo_size))
+                            .overflow_hidden()
+                            .child(
+                                gpui::img(KOMET_MARK.clone())
+                                    .size(px(logo_size))
+                                    .object_fit(gpui::ObjectFit::Contain),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(530.0 - 140.0 * transition))
+                    .top(px(76.0))
+                    .w(px(420.0))
+                    .opacity(transition)
+                    .flex()
+                    .flex_col()
+                    .text_left()
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.text_muted)
+                            .child("LOCAL-FIRST BY DESIGN"),
+                    )
+                    .child(
+                        div()
+                            .mt(px(14.0))
+                            .text_size(px(34.0))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child("Welcome to Komet"),
+                    )
+                    .child(
+                        div()
+                            .mt(px(12.0))
+                            .text_size(px(15.0))
+                            .line_height(px(24.0))
+                            .text_color(theme.text_muted)
+                            .child("One workspace for every coding agent on this machine. Your projects and conversations stay here; connect another device only when you choose."),
+                    )
+                    .child(
+                        div()
+                            .mt(px(22.0))
+                            .text_size(px(12.0))
+                            .text_color(theme.text_muted)
+                            .child("No account required. You stay in control."),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn render_footer(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -481,6 +556,21 @@ impl Onboarding {
                 .into_any_element(),
             None => Empty.into_any_element(),
         };
+        let close = widgets::ghost_action(theme)
+            .id("onboarding-close")
+            .text_size(px(13.0))
+            .hover(|s| widgets::ghost_hover(theme, s))
+            .on_click(cx.listener(|this, _, _, cx| this.finish(false, cx)))
+            .child(SharedString::from("Close"));
+
+        let left_controls = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(12.0))
+            .child(close)
+            .when(step != Step::Done, |el| el.child(back))
+            .child(progress(theme, step));
 
         div()
             .flex()
@@ -497,7 +587,7 @@ impl Onboarding {
                         .child(SharedString::from("Add a project")),
                 )
             })
-            .when(step != Step::Done, |el| el.child(back))
+            .child(left_controls)
             .child(actions)
             .into_any_element()
     }
@@ -506,16 +596,127 @@ impl Onboarding {
 impl Render for Onboarding {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx).clone();
-        let body = self.render_body(&theme, cx);
+        let content = self.render_body(&theme, cx);
+        let body = if matches!(self.step, Step::Welcome | Step::Done) {
+            div()
+                .id("onboarding-body")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .max_w(px(1080.0))
+                .px(px(28.0))
+                .py(px(28.0))
+                .overflow_y_scroll()
+                .when(self.step == Step::Welcome, |body| {
+                    body.flex().items_center().justify_center()
+                })
+                .child(content)
+                .into_any_element()
+        } else {
+            let (eyebrow, title, description) = match self.step {
+                Step::Agents => (
+                    "MODEL",
+                    "Bring your agents",
+                    "Connect the tools you already use. You can add more at any time.",
+                ),
+                Step::Appearance => (
+                    "APPEARANCE",
+                    "Make it yours",
+                    "Choose a comfortable look for this device.",
+                ),
+                Step::Devices => (
+                    "DEVICES",
+                    "Connect another device",
+                    "Pair an optional VPS or leave this workspace on this machine.",
+                ),
+                Step::Permissions => (
+                    "SECURITY",
+                    "Set your defaults",
+                    "Choose the starting access level for new agent sessions.",
+                ),
+                _ => ("SETUP", "Komet", ""),
+            };
+            let sidebar = div()
+                .w(px(300.0))
+                .flex_none()
+                .flex()
+                .flex_col()
+                .justify_center()
+                .child(
+                    gpui::img(KOMET_MARK.clone())
+                        .size(px(88.0))
+                        .object_fit(gpui::ObjectFit::Contain),
+                )
+                .child(
+                    div()
+                        .mt(px(24.0))
+                        .text_size(px(10.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.text_muted)
+                        .child("SETUP  /  01—05"),
+                )
+                .child(
+                    div()
+                        .mt(px(24.0))
+                        .text_size(px(11.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.text_muted)
+                        .child(eyebrow),
+                )
+                .child(
+                    div()
+                        .mt(px(16.0))
+                        .text_size(px(32.0))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .mt(px(12.0))
+                        .text_size(px(14.0))
+                        .line_height(px(22.0))
+                        .text_color(theme.text_muted)
+                        .child(description),
+                );
+            div()
+                .id("onboarding-body")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .max_w(px(1080.0))
+                .px(px(28.0))
+                .py(px(28.0))
+                .flex()
+                .items_stretch()
+                .gap(px(56.0))
+                .child(sidebar)
+                .child(
+                    div()
+                        .id("onboarding-content-scroll")
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .child(content),
+                )
+                .into_any_element()
+        };
         let footer = self.render_footer(&theme, cx);
+        let chrome_visible = self.step != Step::Welcome || self.intro_progress >= 0.67;
         div()
             .id("onboarding")
             .absolute()
             .inset_0()
             .occlude()
-            .bg(theme.bg)
-            .text_color(theme.text)
-            .child(crate::shell::gate::grid_backdrop(&theme))
+            .bg(gpui::rgb(0x111213))
+            .text_color(gpui::rgb(0xf4f3f7))
+            .child(
+                div().absolute().inset_0().child(
+                    gpui::img(ONBOARDING_LIGHT.clone())
+                        .size_full()
+                        .object_fit(gpui::ObjectFit::Fill),
+                ),
+            )
             .child(
                 div()
                     .absolute()
@@ -523,34 +724,43 @@ impl Render for Onboarding {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .child(div().mt(px(36.0)).child(progress(&theme, self.step)))
-                    .child(
-                        div()
-                            .id("onboarding-body")
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .max_w(px(720.0))
-                            .px(px(24.0))
-                            .py(px(24.0))
-                            .overflow_y_scroll()
-                            .child(body),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .max_w(px(720.0))
-                            .px(px(24.0))
-                            .pb(px(32.0))
-                            .pt(px(12.0))
-                            .child(footer),
-                    ),
+                    .when(chrome_visible, |root| {
+                        root.child(
+                            div()
+                                .w_full()
+                                .max_w(px(1080.0))
+                                .px(px(28.0))
+                                .pt(px(28.0))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme.text_muted)
+                                        .child("KOMET  /  SETUP"),
+                                ),
+                        )
+                    })
+                    .child(body)
+                    .when(chrome_visible, |root| {
+                        root.child(
+                            div()
+                                .w_full()
+                                .max_w(px(1080.0))
+                                .px(px(28.0))
+                                .pb(px(28.0))
+                                .pt(px(12.0))
+                                .child(footer),
+                        )
+                    }),
             )
     }
 }
 
-/// Progress bars + "n / total" — the tour's fixed header, so the column never
-/// jumps between pages.
+/// Progress bars + "n / total" — the footer indicator stays in place as the
+/// right-hand page content scrolls.
 fn progress(theme: &Theme, step: Step) -> gpui::Div {
     div()
         .flex()
@@ -624,7 +834,24 @@ fn primary_button(
         .text_color(theme.on_solid)
         .cursor_pointer()
         .hover(|s| s.opacity(0.9))
-        .child(SharedString::from(label))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(SharedString::from(label))
+                .child(
+                    div()
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(theme.on_solid.opacity(0.28))
+                        .bg(theme.on_solid.opacity(0.08))
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .text_size(px(10.0))
+                        .child("Tab"),
+                ),
+        )
 }
 
 #[cfg(test)]

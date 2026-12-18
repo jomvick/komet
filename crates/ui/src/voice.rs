@@ -27,9 +27,15 @@ const MAX_CAPTURE_SECONDS: u32 = 5 * 60;
 const MAX_CAPTURE_BYTES: usize = 128 * 1024 * 1024;
 const TARGET_SAMPLE_RATE: u32 = 16_000;
 const LIVE_VAD_FRAME_MS: u32 = 100;
-const LIVE_SILENCE_MS: u32 = 800;
+// How long a pause must last before a phrase is decoded. This is added to
+// every utterance's latency, so it stays short: 400 ms still sits well above
+// the gaps inside a sentence (200–300 ms) but emits twice as fast as the old
+// 800 ms, which read as "slow dictation".
+const LIVE_SILENCE_MS: u32 = 400;
 const LIVE_MIN_SPEECH_MS: u32 = 250;
-const LIVE_MAX_SEGMENT_SECONDS: u32 = 20;
+// Cap continuous speech without a pause at 10 s so long monologues insert text
+// steadily instead of stalling up to 20 s before the first decode arrives.
+const LIVE_MAX_SEGMENT_SECONDS: u32 = 10;
 const LIVE_SPEECH_RMS_THRESHOLD: f32 = 0.008;
 
 const FP32_FILES: [(&str, &str); 5] = [
@@ -464,6 +470,7 @@ fn check_cancelled(cancelled: &tokio::sync::watch::Receiver<bool>) -> Result<(),
 }
 
 pub fn remove_model(model: VoiceModel, data_dir: &Path) -> Result<(), VoiceError> {
+    invalidate_cached_recognizer(model, data_dir);
     let path = model.model_dir(data_dir);
     match fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.file_type().is_dir() => fs::remove_dir_all(path)?,
@@ -746,7 +753,7 @@ impl VoiceCapture {
         std::thread::Builder::new()
             .name("komet-voice-transcriber".into())
             .spawn(move || {
-                let recognizer = match create_recognizer(model, &data_dir) {
+                let recognizer = match get_or_create_recognizer(model, &data_dir) {
                     Ok(recognizer) => recognizer,
                     Err(err) => {
                         let _ = transcript_tx.send(Err(err.to_string()));
@@ -796,7 +803,9 @@ impl VoiceCapture {
                         }
                         return;
                     }
-                    std::thread::sleep(Duration::from_millis(50));
+                    // Short poll: the segmenter and the decoder run on this
+                    // thread, so a long sleep is dead time after each phrase.
+                    std::thread::sleep(Duration::from_millis(20));
                 }
             })
             .map_err(|err| VoiceError::Worker(err.to_string()))?;
@@ -855,6 +864,9 @@ impl SpeechSegmenter {
         self.pending.extend_from_slice(samples);
         let mut segments = Vec::new();
         let complete_samples = self.pending.len() / self.frame_samples * self.frame_samples;
+        if complete_samples == 0 {
+            return segments;
+        }
         let complete_frames = self.pending.drain(..complete_samples).collect::<Vec<_>>();
         for frame in complete_frames.chunks_exact(self.frame_samples) {
             if let Some(segment) = self.process_frame(&frame) {
@@ -961,8 +973,49 @@ pub fn transcribe(
     {
         return Err(VoiceError::InvalidAudio);
     }
-    let recognizer = create_recognizer(model, data_dir)?;
+    let recognizer = get_or_create_recognizer(model, data_dir)?;
     decode_audio(&recognizer, samples)?.ok_or(VoiceError::EmptyResult)
+}
+
+struct CachedRecognizer {
+    model: VoiceModel,
+    data_dir: PathBuf,
+    recognizer: Arc<OfflineRecognizer>,
+}
+
+static RECOGNIZER_CACHE: Mutex<Option<CachedRecognizer>> = Mutex::new(None);
+
+fn get_or_create_recognizer(
+    model: VoiceModel,
+    data_dir: &Path,
+) -> Result<Arc<OfflineRecognizer>, VoiceError> {
+    if let Ok(guard) = RECOGNIZER_CACHE.lock()
+        && let Some(cached) = guard.as_ref()
+        && cached.model == model
+        && cached.data_dir == data_dir
+        && model.is_installed(data_dir)
+    {
+        return Ok(cached.recognizer.clone());
+    }
+    let recognizer = Arc::new(create_recognizer(model, data_dir)?);
+    if let Ok(mut guard) = RECOGNIZER_CACHE.lock() {
+        *guard = Some(CachedRecognizer {
+            model,
+            data_dir: data_dir.to_path_buf(),
+            recognizer: recognizer.clone(),
+        });
+    }
+    Ok(recognizer)
+}
+
+fn invalidate_cached_recognizer(model: VoiceModel, data_dir: &Path) {
+    if let Ok(mut guard) = RECOGNIZER_CACHE.lock()
+        && guard
+            .as_ref()
+            .is_some_and(|cached| cached.model == model && cached.data_dir == data_dir)
+    {
+        *guard = None;
+    }
 }
 
 fn create_recognizer(model: VoiceModel, data_dir: &Path) -> Result<OfflineRecognizer, VoiceError> {
@@ -999,7 +1052,12 @@ fn create_recognizer(model: VoiceModel, data_dir: &Path) -> Result<OfflineRecogn
     };
     config.model_config.tokens = Some(dir.join("tokens.txt").to_string_lossy().into_owned());
     config.model_config.model_type = Some("nemo_transducer".into());
-    config.model_config.num_threads = 1;
+    // The encoder dominates decode time; one thread left it slower than real
+    // time on a normal machine. Use the cores available, capped at 4 (more
+    // threads mainly add spin): each dictation phrase is ready sooner.
+    config.model_config.num_threads = std::thread::available_parallelism()
+        .map(|cores| cores.get().clamp(1, 4) as i32)
+        .unwrap_or(1);
     OfflineRecognizer::create(&config).ok_or(VoiceError::RecognizerInit)
 }
 
@@ -1062,7 +1120,10 @@ mod tests {
 
         let segments = segmenter.push(&audio);
         assert_eq!(segments.len(), 1);
-        assert_eq!(segments[0].len(), 12 * 1_600);
+        // Lead-in silence is dropped by `SpeechSegmenter::process_frame`, so
+        // the emitted segment holds 0.4s speech + 0.4s pause (LIVE_SILENCE_MS)
+        // = 8 × 100ms frames.
+        assert_eq!(segments[0].len(), 8 * 1_600);
 
         let mut final_words = vec![0.1; 4 * 1_600];
         final_words.extend(vec![0.0; 1_600]);
@@ -1081,6 +1142,18 @@ mod tests {
 
         assert!(segmenter.push(&audio).is_empty());
         assert!(segmenter.finish().is_empty());
+    }
+
+    #[test]
+    fn live_segmenter_flushes_long_continuous_speech_at_max_segment_cap() {
+        let mut segmenter = SpeechSegmenter::new(16_000, 1);
+        let speech = vec![0.1; (LIVE_MAX_SEGMENT_SECONDS as usize) * 16_000];
+        let segments = segmenter.push(&speech);
+        assert_eq!(segments.len(), 1);
+        assert_eq!(
+            segments[0].len(),
+            (LIVE_MAX_SEGMENT_SECONDS as usize) * 16_000
+        );
     }
 
     #[test]

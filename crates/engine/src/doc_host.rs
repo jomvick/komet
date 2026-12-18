@@ -90,7 +90,7 @@ impl std::fmt::Debug for SyncConfig {
 impl SyncConfig {
     pub fn new(url: impl Into<String>, token: Arc<dyn komet_rpc::TokenSource>) -> Self {
         Self {
-            url: url.into(),
+            url: url.into().trim().trim_end_matches('/').to_string(),
             token,
             device_id: String::new(),
         }
@@ -120,13 +120,26 @@ impl SyncConfig {
     /// the bearer is re-fetched before every connect, so reconnects after a
     /// token expiry present a fresh `?token=` instead of the boot-time one.
     pub fn room_url(&self, path: impl Into<String>) -> Arc<dyn komet_sync::UrlProvider> {
-        let ws_base = self.url.replacen("http", "ws", 1);
+        let ws_base = ws_base_url(&self.url);
         Arc::new(EdgeRoomUrl {
-            base: format!("{}{}", ws_base.trim_end_matches('/'), path.into()),
+            base: format!("{ws_base}{}", path.into()),
             token: self.token.clone(),
             device_id: self.device_id.clone(),
         })
     }
+}
+
+fn ws_base_url(url: &str) -> String {
+    let trimmed = url.trim().trim_end_matches('/');
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if scheme.eq_ignore_ascii_case("https") {
+            return format!("wss://{rest}");
+        }
+        if scheme.eq_ignore_ascii_case("http") {
+            return format!("ws://{rest}");
+        }
+    }
+    trimmed.to_string()
 }
 
 struct EdgeRoomUrl {
@@ -2894,5 +2907,38 @@ mod respond_input_prompt_tests {
         assert!(prompt.contains("Question q1? — a"));
         assert!(prompt.contains(komet_proto::WITHHELD_SECRET_ANSWER));
         assert!(!prompt.contains("hunter2"));
+    }
+}
+
+#[cfg(test)]
+mod sync_config_url_tests {
+    use super::{SyncConfig, ws_base_url};
+
+    #[test]
+    fn ws_base_url_normalizes_scheme_only_and_trims_trailing_slashes() {
+        assert_eq!(
+            ws_base_url("  https://sync.example.com/  "),
+            "wss://sync.example.com"
+        );
+        assert_eq!(
+            ws_base_url("HTTPS://sync.example.com/prefix/"),
+            "wss://sync.example.com/prefix"
+        );
+        assert_eq!(ws_base_url("HTTP://127.0.0.1:8787/"), "ws://127.0.0.1:8787");
+        assert_eq!(
+            ws_base_url("wss://http.example.com/"),
+            "wss://http.example.com"
+        );
+    }
+
+    #[tokio::test]
+    async fn room_url_rewrites_edge_url_and_appends_device() {
+        let cfg = SyncConfig::with_static_token(" HTTPS://vps.example.com/ ", "tok-1")
+            .with_device("dev-1");
+        let url = cfg.room_url("/registry/org-1/ws").url().await.unwrap();
+        assert_eq!(
+            url,
+            "wss://vps.example.com/registry/org-1/ws?token=tok-1&device=dev-1"
+        );
     }
 }

@@ -424,7 +424,7 @@ async fn probe_server(url: &str, token: &str) -> Result<ServerDescriptor, EnvAdd
         .build()
         .map_err(|err| EnvAddError::Unreachable(err.to_string()))?;
     let response = client
-        .get(format!("{url}/env"))
+        .get(format!("{}/env", url.trim_end_matches('/')))
         .bearer_auth(token)
         .send()
         .await
