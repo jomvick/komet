@@ -335,14 +335,29 @@ impl Shell {
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
-                .rounded(px(8.0))
                 .px(px(10.0))
+                .border_1()
+                .border_color(if expanded {
+                    crate::theme::hairline(0.16)
+                } else {
+                    gpui::transparent_black()
+                })
+                .rounded(px(10.0))
                 .cursor_pointer()
                 .bg(motion::hover_blend(
                     "project-tree-toggle",
-                    crate::theme::wash(0.0),
-                    crate::theme::wash(0.14),
+                    if expanded {
+                        crate::theme::wash(0.085)
+                    } else {
+                        crate::theme::wash(0.0)
+                    },
+                    if expanded {
+                        crate::theme::wash(0.085)
+                    } else {
+                        theme.glass_hover()
+                    },
                 ))
+                .when(expanded && !theme.is_glass(), |el| el.shadow_xs())
                 .on_hover(motion::hover_listener(
                     "project-tree-toggle",
                     cx.entity_id(),
@@ -419,17 +434,24 @@ impl Shell {
             .flex_row()
             .gap(px(Theme::SPACE_SM))
             .px(px(Theme::SPACE_SM))
-            .rounded(px(6.0))
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(if auto_active {
+                crate::theme::hairline(0.16)
+            } else {
+                gpui::transparent_black()
+            })
             .cursor_pointer()
             .bg(if auto_active {
-                crate::theme::glass_selected_bg()
+                crate::theme::wash(0.085)
             } else {
                 motion::hover_blend(
                     "sidebar-automations",
                     crate::theme::wash(0.0),
-                    crate::theme::wash(0.14),
+                    theme.glass_hover(),
                 )
             })
+            .when(auto_active && !theme.is_glass(), |el| el.shadow_xs())
             .on_hover(motion::hover_listener(
                 "sidebar-automations",
                 cx.entity_id(),
@@ -466,17 +488,24 @@ impl Shell {
             .flex_row()
             .gap(px(Theme::SPACE_SM))
             .px(px(Theme::SPACE_SM))
-            .rounded(px(6.0))
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(if ext_active {
+                crate::theme::hairline(0.16)
+            } else {
+                gpui::transparent_black()
+            })
             .cursor_pointer()
             .bg(if ext_active {
-                crate::theme::glass_selected_bg()
+                crate::theme::wash(0.085)
             } else {
                 motion::hover_blend(
                     "sidebar-extensions",
                     crate::theme::wash(0.0),
-                    crate::theme::wash(0.14),
+                    theme.glass_hover(),
                 )
             })
+            .when(ext_active && !theme.is_glass(), |el| el.shadow_xs())
             .on_hover(motion::hover_listener("sidebar-extensions", cx.entity_id()))
             .on_click(cx.listener(|this, _, _, cx| this.open_extensions(cx)))
             .child(icon(icons::PLUG).size(px(14.0)).text_color(if ext_active {
@@ -508,17 +537,24 @@ impl Shell {
                 .flex_row()
                 .gap(px(Theme::SPACE_SM))
                 .px(px(Theme::SPACE_SM))
-                .rounded(px(6.0))
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(if new_session_active {
+                    crate::theme::hairline(0.16)
+                } else {
+                    gpui::transparent_black()
+                })
                 .cursor_pointer()
                 .bg(if new_session_active {
-                    crate::theme::glass_selected_bg()
+                    crate::theme::wash(0.085)
                 } else {
                     motion::hover_blend(
                         "sidebar-new-session",
                         crate::theme::wash(0.0),
-                        crate::theme::wash(0.14),
+                        theme.glass_hover(),
                     )
                 })
+                .when(new_session_active && !theme.is_glass(), |el| el.shadow_xs())
                 .on_hover(motion::hover_listener(
                     "sidebar-new-session",
                     cx.entity_id(),

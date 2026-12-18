@@ -114,21 +114,35 @@ impl Shell {
                                     .flex_row()
                                     .items_center()
                                     .gap(px(8.0))
-                                    .rounded(px(8.0))
+                                    .rounded(px(10.0))
                                     .px(px(Theme::SPACE_SM))
                                     .py(px(6.0))
                                     .text_size(px(13.0))
+                                    .border_1()
+                                    .border_color(if selected {
+                                        crate::theme::hairline(0.16)
+                                    } else {
+                                        gpui::transparent_black()
+                                    })
                                     .when(selected, |el| {
-                                        el.bg(crate::theme::glass_selected_bg())
+                                        el.bg(crate::theme::wash(0.085))
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                     })
+                                    .when(selected && !theme.is_glass(), |el| el.shadow_xs())
                                     .text_color(if selected {
                                         theme.text
                                     } else {
                                         theme.text_muted
                                     })
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(theme.glass_hover()).text_color(theme.text))
+                                    .hover(|s| {
+                                        s.bg(if selected {
+                                            crate::theme::wash(0.085)
+                                        } else {
+                                            theme.glass_hover()
+                                        })
+                                        .text_color(theme.text)
+                                    })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.open_settings(item, cx)
                                     }))
