@@ -495,19 +495,19 @@ fn client_resize_edges_skip_tiled_edges() {
 
 #[test]
 fn cluster_clearance_clears_the_overlay_buttons() {
-    // Linux: the 24px logo and four 28px controls start at x=10; a 16px-padded header needs 146px
-    // to clear the logo, sidebar toggle, history controls and search button.
-    assert_eq!(cluster_clearance(false, false, 16.0), 146.0);
-    assert_eq!(cluster_clearance(false, false, 10.0), 152.0);
+    // Linux: four 28px controls start at x=10; the header clears the sidebar,
+    // history controls and search button without reserving space for a logo.
+    assert_eq!(cluster_clearance(false, false, 16.0), 122.0);
+    assert_eq!(cluster_clearance(false, false, 10.0), 128.0);
     // macOS: the expanded cluster starts at the 88px traffic-light inset.
     assert_eq!(
         cluster_clearance(true, false, 16.0),
-        88.0 + 144.0 + 8.0 - 16.0
+        88.0 + 120.0 + 8.0 - 16.0
     );
     // macOS fullscreen: cluster reclaims the inset (starts at 12).
     assert_eq!(
         cluster_clearance(true, true, 16.0),
-        12.0 + 144.0 + 8.0 - 16.0
+        12.0 + 120.0 + 8.0 - 16.0
     );
 }
 

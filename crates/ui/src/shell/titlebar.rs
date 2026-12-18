@@ -2,14 +2,6 @@ use super::*;
 use crate::icons;
 use crate::theme::Theme;
 
-static KOMET_HEADER_MARK: std::sync::LazyLock<std::sync::Arc<gpui::Image>> =
-    std::sync::LazyLock::new(|| {
-        std::sync::Arc::new(gpui::Image::from_bytes(
-            gpui::ImageFormat::Png,
-            include_bytes!("../../assets/komet-mark.png").to_vec(),
-        ))
-    });
-
 // ---------------------------------------------------------------------------
 // Traffic-light-aware titlebar layout (feature-inventory §1.1)
 // ---------------------------------------------------------------------------
@@ -32,9 +24,8 @@ pub fn titlebar_spacer_width(is_macos: bool, fullscreen: bool, container_pad: f3
     (titlebar_cluster_start(fullscreen) - container_pad).max(0.0)
 }
 
-/// Width of the persistent top-left cluster (24px Komet mark, four 28px
-/// controls, and 2px gaps).
-pub const CLUSTER_BUTTONS_WIDTH: f32 = 24.0 + 28.0 * 4.0 + 2.0 * 4.0;
+/// Width of the persistent top-left cluster (four 28px controls and 2px gaps).
+pub const CLUSTER_BUTTONS_WIDTH: f32 = 28.0 * 4.0 + 2.0 * 4.0;
 
 /// Where the cluster's first button starts, from the window's left edge.
 pub fn cluster_buttons_start(is_macos: bool, fullscreen: bool) -> f32 {
@@ -171,7 +162,7 @@ impl Shell {
             })
     }
 
-    /// The ONE top-left control cluster (Komet mark + sidebar + back/forward +
+    /// The ONE top-left control cluster (sidebar + back/forward +
     /// project search): rendered once, in a paint-only overlay layer
     /// pinned at the window's top-left, ABOVE the sidebar and headers. The
     /// sidebar width animates *beneath* it, so the buttons keep their element
@@ -206,20 +197,6 @@ impl Shell {
             .gap(px(2.0))
             .px(px(10.0))
             .children(self.titlebar_spacer(12.0))
-            .child(
-                div()
-                    .size(px(24.0))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .occlude()
-                    .child(
-                        gpui::img(KOMET_HEADER_MARK.clone())
-                            .size(px(18.0))
-                            .object_fit(gpui::ObjectFit::Contain),
-                    ),
-            )
             .child(window_control_button(
                 "toggle-sidebar",
                 if self.settings.sidebar_collapsed {

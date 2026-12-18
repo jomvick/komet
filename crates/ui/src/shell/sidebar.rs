@@ -561,7 +561,7 @@ impl Shell {
             return strip(
                 trigger
                     .relative()
-                    .child(popover::anchored_menu_above_unfrosted(
+                    .child(popover::anchored_menu_above(
                         "workspace-switcher-menu",
                         menu,
                         closing,

@@ -1103,8 +1103,12 @@ impl Shell {
                 .overflow_hidden()
                 .rounded(px(16.0))
                 .border_1()
-                .border_color(theme.border)
-                .bg(if theme.is_glass() {
+                .border_color(if theme.is_frost() {
+                    crate::theme::hairline(0.14)
+                } else {
+                    theme.border
+                })
+                .bg(if theme.is_frost() {
                     theme.glass_overlay()
                 } else {
                     theme.surface_raised
@@ -1248,7 +1252,14 @@ impl Shell {
                                 .items_center()
                                 .justify_center()
                                 .child(backdrop)
-                                .child(card.into_any_element()),
+                                .child(
+                                    crate::frost::frosted(
+                                        16.0,
+                                        crate::frost::MENU_BLUR,
+                                        card.into_any_element(),
+                                    )
+                                    .into_any_element(),
+                                ),
                         ),
                 )
                 .priority(1)

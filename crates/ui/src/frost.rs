@@ -1,6 +1,7 @@
 //! [`frosted`] — the frosted-glass float: wraps a popover/dialog card so its
 //! ENTIRE subtree paints inside one scene layer (a single draw order) with a
-//! backdrop blur painted first.
+//! backdrop blur painted first. Floating surfaces use this on Linux and
+//! macOS; desktop-window vibrancy remains macOS-only.
 //!
 //! The single layer order is the point: with per-primitive bounds-tree
 //! ordering, a hover repaint elsewhere could reassign the card's quads BELOW
@@ -31,8 +32,8 @@ pub const MENU_BLUR: f32 = 44.0;
 #[cfg(not(target_os = "macos"))]
 pub const MENU_BLUR: f32 = 32.0;
 
-/// Frost `child` (a popover card): backdrop-blurred on glass, pass-through on
-/// opaque platforms. `corner_radius` must match the card's rounding.
+/// Frost `child` (a popover card): backdrop-blurred where in-window frost is
+/// supported, pass-through elsewhere. `corner_radius` must match the card.
 pub fn frosted(corner_radius: f32, blur_radius: f32, child: impl IntoElement) -> Frosted {
     Frosted {
         corner_radius,
@@ -91,7 +92,7 @@ impl Element for Frosted {
         window: &mut Window,
         cx: &mut App,
     ) {
-        if Theme::of(cx).is_glass() {
+        if Theme::of(cx).is_frost() {
             window.paint_layer(bounds, |window| {
                 window.paint_backdrop_blur(
                     bounds,
