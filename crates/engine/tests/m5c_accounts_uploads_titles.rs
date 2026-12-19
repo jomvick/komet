@@ -374,7 +374,10 @@ async fn forget_guards_and_removes_slots() {
 fn snapshot_wire_shape() {
     let snapshot = AgentAccountsSnapshot::default();
     let value = serde_json::to_value(&snapshot).expect("serializes");
-    assert_eq!(value, serde_json::json!({ "accounts": [], "warnings": [] }));
+    assert_eq!(
+        value,
+        serde_json::json!({ "accounts": [], "warnings": [], "statuses": [] })
+    );
 }
 
 #[tokio::test]
