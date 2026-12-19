@@ -1066,6 +1066,7 @@ impl Shell {
             .child(icon(glyph).size(px(13.0)).text_color(theme.text_muted))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn github_pr_card(
         &self,
         pr: &GitHubPullRequest,

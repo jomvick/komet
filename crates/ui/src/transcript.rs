@@ -5699,6 +5699,7 @@ impl Transcript {
 
     /// Hover contents under a row: Copy (+ Edit on user prompts) + timestamp.
     /// Reserved-lane only — opacity flips, never a layout shift.
+    #[allow(clippy::too_many_arguments)]
     fn hover_strip_contents(
         &self,
         row_id: &SharedString,

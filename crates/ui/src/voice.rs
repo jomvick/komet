@@ -869,7 +869,7 @@ impl SpeechSegmenter {
         }
         let complete_frames = self.pending.drain(..complete_samples).collect::<Vec<_>>();
         for frame in complete_frames.chunks_exact(self.frame_samples) {
-            if let Some(segment) = self.process_frame(&frame) {
+            if let Some(segment) = self.process_frame(frame) {
                 segments.push(segment);
             }
         }
@@ -1066,7 +1066,7 @@ fn decode_audio(
     samples: &[f32],
 ) -> Result<Option<String>, VoiceError> {
     let stream = recognizer.create_stream();
-    stream.accept_waveform(TARGET_SAMPLE_RATE as i32, &samples);
+    stream.accept_waveform(TARGET_SAMPLE_RATE as i32, samples);
     recognizer.decode(&stream);
     let text = stream
         .get_result()

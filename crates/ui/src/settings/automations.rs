@@ -246,184 +246,6 @@ fn run_summary(run: &AutomationRun) -> String {
     summary
 }
 
-#[cfg(test)]
-mod tests {
-    use crate::theme::Theme;
-
-    use super::{
-        AUTOMATION_TEMPLATES, TriggerChoice, automation_dropdown_height,
-        automation_dropdown_surface, automation_form_valid, build_trigger, next_model_id,
-        select_automation_project,
-    };
-
-    #[test]
-    fn form_requires_name_instructions_and_at_least_one_target() {
-        assert!(!automation_form_valid(" ", "do work", &["space".into()]));
-        assert!(!automation_form_valid("name", "\n", &["space".into()]));
-        assert!(!automation_form_valid("name", "do work", &[]));
-        assert!(automation_form_valid(
-            "Revue quotidienne 🗓️",
-            "Vérifie les tâches.",
-            &["space".into()]
-        ));
-    }
-
-    #[test]
-    fn model_cycle_includes_default_and_returns_to_it() {
-        let models = ["model-a", "model-b"].map(|id| komet_proto::Model {
-            id: id.into(),
-            label: id.into(),
-            description: None,
-            reasoning_levels: Vec::new(),
-            options: Vec::new(),
-        });
-        assert_eq!(next_model_id(&models, None), Some("model-a".into()));
-        assert_eq!(
-            next_model_id(&models, Some("model-a")),
-            Some("model-b".into())
-        );
-        assert_eq!(next_model_id(&models, Some("model-b")), None);
-        assert_eq!(next_model_id(&[], None), None);
-    }
-
-    #[test]
-    fn automation_form_rejects_multiple_targets() {
-        assert!(!automation_form_valid(
-            "Daily review",
-            "Review each project.",
-            &["space-1".into(), "space-2".into()]
-        ));
-    }
-
-    #[test]
-    fn project_selection_replaces_the_previous_project() {
-        let mut selected = vec!["space-1".to_string()];
-        select_automation_project(&mut selected, "space-2".into());
-        assert_eq!(selected, ["space-2"]);
-    }
-
-    #[test]
-    fn automation_dropdown_height_caps_long_lists_and_handles_empty_lists() {
-        assert_eq!(automation_dropdown_height(0), 34.0);
-        assert_eq!(automation_dropdown_height(2), 68.0);
-        assert_eq!(automation_dropdown_height(100), 238.0);
-    }
-
-    #[test]
-    fn automation_dropdown_surface_is_opaque_even_with_wallpaper_theming() {
-        let mut theme = Theme::dark();
-        theme.surface_overlay = theme.surface_overlay.opacity(0.34);
-        assert_eq!(automation_dropdown_surface(&theme).a, 1.0);
-    }
-
-    #[test]
-    fn trigger_builder_validates_once_recurring_and_event_settings() {
-        use komet_proto::automation::{AutomationEventKind, RecurrenceCadence};
-
-        assert!(matches!(
-            build_trigger(
-                TriggerChoice::Manual,
-                "",
-                "",
-                RecurrenceCadence::EveryHours(1),
-                "5",
-            ),
-            Ok(komet_proto::automation::AutomationTrigger::Manual)
-        ));
-        assert!(matches!(
-            build_trigger(
-                TriggerChoice::Once,
-                "2026-12-03 09:15",
-                "",
-                RecurrenceCadence::EveryHours(1),
-                "5",
-            ),
-            Ok(komet_proto::automation::AutomationTrigger::Once { .. })
-        ));
-        assert!(
-            build_trigger(
-                TriggerChoice::Once,
-                "not a time",
-                "",
-                RecurrenceCadence::EveryHours(1),
-                "5",
-            )
-            .is_err()
-        );
-        assert!(matches!(
-            build_trigger(
-                TriggerChoice::Recurring,
-                "",
-                "Europe/Paris",
-                RecurrenceCadence::EveryHours(6),
-                "5",
-            ),
-            Ok(komet_proto::automation::AutomationTrigger::Recurring {
-                cadence: RecurrenceCadence::EveryHours(6),
-                ..
-            })
-        ));
-        assert!(
-            build_trigger(
-                TriggerChoice::Recurring,
-                "",
-                "not/a-zone",
-                RecurrenceCadence::EveryHours(0),
-                "5",
-            )
-            .is_err()
-        );
-        assert!(matches!(
-            build_trigger(
-                TriggerChoice::SessionCompleted,
-                "",
-                "",
-                RecurrenceCadence::EveryHours(1),
-                "10",
-            ),
-            Ok(komet_proto::automation::AutomationTrigger::Event {
-                kind: AutomationEventKind::SessionCompleted,
-                debounce_seconds: 10,
-                ..
-            })
-        ));
-        assert!(matches!(
-            build_trigger(
-                TriggerChoice::ProjectFilesChanged,
-                "",
-                "",
-                RecurrenceCadence::EveryHours(1),
-                "10",
-            ),
-            Ok(komet_proto::automation::AutomationTrigger::Event {
-                kind: AutomationEventKind::ProjectFilesChanged,
-                ..
-            })
-        ));
-        assert!(
-            build_trigger(
-                TriggerChoice::ProjectFilesChanged,
-                "",
-                "",
-                RecurrenceCadence::EveryHours(1),
-                "86401",
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn built_in_templates_are_manual_run_prompts_not_schedules() {
-        assert_eq!(AUTOMATION_TEMPLATES.len(), 3);
-        assert!(AUTOMATION_TEMPLATES.iter().all(|template| {
-            !template.id.is_empty()
-                && !template.name.is_empty()
-                && !template.description.is_empty()
-                && template.instructions.contains("Do not modify files.")
-        }));
-    }
-}
-
 pub struct AutomationsPage {
     state: Entity<AppState>,
     automations: Vec<Automation>,
@@ -1909,5 +1731,183 @@ impl Render for AutomationsPage {
             root = root.child(modal);
         }
         root.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::theme::Theme;
+
+    use super::{
+        AUTOMATION_TEMPLATES, TriggerChoice, automation_dropdown_height,
+        automation_dropdown_surface, automation_form_valid, build_trigger, next_model_id,
+        select_automation_project,
+    };
+
+    #[test]
+    fn form_requires_name_instructions_and_at_least_one_target() {
+        assert!(!automation_form_valid(" ", "do work", &["space".into()]));
+        assert!(!automation_form_valid("name", "\n", &["space".into()]));
+        assert!(!automation_form_valid("name", "do work", &[]));
+        assert!(automation_form_valid(
+            "Revue quotidienne 🗓️",
+            "Vérifie les tâches.",
+            &["space".into()]
+        ));
+    }
+
+    #[test]
+    fn model_cycle_includes_default_and_returns_to_it() {
+        let models = ["model-a", "model-b"].map(|id| komet_proto::Model {
+            id: id.into(),
+            label: id.into(),
+            description: None,
+            reasoning_levels: Vec::new(),
+            options: Vec::new(),
+        });
+        assert_eq!(next_model_id(&models, None), Some("model-a".into()));
+        assert_eq!(
+            next_model_id(&models, Some("model-a")),
+            Some("model-b".into())
+        );
+        assert_eq!(next_model_id(&models, Some("model-b")), None);
+        assert_eq!(next_model_id(&[], None), None);
+    }
+
+    #[test]
+    fn automation_form_rejects_multiple_targets() {
+        assert!(!automation_form_valid(
+            "Daily review",
+            "Review each project.",
+            &["space-1".into(), "space-2".into()]
+        ));
+    }
+
+    #[test]
+    fn project_selection_replaces_the_previous_project() {
+        let mut selected = vec!["space-1".to_string()];
+        select_automation_project(&mut selected, "space-2".into());
+        assert_eq!(selected, ["space-2"]);
+    }
+
+    #[test]
+    fn automation_dropdown_height_caps_long_lists_and_handles_empty_lists() {
+        assert_eq!(automation_dropdown_height(0), 34.0);
+        assert_eq!(automation_dropdown_height(2), 68.0);
+        assert_eq!(automation_dropdown_height(100), 238.0);
+    }
+
+    #[test]
+    fn automation_dropdown_surface_is_opaque_even_with_wallpaper_theming() {
+        let mut theme = Theme::dark();
+        theme.surface_overlay = theme.surface_overlay.opacity(0.34);
+        assert_eq!(automation_dropdown_surface(&theme).a, 1.0);
+    }
+
+    #[test]
+    fn trigger_builder_validates_once_recurring_and_event_settings() {
+        use komet_proto::automation::{AutomationEventKind, RecurrenceCadence};
+
+        assert!(matches!(
+            build_trigger(
+                TriggerChoice::Manual,
+                "",
+                "",
+                RecurrenceCadence::EveryHours(1),
+                "5",
+            ),
+            Ok(komet_proto::automation::AutomationTrigger::Manual)
+        ));
+        assert!(matches!(
+            build_trigger(
+                TriggerChoice::Once,
+                "2026-12-03 09:15",
+                "",
+                RecurrenceCadence::EveryHours(1),
+                "5",
+            ),
+            Ok(komet_proto::automation::AutomationTrigger::Once { .. })
+        ));
+        assert!(
+            build_trigger(
+                TriggerChoice::Once,
+                "not a time",
+                "",
+                RecurrenceCadence::EveryHours(1),
+                "5",
+            )
+            .is_err()
+        );
+        assert!(matches!(
+            build_trigger(
+                TriggerChoice::Recurring,
+                "",
+                "Europe/Paris",
+                RecurrenceCadence::EveryHours(6),
+                "5",
+            ),
+            Ok(komet_proto::automation::AutomationTrigger::Recurring {
+                cadence: RecurrenceCadence::EveryHours(6),
+                ..
+            })
+        ));
+        assert!(
+            build_trigger(
+                TriggerChoice::Recurring,
+                "",
+                "not/a-zone",
+                RecurrenceCadence::EveryHours(0),
+                "5",
+            )
+            .is_err()
+        );
+        assert!(matches!(
+            build_trigger(
+                TriggerChoice::SessionCompleted,
+                "",
+                "",
+                RecurrenceCadence::EveryHours(1),
+                "10",
+            ),
+            Ok(komet_proto::automation::AutomationTrigger::Event {
+                kind: AutomationEventKind::SessionCompleted,
+                debounce_seconds: 10,
+                ..
+            })
+        ));
+        assert!(matches!(
+            build_trigger(
+                TriggerChoice::ProjectFilesChanged,
+                "",
+                "",
+                RecurrenceCadence::EveryHours(1),
+                "10",
+            ),
+            Ok(komet_proto::automation::AutomationTrigger::Event {
+                kind: AutomationEventKind::ProjectFilesChanged,
+                ..
+            })
+        ));
+        assert!(
+            build_trigger(
+                TriggerChoice::ProjectFilesChanged,
+                "",
+                "",
+                RecurrenceCadence::EveryHours(1),
+                "86401",
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn built_in_templates_are_manual_run_prompts_not_schedules() {
+        assert_eq!(AUTOMATION_TEMPLATES.len(), 3);
+        assert!(AUTOMATION_TEMPLATES.iter().all(|template| {
+            !template.id.is_empty()
+                && !template.name.is_empty()
+                && !template.description.is_empty()
+                && template.instructions.contains("Do not modify files.")
+        }));
     }
 }

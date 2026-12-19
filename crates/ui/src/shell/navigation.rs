@@ -1116,10 +1116,11 @@ impl Shell {
     /// Prune stale remembered entries (archived/deleted sessions, deleted projects)
     /// — same rule as `open_tabs` pruning against the doc.
     pub(super) fn prune_remembered_navigation(&mut self, cx: &mut Context<Self>) -> bool {
-        if {
+        let unsynced = {
             let state = self.state.read(cx);
             !state.chats_synced || !state.spaces_synced
-        } {
+        };
+        if unsynced {
             return false;
         }
 
