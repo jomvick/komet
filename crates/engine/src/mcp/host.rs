@@ -42,6 +42,31 @@ impl EngineMcpHost {
 
 #[async_trait::async_trait]
 impl McpHost for EngineMcpHost {
+    fn add_komet_connector(
+        &self,
+        config: crate::mcp::McpServerConfig,
+    ) -> Result<crate::mcp::PublicMcpServerConfig, String> {
+        self.sessions.add_komet_connector(config)
+    }
+
+    fn install_komet_skill(
+        &self,
+        id: &str,
+        name: &str,
+        description: &str,
+        content: &str,
+    ) -> Result<(), String> {
+        self.sessions
+            .install_komet_skill(id, name, description, content)
+    }
+
+    fn save_custom_acp_agent(
+        &self,
+        agent: crate::custom_acp::CustomAcpAgent,
+    ) -> Result<Vec<crate::custom_acp::CustomAcpAgent>, String> {
+        self.sessions.save_custom_acp_agent(agent)
+    }
+
     fn list_sessions(&self) -> Vec<SessionSummary> {
         self.workspace
             .read_chats()

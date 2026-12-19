@@ -22,6 +22,7 @@ pub mod browser_bridge;
 pub mod chat2_host;
 pub mod composio;
 pub mod crash_shield;
+pub mod custom_acp;
 pub mod diff_sync;
 pub mod doc_host;
 pub mod env_hosts;

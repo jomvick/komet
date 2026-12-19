@@ -326,6 +326,7 @@ fn npm_package(harness: HarnessId) -> Option<&'static str> {
         HarnessId::Copilot => Some("@github/copilot"),
         HarnessId::Cline => Some("cline"),
         HarnessId::Qoder => Some("@qoder-ai/qodercli"),
+        HarnessId::CustomAcp => None,
         _ => None,
     }
 }
@@ -349,6 +350,7 @@ fn install_source(harness: HarnessId) -> Option<InstallSource> {
         // The recommended install is Qoder's own script; the CLI's built-in
         // updater works for both script and npm installs.
         HarnessId::Qoder => InstallSource::SelfUpdate(&["update"]),
+        HarnessId::CustomAcp => return None,
         HarnessId::Mock => return None,
     })
 }
@@ -385,6 +387,7 @@ fn executable(harness: HarnessId) -> &'static str {
         HarnessId::Copilot => "copilot",
         HarnessId::Cline => "cline",
         HarnessId::Qoder => "qoder",
+        HarnessId::CustomAcp => "custom ACP",
         HarnessId::Mock => "mock",
     }
 }

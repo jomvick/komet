@@ -914,6 +914,25 @@ reason: None,
         Box::new(|| komet_harness::AcpHarness::copilot().installed()),
         Box::new(|| Ok(Arc::new(komet_harness::AcpHarness::copilot()) as Arc<dyn Harness>)),
     );
+
+    // One generic ACP router backs any number of user-configured agents; the
+    // selected profile is encoded in the model id so each run reaches its own
+    // command/argv without creating a new HarnessId per profile.
+    registry.register_lazy(
+        HarnessDescriptor {
+            id: HarnessId::CustomAcp,
+            name: "Custom ACP agents".into(),
+            supports_steering: true,
+            steering_mode: SteeringMode::TurnBoundary,
+            reasoning_levels: Vec::new(),
+            installed: false,
+            enabled: None,
+            surface: komet_harness::capabilities::interaction_surface(HarnessId::CustomAcp),
+            capabilities: komet_harness::capabilities::capabilities(HarnessId::CustomAcp),
+        },
+        Box::new(|| komet_harness::AcpHarness::custom_agents().installed()),
+        Box::new(|| Ok(Arc::new(komet_harness::AcpHarness::custom_agents()) as Arc<dyn Harness>)),
+    );
     // Muse Code's native Muse Session Protocol driver (`muse serve`).
     registry.register_lazy(
         HarnessDescriptor {
@@ -982,7 +1001,7 @@ mod tests {
         // table (or a lazy slot that forgot it) fails here.
         let registry = default_registry();
         let descriptors = registry.descriptors();
-        assert_eq!(descriptors.len(), 14);
+        assert_eq!(descriptors.len(), 15);
         for descriptor in &descriptors {
             assert_eq!(
                 descriptor.surface,
@@ -1018,6 +1037,7 @@ mod tests {
                 HarnessId::Qoder,
                 HarnessId::Devin,
                 HarnessId::Copilot,
+                HarnessId::CustomAcp,
                 HarnessId::Muse,
             ]
         );

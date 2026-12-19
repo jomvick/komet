@@ -68,7 +68,8 @@ pub fn interaction_surface(id: HarnessId) -> HarnessInteractionSurface {
         | HarnessId::Hermes
         | HarnessId::Pi
         | HarnessId::Cline
-        | HarnessId::Qoder => acp_surface(SubagentSurface::TaggedIfEmitted),
+        | HarnessId::Qoder
+        | HarnessId::CustomAcp => acp_surface(SubagentSurface::TaggedIfEmitted),
         HarnessId::Antigravity => HarnessInteractionSurface {
             // `ask_question` reaches the user as a visible notice only: `agy -p`
             // is a one-shot stream with no channel to answer an in-run question
@@ -268,6 +269,19 @@ pub fn capabilities(id: HarnessId) -> HarnessCapabilities {
                 source: "test double".into(),
             },
         },
+        HarnessId::CustomAcp => HarnessCapabilities {
+            // Komet does not manage provider accounts for arbitrary ACP
+            // commands; present the conservative single-account behavior.
+            accounts: AccountMode::MonoAccount,
+            identity: IdentityCapability {
+                detection: IdentityDetection::NotExposed,
+                source: "custom ACP agent (provider-specific)".into(),
+            },
+            usage: UsageCapability {
+                surface: UsageSurface::MeasuredOnly,
+                source: "Komet-measured turns".into(),
+            },
+        },
     }
 }
 
@@ -305,6 +319,7 @@ pub fn supports_dynamic_mcp(id: HarnessId) -> (bool, &'static str) {
         // Qoder's ACP server accepts the same Stdio/SSE/HTTP MCP servers as
         // its CLI (see Qoder CLI docs, "ACP" → MCP Server).
         | HarnessId::Qoder
+        | HarnessId::CustomAcp
         | HarnessId::Mock => (true, ""),
         _ => (
             false,

@@ -6662,6 +6662,7 @@ fn harness_slug(harness: HarnessId) -> &'static str {
         HarnessId::Copilot => "copilot",
         HarnessId::Cline => "cline",
         HarnessId::Qoder => "qoder",
+        HarnessId::CustomAcp => "custom-acp",
         HarnessId::Mock => "mock",
     }
 }

@@ -946,6 +946,137 @@ impl SessionsEngine {
             .collect()
     }
 
+    /// Register a connector in Komet's private MCP registry. Secret values are
+    /// rejected here because an agent tool call can be present in a transcript;
+    /// users enter credentials later through Settings → Connectors.
+    pub fn add_komet_connector(
+        &self,
+        mut config: crate::mcp::McpServerConfig,
+    ) -> Result<crate::mcp::PublicMcpServerConfig, String> {
+        if config.headers.values().any(|value| !value.is_empty())
+            || config.env.values().any(|value| !value.is_empty())
+        {
+            return Err("connector credentials must be added in Komet Settings; agent tool arguments are not a secret channel".into());
+        }
+        config.id = config.id.trim().to_ascii_lowercase();
+        if config.id.is_empty()
+            || config.id.len() > 64
+            || !config
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+        {
+            return Err(
+                "connector id must contain only lowercase letters, digits, '-' or '_'".into(),
+            );
+        }
+        if config.id == crate::mcp::config::COMPOSIO_SERVER_ID {
+            return Err("the 'composio' connector id is reserved by Komet".into());
+        }
+        if let Some(url) = config.url.as_deref()
+            && (url.contains('?')
+                || url.split("//").nth(1).is_some_and(|authority| {
+                    authority
+                        .split('/')
+                        .next()
+                        .is_some_and(|part| part.contains('@'))
+                }))
+        {
+            return Err("connector URLs with query strings or embedded credentials must be configured in Settings, not through an agent tool call".into());
+        }
+        config.validate().map_err(|error| error.to_string())?;
+        let public = config.public_view();
+        self.inner
+            .mcp_registry
+            .save(&config)
+            .map_err(|error| error.to_string())?;
+        Ok(public)
+    }
+
+    /// Install a skill in Komet's isolated skill directory. No agent CLI
+    /// configuration is written; Komet exposes it only to its own runs.
+    pub fn install_komet_skill(
+        &self,
+        id: &str,
+        name: &str,
+        description: &str,
+        content: &str,
+    ) -> Result<(), String> {
+        let id = id.trim();
+        if id.is_empty()
+            || id.len() > 80
+            || id == "."
+            || id == ".."
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err("skill id must be 1–80 letters, digits, '.', '_' or '-'".into());
+        }
+        if content.len() > 128 * 1024 {
+            return Err("skill content exceeds the 128 KiB limit".into());
+        }
+        let safe_frontmatter = |value: &str, fallback: &str| {
+            let value = value.trim().lines().next().unwrap_or("").trim();
+            if value.is_empty() {
+                fallback.to_owned()
+            } else {
+                value.replace('"', "'")
+            }
+        };
+        let document = if content.trim_start().starts_with("---") {
+            content.to_owned()
+        } else {
+            format!(
+                "---\nname: \"{}\"\ndescription: \"{}\"\n---\n\n{}\n",
+                safe_frontmatter(name, id),
+                safe_frontmatter(description, "Installed in Komet"),
+                content
+            )
+        };
+        let home = komet_harness::platform::home_dir().ok_or("Cannot determine home directory")?;
+        let dir = komet_harness::ext::komet_skills_dir(&home).join(id);
+        std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+        let file = dir.join("SKILL.md");
+        let mut temp = tempfile::NamedTempFile::new_in(&dir).map_err(|error| error.to_string())?;
+        std::io::Write::write_all(&mut temp, document.as_bytes())
+            .map_err(|error| error.to_string())?;
+        temp.as_file()
+            .sync_all()
+            .map_err(|error| error.to_string())?;
+        temp.persist(file)
+            .map_err(|error| error.error.to_string())?;
+        Ok(())
+    }
+
+    /// Save a user-defined ACP agent in Komet's local manifest and expose the
+    /// shared Custom ACP harness in the model picker.
+    pub fn save_custom_acp_agent(
+        &self,
+        agent: crate::custom_acp::CustomAcpAgent,
+    ) -> Result<Vec<crate::custom_acp::CustomAcpAgent>, String> {
+        let agents = crate::custom_acp::CustomAcpStore::load_default().save(agent)?;
+        self.inner
+            .registry
+            .invalidate_models(komet_proto::HarnessId::CustomAcp);
+        self.inner
+            .registry
+            .set_enabled(komet_proto::HarnessId::CustomAcp, true)?;
+        Ok(agents)
+    }
+
+    /// Remove a Komet ACP profile without changing any external CLI config.
+    pub fn remove_custom_acp_agent(
+        &self,
+        id: &str,
+    ) -> Result<Vec<crate::custom_acp::CustomAcpAgent>, String> {
+        let agents = crate::custom_acp::CustomAcpStore::load_default().remove(id)?;
+        self.inner
+            .registry
+            .invalidate_models(komet_proto::HarnessId::CustomAcp);
+        Ok(agents)
+    }
+
     /// Per-run localhost Komet MCP. Bind failure is visible then the run
     /// continues without internal tools — the agent's own MCP config is
     /// unaffected.

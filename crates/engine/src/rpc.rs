@@ -103,6 +103,12 @@ struct SetHarnessEnabledParams {
     enabled: bool,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoveCustomAcpAgentParams {
+    id: String,
+}
+
 // ---------------------------------------------------------------------------
 // Agent-native extensions (skills / MCP / plugins). The inventory is read-only
 // (`komet_harness::ext::scan`); enablement lives only in komet's overlay file.
@@ -1758,6 +1764,9 @@ fn forwardable(method: &str) -> bool {
             | methods::GET_HARNESS_CLI_STATUS
             | methods::MANAGE_HARNESS_CLI
             | methods::SET_HARNESS_ENABLED
+            | methods::LIST_CUSTOM_ACP_AGENTS
+            | methods::SAVE_CUSTOM_ACP_AGENT
+            | methods::REMOVE_CUSTOM_ACP_AGENT
             | methods::LIST_HARNESS_EXTENSIONS
             | methods::SET_HARNESS_EXTENSION_ENABLED
             | methods::INSTALL_KOMET_SKILL
@@ -2290,6 +2299,9 @@ impl RpcService for EngineRpc {
             methods::GET_HARNESS_CLI_STATUS,
             methods::MANAGE_HARNESS_CLI,
             methods::SET_HARNESS_ENABLED,
+            methods::LIST_CUSTOM_ACP_AGENTS,
+            methods::SAVE_CUSTOM_ACP_AGENT,
+            methods::REMOVE_CUSTOM_ACP_AGENT,
             // Extension inventory + overlay are per-device state (the agents
             // and their config files live on the device that runs them).
             methods::LIST_HARNESS_EXTENSIONS,
@@ -2427,6 +2439,25 @@ impl RpcService for EngineRpc {
                 // Fresh catalog in the reply: the page repaints from it in one
                 // round trip, and a refused/raced toggle self-corrects.
                 RpcReply::value(&self.registry.descriptors())
+            }
+            methods::LIST_CUSTOM_ACP_AGENTS => {
+                RpcReply::value(&crate::custom_acp::CustomAcpStore::load_default().list())
+            }
+            methods::SAVE_CUSTOM_ACP_AGENT => {
+                let agent: crate::custom_acp::CustomAcpAgent = parse_params(params)?;
+                let agents = self
+                    .sessions
+                    .save_custom_acp_agent(agent)
+                    .map_err(RpcError::Failed)?;
+                RpcReply::value(&agents)
+            }
+            methods::REMOVE_CUSTOM_ACP_AGENT => {
+                let request: RemoveCustomAcpAgentParams = parse_params(params)?;
+                let agents = self
+                    .sessions
+                    .remove_custom_acp_agent(&request.id)
+                    .map_err(RpcError::Failed)?;
+                RpcReply::value(&agents)
             }
             methods::LIST_HARNESS_EXTENSIONS => {
                 let home = home_dir();

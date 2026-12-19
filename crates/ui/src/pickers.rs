@@ -4658,6 +4658,7 @@ pub(crate) fn harness_brand_icon(harness: HarnessId) -> (&'static str, Option<gp
         // Cline's official brand mark (same LobeHub set), monochrome.
         HarnessId::Cline => (crate::icons::CLINE_MARK, None),
         HarnessId::Qoder => (crate::icons::QODER_MARK, None),
+        HarnessId::CustomAcp => (crate::icons::PLUG, None),
     }
 }
 

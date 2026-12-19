@@ -27,6 +27,9 @@ pub enum HarnessId {
     Antigravity,
     Muse,
     Copilot,
+    /// Komet-managed user-defined ACP process router. Individual entries are
+    /// selected by the custom model id and remain device-local.
+    CustomAcp,
     /// Test harness; never shown in production pickers.
     Mock,
 }
@@ -35,7 +38,7 @@ impl HarnessId {
     /// Every production integration plus the test double, in display order.
     /// Exhaustive matrices (capabilities, golden tests) iterate this so a new
     /// variant cannot silently skip its explicit decision.
-    pub const ALL: [HarnessId; 14] = [
+    pub const ALL: [HarnessId; 15] = [
         HarnessId::ClaudeCode,
         HarnessId::Codex,
         HarnessId::Cursor,
@@ -49,6 +52,7 @@ impl HarnessId {
         HarnessId::Antigravity,
         HarnessId::Muse,
         HarnessId::Copilot,
+        HarnessId::CustomAcp,
         HarnessId::Mock,
     ];
 
@@ -67,6 +71,7 @@ impl HarnessId {
             HarnessId::Antigravity => "antigravity",
             HarnessId::Muse => "muse",
             HarnessId::Copilot => "copilot",
+            HarnessId::CustomAcp => "custom-acp",
             HarnessId::Mock => "mock",
         }
     }
@@ -86,6 +91,7 @@ impl HarnessId {
             "antigravity" | "agy" => Some(HarnessId::Antigravity),
             "muse" => Some(HarnessId::Muse),
             "copilot" | "github-copilot" => Some(HarnessId::Copilot),
+            "custom-acp" => Some(HarnessId::CustomAcp),
             "mock" => Some(HarnessId::Mock),
             _ => None,
         }
@@ -106,9 +112,31 @@ impl HarnessId {
             HarnessId::Antigravity => "Antigravity CLI",
             HarnessId::Muse => "Muse",
             HarnessId::Copilot => "GitHub Copilot",
+            HarnessId::CustomAcp => "Custom ACP agents",
             HarnessId::Mock => "Mock",
         }
     }
+}
+
+/// A device-local CLI that implements ACP. `env_names` documents which
+/// inherited environment variables the command expects; values never travel
+/// in RPC responses or the config manifest.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomAcpAgent {
+    pub id: String,
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env_names: Vec<String>,
+    #[serde(default = "custom_agent_enabled")]
+    pub enabled: bool,
+}
+
+fn custom_agent_enabled() -> bool {
+    true
 }
 
 /// How a question from the agent reaches the user, and how the answer travels

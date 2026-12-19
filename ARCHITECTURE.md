@@ -306,6 +306,7 @@ Live reference matrix (branch + mechanism):
 | Antigravity | 1 | native CLI `--sandbox` + `--mode plan` (`crates/harness/src/antigravity/mod.rs`) |
 | Cline | 1 (partial) | native `auto_approve` boolean on Full access + native `provider` select injection; ReadOnly/WorkspaceWrite rely on branch 2 |
 | Devin / GitHub Copilot / Qoder | 2 | native ACP permission requests mapped through the engine permission bridge |
+| Custom ACP | 2 | user-configured command gets the same native ACP permission bridge; Komet injects no CLI sandbox flags it cannot verify |
 | Muse Code | 1 | native Muse Session Protocol permission requests and sandbox mode (`--disable-sandbox` only for Full access) |
 | Cursor | 1 | `sandbox` passed through the shim into SDK params (`crates/harness/src/cursor/mod.rs`) |
 | Hermes / Pi | 2 | documented "no CLI sandbox, so the ACP permission policy is their access control" (branch-2 fallback) |
@@ -331,7 +332,7 @@ no-op).
 | Codex | `Native` (`item/tool/requestUserInput`) | `BoundaryOnly` | `Tagged` | `LivePanel` | `Streaming` (`outputDelta`, closed by a settled `aggregatedOutput` + exit-code snapshot) |
 | Cursor | `None` (`askQuestion` has no answer channel in the SDK) | `BoundaryOnly` | `Tagged` (`taskUpdate`) | `ToolChip` | `Final` (the shim maps no partial content) |
 | Grok / OpenCode | `PermissionShaped` | `None` (Gate B) | `NestedSession` | `ToolChip` | `Streaming` |
-| Devin / GitHub Copilot / Hermes / Pi / Cline / Qoder | `PermissionShaped` | `None` (Gate B) | `TaggedIfEmitted` | `ToolChip` | `Streaming` |
+| Devin / GitHub Copilot / Hermes / Pi / Cline / Qoder / Custom ACP | `PermissionShaped` | `None` (Gate B) | `TaggedIfEmitted` | `ToolChip` | `Streaming` |
 | Antigravity | `None` (one-shot NDJSON run: no way to answer in-run) | `None` (no signal observed) | `None` | `ToolChip` | `Final` |
 | Muse Code | `Native` (`request_user_input`) | `Lifecycle` | `Tagged` (`subagent_spawn`) | `LivePanel` | `Streaming` |
 | Mock | `Native` | `LifecycleWithSummary` | `Tagged` (recursive) | `LivePanel` | `Streaming` |
@@ -370,6 +371,7 @@ from Komet-measured turns, and a missing value is never rendered as zero.
 | Cline | Multi | Detectable: Cline CLI credential store | Komet-measured turns only | No quota endpoint and no readable counter |
 | Qoder | Multi | Not exposed: opaque credential file; slots are Komet labels | Komet-measured turns only | Can keep/switch slots, cannot name the person |
 | Copilot | Mono | Detectable: GitHub Copilot token / user endpoint | Provider quota: GitHub Copilot quota endpoint | Replace-only: a new login replaces the single token slot |
+| Custom ACP | Mono | Not exposed: provider-specific command | Komet-measured turns only | Komet does not manage credentials for arbitrary commands; the manifest stores env var names only, values stay in Komet's process environment |
 | Antigravity | Multi | Detectable: keyring + Google userinfo, opaque fallback | Provider quota: Antigravity quota endpoint | Opaque key → identity `NotExposed`, never a fake email |
 | Muse | Multi | Detectable: Muse CLI auth store | Local logs: Muse usage log | Counters absent → `NotReported`; attribution uses activation timeline |
 | Mock | Mono | Not exposed: test double | Komet-measured turns only | Test harness, never advertised as real |

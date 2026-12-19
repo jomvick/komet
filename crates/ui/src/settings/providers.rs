@@ -148,6 +148,7 @@ pub fn blurb(harness: HarnessId) -> &'static str {
         HarnessId::Copilot => "GitHub Copilot, driven through the official Copilot CLI.",
         HarnessId::Cline => "Cline's autonomous coding agent, driven through the cline CLI (ACP).",
         HarnessId::Qoder => "Alibaba's Qoder CLI, driven over its native ACP server.",
+        HarnessId::CustomAcp => "User-configured ACP agents managed only by Komet.",
         HarnessId::Mock => "Scripted test harness.",
     }
 }
@@ -168,6 +169,7 @@ pub fn cli_name(harness: HarnessId) -> &'static str {
         HarnessId::Copilot => "copilot",
         HarnessId::Cline => "cline",
         HarnessId::Qoder => "qoder",
+        HarnessId::CustomAcp => "custom ACP",
         HarnessId::Mock => "mock",
     }
 }
@@ -187,6 +189,7 @@ pub fn harness_display_name(harness: HarnessId) -> &'static str {
         HarnessId::Copilot => "Copilot",
         HarnessId::Cline => "Cline",
         HarnessId::Qoder => "Qoder",
+        HarnessId::CustomAcp => "Custom ACP agents",
         HarnessId::Mock => "Mock",
     }
 }
@@ -575,6 +578,13 @@ pub struct ProvidersPage {
     code_input: Entity<ComposerInput>,
     search_input: Entity<ComposerInput>,
     search_query: String,
+    custom_agents: Vec<komet_engine::custom_acp::CustomAcpAgent>,
+    adding_custom_agent: bool,
+    custom_id_input: Entity<ComposerInput>,
+    custom_name_input: Entity<ComposerInput>,
+    custom_command_input: Entity<ComposerInput>,
+    custom_args_input: Entity<ComposerInput>,
+    custom_env_input: Entity<ComposerInput>,
     harnesses_task: Option<Task<()>>,
     accounts_task: Option<Task<()>>,
     load_generation: u64,
@@ -602,6 +612,7 @@ impl ProvidersPage {
                 page.engine_connected = true;
                 page.load_harnesses(cx);
                 page.load_accounts(cx);
+                page.load_custom_agents(cx);
             } else if !connected {
                 page.engine_connected = false;
             }
@@ -628,6 +639,13 @@ impl ProvidersPage {
                 }
             },
         );
+        let custom_id_input = cx.new(|cx| ComposerInput::new("agent-id (e.g. my-agent)", cx));
+        let custom_name_input = cx.new(|cx| ComposerInput::new("Display name", cx));
+        let custom_command_input =
+            cx.new(|cx| ComposerInput::new("Executable path or command", cx));
+        let custom_args_input = cx.new(|cx| ComposerInput::new("Arguments, one per line", cx));
+        let custom_env_input =
+            cx.new(|cx| ComposerInput::new("Environment variable names, one per line", cx));
         let target_device = state.read(cx).harness_target_device();
         let engine_connected = state.read(cx).engine().is_some();
         let mut page = Self {
@@ -656,6 +674,13 @@ impl ProvidersPage {
             code_input,
             search_input,
             search_query: String::new(),
+            custom_agents: Vec::new(),
+            adding_custom_agent: false,
+            custom_id_input,
+            custom_name_input,
+            custom_command_input,
+            custom_args_input,
+            custom_env_input,
             harnesses_task: None,
             accounts_task: None,
             load_generation: 0,
@@ -671,6 +696,7 @@ impl ProvidersPage {
         };
         page.load_harnesses(cx);
         page.load_accounts(cx);
+        page.load_custom_agents(cx);
         page
     }
 
@@ -697,6 +723,115 @@ impl ProvidersPage {
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         self.load_harnesses(cx);
         self.load_accounts(cx);
+        self.load_custom_agents(cx);
+    }
+
+    fn load_custom_agents(&mut self, cx: &mut Context<Self>) {
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            return;
+        };
+        let params = self.with_target(serde_json::json!({}), cx);
+        cx.spawn(async move |this, cx| {
+            if let Ok(value) = engine
+                .client()
+                .call(methods::LIST_CUSTOM_ACP_AGENTS, params)
+                .await
+                && let Ok(agents) =
+                    serde_json::from_value::<Vec<komet_engine::custom_acp::CustomAcpAgent>>(value)
+            {
+                this.update(cx, |page, cx| {
+                    page.custom_agents = agents;
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    fn save_custom_agent(&mut self, cx: &mut Context<Self>) {
+        let agent = komet_engine::custom_acp::CustomAcpAgent {
+            id: self
+                .custom_id_input
+                .read(cx)
+                .text()
+                .trim()
+                .to_ascii_lowercase(),
+            name: self.custom_name_input.read(cx).text().trim().to_owned(),
+            command: self.custom_command_input.read(cx).text().trim().to_owned(),
+            args: self
+                .custom_args_input
+                .read(cx)
+                .text()
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            env_names: self
+                .custom_env_input
+                .read(cx)
+                .text()
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            enabled: true,
+        };
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            self.error = Some("Engine not connected".into());
+            cx.notify();
+            return;
+        };
+        let params = self.with_target(serde_json::to_value(agent).unwrap_or_default(), cx);
+        cx.spawn(async move |this, cx| {
+            let result = engine
+                .client()
+                .call(methods::SAVE_CUSTOM_ACP_AGENT, params)
+                .await;
+            this.update(cx, |page, cx| {
+                match result {
+                    Ok(value) => match serde_json::from_value(value) {
+                        Ok(agents) => {
+                            page.custom_agents = agents;
+                            page.adding_custom_agent = false;
+                            page.error = None;
+                        }
+                        Err(err) => page.error = Some(err.to_string().into()),
+                    },
+                    Err(err) => page.error = Some(err.to_string().into()),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn remove_custom_agent(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            return;
+        };
+        let params = self.with_target(serde_json::json!({ "id": id }), cx);
+        cx.spawn(async move |this, cx| {
+            let result = engine
+                .client()
+                .call(methods::REMOVE_CUSTOM_ACP_AGENT, params)
+                .await;
+            this.update(cx, |page, cx| {
+                match result {
+                    Ok(value) => match serde_json::from_value(value) {
+                        Ok(agents) => page.custom_agents = agents,
+                        Err(err) => page.error = Some(err.to_string().into()),
+                    },
+                    Err(err) => page.error = Some(err.to_string().into()),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn copy_login_command(&mut self, harness: HarnessId, cx: &mut Context<Self>) {
@@ -2932,6 +3067,46 @@ impl Render for ProvidersPage {
         let update_dialog = self.render_cli_update_dialog(window.viewport_size(), cx);
         let replace_dialog = self.render_replace_dialog(window.viewport_size(), cx);
         let toolbar = self.render_toolbar(&theme, cx);
+        let custom_agent_section = div()
+            .mt(px(24.0))
+            .flex().flex_col().gap(px(8.0))
+            .child(div().mb(px(4.0)).text_size(px(14.5)).font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme.text).child(SharedString::from("Custom ACP agents")))
+            .child(div().text_size(px(12.0)).text_color(theme.text_muted)
+                .child(SharedString::from("Add any local agent that speaks the Agent Client Protocol. Commands run directly without a shell.")))
+            .children(self.custom_agents.iter().map(|agent| {
+                let id = agent.id.clone();
+                div().flex().items_center().gap(px(8.0)).px(px(10.0)).py(px(8.0))
+                    .rounded(px(8.0)).border_1().border_color(theme.border)
+                    .child(div().flex_1().child(format!("{} · {}", agent.name, agent.command)))
+                    .child(div().id(SharedString::from(format!("custom-agent-remove-{}", agent.id)))
+                        .px(px(8.0)).py(px(4.0)).rounded(px(5.0)).cursor_pointer()
+                        .text_color(theme.text_muted).child(SharedString::from("Remove"))
+                        .on_click(cx.listener(move |this, _, _, cx| this.remove_custom_agent(&id, cx))))
+            }))
+            .when(self.adding_custom_agent, |el| {
+                el.child(crate::popover::dialog_field(self.custom_id_input.clone().into_any_element()))
+                    .child(crate::popover::dialog_field(self.custom_name_input.clone().into_any_element()))
+                    .child(crate::popover::dialog_field(self.custom_command_input.clone().into_any_element()))
+                    .child(crate::popover::dialog_field(self.custom_args_input.clone().into_any_element()))
+                    .child(crate::popover::dialog_field(self.custom_env_input.clone().into_any_element()))
+                    .child(div().text_size(px(11.0)).text_color(theme.text_muted)
+                        .child(SharedString::from("Environment names are inherited from Komet's process environment; secret values are not stored here.")))
+                    .child(div().flex().gap(px(8.0)).mt(px(6.0))
+                        .child(div().id("custom-agent-save").px(px(12.0)).py(px(7.0)).rounded(px(6.0))
+                            .bg(theme.accent_strong).text_color(theme.on_accent).cursor_pointer()
+                            .child(SharedString::from("Save agent"))
+                            .on_click(cx.listener(|this, _, _, cx| this.save_custom_agent(cx))))
+                        .child(div().id("custom-agent-cancel").px(px(12.0)).py(px(7.0)).rounded(px(6.0))
+                            .cursor_pointer().text_color(theme.text_muted).child(SharedString::from("Cancel"))
+                            .on_click(cx.listener(|this, _, _, cx| { this.adding_custom_agent = false; cx.notify(); }))))
+            })
+            .when(!self.adding_custom_agent, |el| {
+                el.child(div().id("custom-agent-add").self_start().px(px(12.0)).py(px(7.0)).rounded(px(6.0))
+                    .border_1().border_color(theme.border).cursor_pointer().text_color(theme.text)
+                    .child(SharedString::from("Add agent manually"))
+                    .on_click(cx.listener(|this, _, _, cx| { this.adding_custom_agent = true; cx.notify(); })))
+            });
 
         // Cards paint from the static agent table first and reconcile with the
         // engine's catalog when it lands, so Providers is usable — names,
@@ -2941,7 +3116,10 @@ impl Render for ProvidersPage {
             _ => None,
         };
         let descriptors = match &self.harnesses {
-            Loadable::Ready(list) => visible_harnesses(list),
+            Loadable::Ready(list) => visible_harnesses(list)
+                .into_iter()
+                .filter(|descriptor| descriptor.id != HarnessId::CustomAcp)
+                .collect(),
             _ => placeholder_descriptors(),
         };
         let (connected_rows, other_rows) = self.cards(&descriptors, &theme, cx);
@@ -3002,6 +3180,7 @@ impl Render for ProvidersPage {
                 )
             })
             .when(has_other, |el| el.child(other_group))
+            .child(custom_agent_section)
             .when(no_results, |el| {
                 el.child(
                     div()

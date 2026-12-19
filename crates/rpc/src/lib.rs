@@ -45,6 +45,10 @@ pub mod methods {
     /// Flip a harness's enablement on the target device (Settings → Agents);
     /// replies with the device's fresh `ListHarnesses` catalog.
     pub const SET_HARNESS_ENABLED: &str = "SetHarnessEnabled";
+    /// Device-local custom ACP definitions (commands/args only; env values are not returned).
+    pub const LIST_CUSTOM_ACP_AGENTS: &str = "ListCustomAcpAgents";
+    pub const SAVE_CUSTOM_ACP_AGENT: &str = "SaveCustomAcpAgent";
+    pub const REMOVE_CUSTOM_ACP_AGENT: &str = "RemoveCustomAcpAgent";
     /// Agent-native extension inventory (skills / MCP servers / plugins found
     /// in each agent's own config files, read-only) merged with the komet
     /// overlay's effective enabled state per agent. No params; IPC-only.

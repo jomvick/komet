@@ -1159,6 +1159,31 @@ struct ModelCacheEntry {
     models: Vec<Model>,
 }
 
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct CustomAgentManifest {
+    agents: Vec<komet_proto::CustomAcpAgent>,
+}
+
+fn no_models() -> Vec<Model> {
+    Vec::new()
+}
+
+fn custom_acp_agents_path() -> PathBuf {
+    let data_dir = std::env::var_os("KOMET_DATA_DIR")
+        .map(PathBuf::from)
+        .or_else(|| crate::platform::home_dir().map(|home| home.join(".komet")))
+        .unwrap_or_else(std::env::temp_dir);
+    data_dir.join("custom-acp-agents.json")
+}
+
+fn read_custom_acp_agents(path: &Path) -> Result<Vec<komet_proto::CustomAcpAgent>, HarnessError> {
+    let bytes = std::fs::read(path).map_err(HarnessError::Io)?;
+    serde_json::from_slice::<CustomAgentManifest>(&bytes)
+        .map(|manifest| manifest.agents)
+        .map_err(|error| HarnessError::Protocol(format!("custom ACP manifest is invalid: {error}")))
+}
+
 /// How long a model probe stays fresh without a buster change.
 const MODEL_CACHE_TTL: Duration = Duration::from_secs(300);
 
@@ -1167,6 +1192,12 @@ const MODEL_CACHE_TTL: Duration = Duration::from_secs(300);
 pub struct AcpHarness {
     spec: AcpAgentSpec,
     executable: Option<PathBuf>,
+    /// Arguments for a configured ACP command; `None` keeps the built-in
+    /// per-agent argv from the static spec.
+    custom_args: Option<Vec<String>>,
+    /// A generic Custom ACP router reads its profiles from this Komet-owned
+    /// file and encodes the profile id into the model id.
+    custom_agents_path: Option<PathBuf>,
     /// Override of the agent's on-disk sessions root (grok's
     /// `~/.grok/sessions`), where subagent transcripts are tailed from.
     sessions_root: Option<PathBuf>,
@@ -1229,6 +1260,8 @@ impl AcpHarness {
         Self {
             spec,
             executable: None,
+            custom_args: None,
+            custom_agents_path: None,
             sessions_root: None,
             interrupt_grace: Duration::from_secs(2),
             kill_grace: Duration::from_secs(3),
@@ -1243,6 +1276,31 @@ impl AcpHarness {
             cli_sync: true,
             cline_data_dir: None,
         }
+    }
+
+    /// Komet's dynamic ACP profile router. The profile manifest is owned by
+    /// Komet and is never translated into another CLI's config directory.
+    pub fn custom_agents() -> Self {
+        let mut spec = hermes_spec();
+        spec.id = HarnessId::CustomAcp;
+        spec.display_name = "Custom ACP";
+        spec.executable = "";
+        spec.env_override = "";
+        spec.args = &[];
+        spec.install_hint = "add a custom ACP command in Settings → Providers";
+        spec.models = no_models;
+        let mut harness = Self::with_spec(spec);
+        harness.custom_agents_path = Some(custom_acp_agents_path());
+        harness
+    }
+
+    fn from_custom_agent(agent: &komet_proto::CustomAcpAgent) -> Self {
+        let mut harness = Self::custom_agents();
+        harness.custom_agents_path = None;
+        harness.executable = Some(PathBuf::from(&agent.command));
+        harness.custom_args = Some(agent.args.clone());
+        harness.cli_sync = false;
+        harness
     }
 
     /// Grok Build (`grok agent stdio`) — xAI's native ACP agent.
@@ -1353,7 +1411,10 @@ impl AcpHarness {
     /// managed install of the spec's pinned npm package. `NotInstalled` only
     /// when neither the binary nor the machinery to install it (npm) exists.
     fn resolve_launch(&self) -> Result<Launch, HarnessError> {
-        let spec_args: Vec<String> = self.spec.args.iter().map(|a| a.to_string()).collect();
+        let spec_args: Vec<String> = self
+            .custom_args
+            .clone()
+            .unwrap_or_else(|| self.spec.args.iter().map(|a| a.to_string()).collect());
         if let Some(p) = &self.executable {
             return Ok(Launch::Program(p.clone(), spec_args));
         }
@@ -2213,6 +2274,11 @@ impl Harness for AcpHarness {
     /// adapter does NOT count when the CLI itself is missing. Explicit
     /// executables (tests, `*_EXECUTABLE` overrides) always count.
     fn installed(&self) -> bool {
+        if let Some(path) = &self.custom_agents_path {
+            return read_custom_acp_agents(path)
+                .map(|agents| agents.iter().any(|agent| agent.enabled))
+                .unwrap_or(false);
+        }
         if self.executable.is_some() {
             return true;
         }
@@ -2231,6 +2297,33 @@ impl Harness for AcpHarness {
     /// cause is a missing sign-in (`session/new` rejects with
     /// "Authentication required" until `cline` has a login).
     async fn models(&self) -> Result<Vec<Model>, HarnessError> {
+        if let Some(path) = &self.custom_agents_path {
+            let agents = read_custom_acp_agents(path)?;
+            let mut result = Vec::new();
+            let mut errors = Vec::new();
+            for agent in agents.into_iter().filter(|agent| agent.enabled) {
+                let provider = Self::from_custom_agent(&agent);
+                match provider.models().await {
+                    Ok(models) => {
+                        for mut model in models {
+                            model.id = format!("custom-acp:{}/{}", agent.id, model.id);
+                            model.label = format!("{} · {}", agent.name, model.label);
+                            result.push(model);
+                        }
+                    }
+                    Err(error) => errors.push(format!("{}: {error}", agent.name)),
+                }
+            }
+            if !result.is_empty() {
+                return Ok(result);
+            }
+            let detail = if errors.is_empty() {
+                "no enabled custom ACP agents are configured".to_owned()
+            } else {
+                errors.join("; ")
+            };
+            return Err(HarnessError::Protocol(detail));
+        }
         self.resolve_launch()?;
         let buster = acp_model_cache_buster_in(self.spec.id, self.cline_data_dir.as_ref());
         {
@@ -2293,6 +2386,9 @@ impl Harness for AcpHarness {
     }
 
     async fn commands(&self, cwd: Option<&Path>) -> Result<Vec<SlashCommand>, HarnessError> {
+        if self.custom_agents_path.is_some() {
+            return Ok(Vec::new());
+        }
         let cwd = crate::discovery_cwd(cwd);
         let key = cwd.to_string_lossy().into_owned();
         let buster = crate::commands_buster(&cwd, self.spec.id);
@@ -2317,15 +2413,43 @@ impl Harness for AcpHarness {
     }
 
     async fn context_usage(&self) -> Result<komet_proto::ContextUsage, HarnessError> {
+        if self.custom_agents_path.is_some() {
+            return Ok(komet_proto::ContextUsage::default());
+        }
         self.resolve_launch()?;
         Ok(komet_proto::ContextUsage::default())
     }
 
     async fn run(
         &self,
-        request: RunRequest,
+        mut request: RunRequest,
         controls: RunControls,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+        if let Some(path) = &self.custom_agents_path {
+            let model = request.model.as_deref().ok_or_else(|| {
+                HarnessError::Protocol(
+                    "choose a model from a custom ACP agent before starting a run".into(),
+                )
+            })?;
+            let encoded = model.strip_prefix("custom-acp:").ok_or_else(|| {
+                HarnessError::Protocol("custom ACP model id is missing its agent identity".into())
+            })?;
+            let (agent_id, model_id) = encoded
+                .split_once('/')
+                .ok_or_else(|| HarnessError::Protocol("custom ACP model id is malformed".into()))?;
+            let agents = read_custom_acp_agents(path)?;
+            let agent = agents
+                .into_iter()
+                .find(|agent| agent.enabled && agent.id == agent_id)
+                .ok_or_else(|| {
+                    HarnessError::NotInstalled(format!(
+                        "custom ACP agent {agent_id:?} was removed or disabled"
+                    ))
+                })?;
+            let provider = Self::from_custom_agent(&agent);
+            request.model = Some(model_id.to_owned());
+            return provider.run(request, controls).await;
+        }
         // An http_sidecar agent (opencode) gets a per-run port: the default
         // (4096) is shared, and a losing concurrent bind silently drops the
         // server the subagent viz tails. The pick-then-release race is

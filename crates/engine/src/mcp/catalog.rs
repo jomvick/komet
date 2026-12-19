@@ -169,6 +169,30 @@ pub trait McpHost: Send + Sync {
         terminal_id: &str,
         angle: &TerminalAngle,
     ) -> Result<TerminalRead, String>;
+    /// Add or update a device-local user-configured ACP agent. The definition
+    /// contains environment variable names only; secret values are never sent
+    /// through this tool.
+    fn save_custom_acp_agent(
+        &self,
+        _agent: crate::custom_acp::CustomAcpAgent,
+    ) -> Result<Vec<crate::custom_acp::CustomAcpAgent>, String> {
+        Err("custom ACP agents are not supported by this engine".into())
+    }
+    fn add_komet_connector(
+        &self,
+        _config: crate::mcp::McpServerConfig,
+    ) -> Result<crate::mcp::PublicMcpServerConfig, String> {
+        Err("Komet connectors are not wired on this engine".into())
+    }
+    fn install_komet_skill(
+        &self,
+        _id: &str,
+        _name: &str,
+        _description: &str,
+        _content: &str,
+    ) -> Result<(), String> {
+        Err("Komet skills are not wired on this engine".into())
+    }
     /// Run one `browser_*` tool through the visible-Browser bridge
     /// (spec 2026-11-24). `Err(message)` reaches the agent verbatim —
     /// explicit unavailability, never a silent no-op.
@@ -244,6 +268,58 @@ impl McpCatalog {
                 description: "List workspace spaces with id, path and name.".into(),
                 input_schema: obj_schema(&[], &[]),
                 readonly: true,
+                composio_slug: None,
+            },
+            ToolDef {
+                name: "add_custom_acp_agent".into(),
+                title: "Add a custom ACP agent".into(),
+                description: "Add or update a local command that implements the Agent Client Protocol. Komet will show it in Settings after approval. Pass an executable and arguments separately; shell command strings are not interpreted. Environment variable NAMES may be listed, never their secret values. This change requires Komet user approval.".into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string"}, "name": {"type": "string"},
+                        "command": {"type": "string"}, "args": {"type": "array", "items": {"type": "string"}},
+                        "envNames": {"type": "array", "items": {"type": "string"}}
+                    },
+                    "required": ["id", "name", "command"], "additionalProperties": false
+                }),
+                readonly: false,
+                composio_slug: None,
+            },
+            ToolDef {
+                name: "komet.add_connector".into(),
+                title: "Add a Komet connector".into(),
+                description: "Register a stdio, HTTP, or SSE MCP connector in Komet's local connector registry. The connector appears in Settings → Connectors and is used only by Komet-launched agents. Do not pass secret values: add credentials in Komet Settings after registration. This action requires Komet user approval.".into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string"}, "name": {"type": "string"},
+                        "transport": {"type": "string", "enum": ["stdio", "http", "sse"]},
+                        "command": {"type": "string"},
+                        "args": {"type": "array", "items": {"type": "string"}},
+                        "url": {"type": "string"},
+                        "secretHeaders": {"type": "array", "items": {"type": "string"}},
+                        "secretEnv": {"type": "array", "items": {"type": "string"}},
+                        "alwaysLoad": {"type": "boolean"}
+                    },
+                    "required": ["id", "name", "transport"], "additionalProperties": false
+                }),
+                readonly: false,
+                composio_slug: None,
+            },
+            ToolDef {
+                name: "komet.install_skill".into(),
+                title: "Install a Komet skill".into(),
+                description: "Install Markdown skill instructions into Komet's private skills directory. Komet-launched agents can use it; no Claude/Codex/OpenCode or other CLI config files are changed. Keep content under 128 KiB. This action requires Komet user approval.".into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string"}, "name": {"type": "string"},
+                        "description": {"type": "string"}, "content": {"type": "string"}
+                    },
+                    "required": ["id", "content"], "additionalProperties": false
+                }),
+                readonly: false,
                 composio_slug: None,
             },
             ToolDef {
@@ -485,6 +561,127 @@ impl McpCatalog {
                     .unwrap_or_else(|| serde_json::json!({"session": null})))
             }
             "list_spaces" => Ok(serde_json::json!({"spaces": self.host.list_spaces()})),
+            "add_custom_acp_agent" => {
+                let agent = crate::custom_acp::CustomAcpAgent {
+                    id: string_arg(&input, "id")?.trim().to_ascii_lowercase(),
+                    name: string_arg(&input, "name")?.trim().to_owned(),
+                    command: string_arg(&input, "command")?.trim().to_owned(),
+                    args: input
+                        .get("args")
+                        .and_then(serde_json::Value::as_array)
+                        .map(|values| {
+                            values
+                                .iter()
+                                .filter_map(serde_json::Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    env_names: input
+                        .get("envNames")
+                        .and_then(serde_json::Value::as_array)
+                        .map(|values| {
+                            values
+                                .iter()
+                                .filter_map(serde_json::Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    enabled: true,
+                };
+                let agents = self
+                    .host
+                    .save_custom_acp_agent(agent)
+                    .map_err(CatalogError::ExecutionFailed)?;
+                Ok(serde_json::json!({"saved": true, "agents": agents}))
+            }
+            "komet.add_connector" => {
+                use std::collections::HashMap;
+                let transport = match string_arg(&input, "transport")? {
+                    "stdio" => crate::mcp::McpTransport::Stdio,
+                    "http" => crate::mcp::McpTransport::Http,
+                    "sse" => crate::mcp::McpTransport::Sse,
+                    _ => {
+                        return Err(CatalogError::ExecutionFailed(
+                            "transport must be stdio, http, or sse".into(),
+                        ));
+                    }
+                };
+                let string_list = |key: &str| -> Vec<String> {
+                    input
+                        .get(key)
+                        .and_then(serde_json::Value::as_array)
+                        .map(|values| {
+                            values
+                                .iter()
+                                .filter_map(serde_json::Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                let headers = string_list("secretHeaders")
+                    .into_iter()
+                    .map(|key| (key, String::new()))
+                    .collect::<HashMap<_, _>>();
+                let env = string_list("secretEnv")
+                    .into_iter()
+                    .map(|key| (key, String::new()))
+                    .collect::<HashMap<_, _>>();
+                let command = input
+                    .get("command")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                let args = string_list("args");
+                let url = input
+                    .get("url")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                let config = crate::mcp::McpServerConfig {
+                    id: string_arg(&input, "id")?.trim().to_ascii_lowercase(),
+                    name: string_arg(&input, "name")?.trim().to_owned(),
+                    enabled: true,
+                    transport,
+                    command,
+                    args,
+                    url,
+                    headers,
+                    env,
+                    always_load: input
+                        .get("alwaysLoad")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false),
+                };
+                let connector = self
+                    .host
+                    .add_komet_connector(config)
+                    .map_err(CatalogError::ExecutionFailed)?;
+                let credentials_required = connector.has_secrets;
+                Ok(serde_json::json!({
+                    "saved": true,
+                    "connectorId": connector.id,
+                    "name": connector.name,
+                    "transport": connector.transport,
+                    "credentialsRequired": credentials_required
+                }))
+            }
+            "komet.install_skill" => {
+                let id = string_arg(&input, "id")?;
+                let name = input
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(id);
+                let description = input
+                    .get("description")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("Installed in Komet");
+                let content = string_arg(&input, "content")?;
+                self.host
+                    .install_komet_skill(id, name, description, content)
+                    .map_err(CatalogError::ExecutionFailed)?;
+                Ok(serde_json::json!({"installed": true, "id": id, "scope": "komet"}))
+            }
             "terminal_list" => Ok(serde_json::json!({
                 "terminals": self.host.list_terminals_for_agents()
             })),
@@ -1120,6 +1317,9 @@ mod tests {
                 "list_sessions".to_string(),
                 "get_session_status".to_string(),
                 "list_spaces".to_string(),
+                "add_custom_acp_agent".to_string(),
+                "komet.add_connector".to_string(),
+                "komet.install_skill".to_string(),
                 "terminal_list".to_string(),
                 "terminal_read".to_string(),
                 // Browser visible (spec 2026-11-24) — écritures demandées par

@@ -73,6 +73,12 @@ const GOLDEN: &[(HarnessId, AccountMode, IdentityDetection, UsageSurface)] = &[
         UsageSurface::MeasuredOnly,
     ),
     (
+        HarnessId::CustomAcp,
+        AccountMode::MonoAccount,
+        IdentityDetection::NotExposed,
+        UsageSurface::MeasuredOnly,
+    ),
+    (
         HarnessId::Copilot,
         AccountMode::MonoAccount,
         IdentityDetection::Detectable,

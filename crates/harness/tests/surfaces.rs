@@ -69,6 +69,7 @@ const GOLDEN: &[(HarnessId, HarnessInteractionSurface)] = &[
     (HarnessId::Pi, ACP_TAGGED_IF_EMITTED),
     (HarnessId::Cline, ACP_TAGGED_IF_EMITTED),
     (HarnessId::Qoder, ACP_TAGGED_IF_EMITTED),
+    (HarnessId::CustomAcp, ACP_TAGGED_IF_EMITTED),
     (
         HarnessId::Antigravity,
         HarnessInteractionSurface {
@@ -129,7 +130,7 @@ fn every_harness_id_has_a_golden_row() {
     }
     assert_eq!(
         seen.len(),
-        14,
+        15,
         "the matrix must carry one row per harness (Qoder included)"
     );
     for id in [
