@@ -1,8 +1,9 @@
 //! Titlebar Overview control: a single document mark left of the right-pane
 //! toggle, always visible in session views. Its dropdown combines the Terminal
-//! toggle with the active checkout's GitHub card — branch, pull request with
-//! checks, recent commits, and uncommitted/branch diff stats — routing clicks to
-//! the terminal dock, GitHub (browser), or the right pane's Git surfaces.
+//! toggle with project actions, the active checkout's GitHub card — branch,
+//! pull request with checks, recent commits, and uncommitted/branch diff stats
+//! — plus the current chat plan, routing clicks to the terminal dock, external
+//! apps, GitHub (browser), or the right pane's Git surfaces.
 
 use gpui::InteractiveElement;
 use komet_proto::{GitHistoryCommit, GitHubPullRequest, GitHubStatus};
@@ -37,6 +38,7 @@ pub(super) struct GitHubHeader {
     branches_task: Option<Task<()>>,
     branch_picker_open: bool,
     ide_picker_open: bool,
+    git_actions_open: bool,
     pr_expanded: bool,
     commits_expanded: bool,
     open_project_error: Option<SharedString>,
@@ -79,6 +81,7 @@ impl Shell {
             self.github.branches_error = None;
             self.github.branch_picker_open = false;
             self.github.ide_picker_open = false;
+            self.github.git_actions_open = false;
             self.github.pr_expanded = false;
             self.github.commits_expanded = false;
         }
@@ -217,6 +220,8 @@ impl Shell {
 
     fn close_github_menu(&mut self, cx: &mut Context<Self>) {
         self.github.ide_picker_open = false;
+        self.github.branch_picker_open = false;
+        self.github.git_actions_open = false;
         if self.github_menu.begin_close() {
             popover::reap_popup(cx, |shell: &mut Self| &mut shell.github_menu);
         }
@@ -264,6 +269,12 @@ impl Shell {
             }
         })
         .detach();
+    }
+
+    fn submit_github_prompt(&mut self, prompt: String, cx: &mut Context<Self>) {
+        self.close_github_menu(cx);
+        self.composer
+            .update(cx, |composer, cx| composer.submit_text(prompt, cx));
     }
 
     fn toggle_github_menu(&mut self, cx: &mut Context<Self>) {
@@ -350,7 +361,7 @@ impl Shell {
             })
             .on_hover(motion::hover_listener(fade, cx.entity_id()))
             .tab_index(0)
-            .aria_label("Overview: terminal, pull request, commits and changes")
+            .aria_label("Overview: plan, terminal, pull request, commits and changes")
             // Inside the titlebar drag region: carve the rect out of it.
             .occlude()
             .on_mouse_down(
@@ -401,8 +412,8 @@ impl Shell {
         let terminal_btn =
             popover::menu_row(theme, false, "overview-terminal-toggle", cx.entity_id())
                 .id("overview-terminal-toggle")
-                .flex_1()
-                .min_w_0()
+                .mx(px(4.0))
+                .mb(px(2.0))
                 .on_click(cx.listener(|this, _, window, cx| {
                     cx.stop_propagation();
                     this.close_github_menu(cx);
@@ -415,39 +426,54 @@ impl Shell {
                 )
                 .child(SharedString::from("Terminal"));
 
-        let mut action_bar = div()
+        let mut body = div()
             .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(4.0))
-            .mx(px(4.0))
-            .mb(px(2.0))
+            .flex_col()
+            .child(popover::menu_heading(theme, "Overview"))
             .child(terminal_btn);
 
-        if has_target {
-            let open_kiro = popover::menu_row(theme, false, "overview-open-kiro", cx.entity_id())
-                .id("overview-open-kiro")
-                .flex_none()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.close_github_menu(cx);
-                    this.request_open_project("kiro", cx);
-                }))
-                .child(
-                    icon(icons::FOLDER)
-                        .size(px(14.0))
-                        .text_color(theme.text_muted),
-                )
-                .child(SharedString::from("Open in Kiro"));
+        let machine = if has_target {
+            let state = self.state.read(cx);
+            state
+                .selected_chat_row()
+                .map(|chat| chat.device_id.as_str())
+                .or_else(|| {
+                    state
+                        .selected_space_row()
+                        .map(|space| space.device_id.as_str())
+                })
+                .and_then(|device_id| state.device_name(device_id))
+                .map(|name| SharedString::from(name.to_string()))
+        } else {
+            None
+        };
 
+        if has_target {
+            let open_vscode =
+                popover::menu_row(theme, false, "overview-open-vscode", cx.entity_id())
+                    .id("overview-open-vscode")
+                    .flex_1()
+                    .min_w_0()
+                    .aria_label("Open project in Visual Studio Code")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.close_github_menu(cx);
+                        this.request_open_project("vsCode", cx);
+                    }))
+                    .child(
+                        icon(icons::VSCODE_MARK)
+                            .size(px(14.0))
+                            .text_color(theme.text),
+                    )
+                    .child(SharedString::from("Open in VS Code"));
             let ide_arrow = div()
                 .id("overview-open-ide-arrow")
-                .size(px(26.0))
+                .size(px(30.0))
                 .flex_none()
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(6.0))
+                .rounded(px(8.0))
                 .cursor_pointer()
                 .bg(motion::hover_blend(
                     "overview-open-ide-arrow",
@@ -463,35 +489,30 @@ impl Shell {
                     this.github.ide_picker_open = !this.github.ide_picker_open;
                     cx.notify();
                 }))
+                .aria_label("Choose application to open project")
+                .aria_expanded(self.github.ide_picker_open)
                 .child(chevron(self.github.ide_picker_open, theme));
 
-            action_bar = action_bar.child(open_kiro).child(ide_arrow);
-        }
-
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .child(popover::menu_heading(theme, "Overview"))
-            .child(action_bar);
-
-        if has_target && self.github.ide_picker_open {
             body = body.child(
-                popover::menu_row(theme, false, "overview-open-vscode", cx.entity_id())
-                    .id("overview-open-vscode")
+                div()
+                    .flex()
+                    .items_center()
+                    .w_full()
                     .mx(px(4.0))
                     .mb(px(2.0))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.close_github_menu(cx);
-                        this.request_open_project("vsCode", cx);
-                    }))
+                    .child(open_vscode)
                     .child(
-                        icon(icons::ARROW_UP_RIGHT)
-                            .size(px(14.0))
-                            .text_color(theme.text_muted),
+                        div()
+                            .h(px(18.0))
+                            .w(px(1.0))
+                            .flex_none()
+                            .bg(crate::theme::hairline(0.10)),
                     )
-                    .child(SharedString::from("Open in VS Code")),
+                    .child(ide_arrow),
             );
+            if self.github.ide_picker_open {
+                body = body.child(self.render_project_picker(theme, cx));
+            }
         }
 
         if let Some(error) = &self.github.open_project_error {
@@ -551,11 +572,90 @@ impl Shell {
             }
         }
 
+        if let Some(plan) = self.render_plan_card(cx) {
+            body = body.child(divider()).child(plan);
+        }
+
+        if let Some(machine) = machine {
+            body = body.child(divider()).child(
+                div()
+                    .id("overview-machine-reference")
+                    .mx(px(10.0))
+                    .my(px(6.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .aria_label("Current project machine")
+                    .child(
+                        icon(icons::LAPTOP)
+                            .size(px(13.0))
+                            .text_color(theme.text_muted),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.text_muted)
+                            .child(SharedString::from("Working on")),
+                    )
+                    .child(
+                        div()
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(5.0))
+                            .bg(crate::theme::wash(0.08))
+                            .text_size(px(11.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.text)
+                            .child(machine),
+                    ),
+            );
+        }
+
         popover::popover_card(theme)
             .w(px(MENU_WIDTH))
             .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_github_menu(cx)))
             .child(body)
             .into_any_element()
+    }
+
+    fn render_project_picker(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let options = [
+            ("cursor", "Cursor", icons::CURSOR_MARK, "cursor"),
+            ("vscode", "VS Code", icons::VSCODE_MARK, "vsCode"),
+            ("files", "Files", icons::FOLDER_WITH_FILES, "files"),
+        ];
+        let mut list = div()
+            .id("overview-project-picker")
+            .mx(px(8.0))
+            .mb(px(6.0))
+            .p(px(5.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .rounded(px(9.0))
+            .border_1()
+            .border_color(crate::theme::hairline(0.08))
+            .bg(crate::theme::wash(0.035));
+
+        for (id, label, glyph, target) in options {
+            list = list.child(
+                popover::menu_row(
+                    theme,
+                    id == "vscode",
+                    format!("overview-open-{id}"),
+                    cx.entity_id(),
+                )
+                .id(format!("overview-open-target-{id}"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.close_github_menu(cx);
+                    this.request_open_project(target, cx);
+                }))
+                .child(icon(glyph).size(px(14.0)).text_color(theme.text_muted))
+                .child(SharedString::from(label)),
+            );
+        }
+        list.into_any_element()
     }
 
     fn render_github_menu_sections(
@@ -576,7 +676,7 @@ impl Shell {
             .unwrap_or(&status.repo_url)
             .to_string();
 
-        // ── Header: repo + branch, external-link to GitHub ──
+        // ── Header: repo, external-link to GitHub ──
         let repo_url = status.repo_url.clone();
         let header = div()
             .flex()
@@ -609,8 +709,7 @@ impl Shell {
                             .text_size(px(13.0))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .child(SharedString::from(repo_name)),
-                    )
-                    .child(self.branch_chip(status, theme, cx)),
+                    ),
             )
             .child(self.icon_link(
                 "github-open-repo",
@@ -622,8 +721,147 @@ impl Shell {
 
         let mut body = div().flex().flex_col().child(header).child(divider());
 
+        body = body.child(
+            popover::menu_row(
+                theme,
+                self.github.branch_picker_open,
+                "github-branch-toggle",
+                cx.entity_id(),
+            )
+            .id("github-branch-toggle")
+            .mx(px(4.0))
+            .mb(px(2.0))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_github_branch_picker(cx);
+            }))
+            .child(
+                icon(icons::GIT_BRANCH)
+                    .size(px(14.0))
+                    .text_color(theme.text_muted),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(theme.font_mono.clone())
+                    .text_size(px(12.0))
+                    .child(SharedString::from(status.branch.clone())),
+            )
+            .child(chevron(self.github.branch_picker_open, theme)),
+        );
+
         if self.github.branch_picker_open {
             body = body.child(self.github_branch_picker(status, theme, cx));
+        }
+
+        body = body.child(divider()).child(
+            popover::menu_row(
+                theme,
+                self.github.git_actions_open,
+                "github-git-actions-toggle",
+                cx.entity_id(),
+            )
+            .id("github-git-actions-toggle")
+            .mx(px(4.0))
+            .mb(px(2.0))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.github.git_actions_open = !this.github.git_actions_open;
+                cx.notify();
+            }))
+            .child(
+                icon(icons::CLOUD)
+                    .size(px(15.0))
+                    .text_color(theme.text_muted),
+            )
+            .child(SharedString::from("Commit & push"))
+            .child(div().flex_1())
+            .child(chevron(self.github.git_actions_open, theme)),
+        );
+
+        if self.github.git_actions_open {
+            let mut actions = div()
+                .id("github-git-actions")
+                .mx(px(8.0))
+                .mb(px(6.0))
+                .p(px(5.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .rounded(px(9.0))
+                .border_1()
+                .border_color(crate::theme::hairline(0.08))
+                .bg(crate::theme::wash(0.035));
+
+            for (id, label, glyph, prompt) in [
+                (
+                    "commit",
+                    "Commit",
+                    icons::GIT_COMMIT,
+                    "Commit the current changes with an appropriate commit message.",
+                ),
+                (
+                    "push",
+                    "Push",
+                    icons::CLOUD,
+                    "Push the current branch to its upstream remote.",
+                ),
+            ] {
+                let prompt = prompt.to_string();
+                actions = actions.child(
+                    popover::menu_row(
+                        theme,
+                        false,
+                        format!("github-git-action-{id}"),
+                        cx.entity_id(),
+                    )
+                    .id(format!("github-git-action-{id}"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.submit_github_prompt(prompt.clone(), cx);
+                    }))
+                    .child(icon(glyph).size(px(14.0)).text_color(theme.text_muted))
+                    .child(SharedString::from(label)),
+                );
+            }
+
+            if let Some(pr) = status.pull_request.as_ref() {
+                let url = pr.url.clone();
+                actions = actions.child(
+                    popover::menu_row(theme, false, "github-git-action-open-pr", cx.entity_id())
+                        .id("github-git-action-open-pr")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            cx.open_url(&url);
+                            this.close_github_menu(cx);
+                        }))
+                        .child(
+                            icon(icons::PULL_REQUEST)
+                                .size(px(14.0))
+                                .text_color(theme.text_muted),
+                        )
+                        .child(SharedString::from("Open PR")),
+                );
+            } else if !detached {
+                let branch = status.branch.clone();
+                actions = actions.child(
+                    popover::menu_row(theme, false, "github-git-action-create-pr", cx.entity_id())
+                        .id("github-git-action-create-pr")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.submit_github_prompt(format!(
+                            "Create a pull request for the current changes on branch `{branch}`."
+                        ), cx);
+                        }))
+                        .child(
+                            icon(icons::PULL_REQUEST)
+                                .size(px(14.0))
+                                .text_color(theme.text_muted),
+                        )
+                        .child(SharedString::from("Create PR")),
+                );
+            }
+            body = body.child(actions);
         }
 
         // ── Pull request ──
@@ -631,21 +869,36 @@ impl Shell {
             .pull_request
             .as_ref()
             .map(|pr| format!("#{}", pr.number));
-        body = body.child(
-            div()
-                .id("github-pr-section-toggle")
-                .mx(px(4.0))
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.github.pr_expanded = !this.github.pr_expanded;
-                    cx.notify();
-                }))
-                .child(disclosure_label(
-                    "Pull request",
-                    pr_count,
-                    self.github.pr_expanded,
-                    theme,
-                )),
+        body = body.child(divider()).child(
+            popover::menu_row(
+                theme,
+                self.github.pr_expanded,
+                "github-pr-section-toggle",
+                cx.entity_id(),
+            )
+            .id("github-pr-section-toggle")
+            .mx(px(4.0))
+            .mb(px(2.0))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.github.pr_expanded = !this.github.pr_expanded;
+                cx.notify();
+            }))
+            .child(
+                icon(icons::PULL_REQUEST)
+                    .size(px(14.0))
+                    .text_color(theme.text_muted),
+            )
+            .child(SharedString::from("Pull request"))
+            .child(div().flex_1())
+            .when_some(pr_count, |el, count| {
+                el.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme.text_muted)
+                        .child(SharedString::from(count)),
+                )
+            })
+            .child(chevron(self.github.pr_expanded, theme)),
         );
         if self.github.pr_expanded {
             match &status.pull_request {
@@ -661,49 +914,7 @@ impl Shell {
                     ))
                 }
                 None if !detached => {
-                    let branch = status.branch.clone();
-                    body = body.child(
-                        popover::menu_row(theme, false, "github-create-pr", cx.entity_id())
-                            .id("github-create-pr")
-                            .mx(px(4.0))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.close_github_menu(cx);
-                                let prompt = format!(
-                                    "Create a pull request for the current changes on branch `{branch}`."
-                                );
-                                this.composer.update(cx, |composer, cx| {
-                                    composer.submit_text(prompt, cx);
-                                });
-                            }))
-                            .child(
-                                div()
-                                    .size(px(22.0))
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(6.0))
-                                    .border_1()
-                                    .border_color(crate::theme::hairline(0.14))
-                                    .child(icon(icons::PLUS).size(px(11.0)).text_color(theme.text)),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .flex()
-                                    .flex_col()
-                                    .child(SharedString::from("Create pull request"))
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .text_color(theme.text_muted)
-                                            .child(SharedString::from(
-                                                "No pull request for this branch",
-                                            )),
-                                    ),
-                            ),
-                    );
+                    body = body.child(empty_note("No pull request for this branch", theme));
                 }
                 None => {
                     body = body.child(empty_note(
@@ -716,21 +927,35 @@ impl Shell {
 
         // ── Recent commits: click pins the commit's diff in the right pane ──
         body = body.child(divider()).child(
-            div()
-                .id("github-commits-section-toggle")
-                .mx(px(4.0))
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.github.commits_expanded = !this.github.commits_expanded;
-                    cx.notify();
-                }))
-                .child(disclosure_label(
-                    "Recent commits",
-                    (!status.recent_commits.is_empty())
-                        .then(|| status.recent_commits.len().to_string()),
-                    self.github.commits_expanded,
-                    theme,
-                )),
+            popover::menu_row(
+                theme,
+                self.github.commits_expanded,
+                "github-commits-section-toggle",
+                cx.entity_id(),
+            )
+            .id("github-commits-section-toggle")
+            .mx(px(4.0))
+            .mb(px(2.0))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.github.commits_expanded = !this.github.commits_expanded;
+                cx.notify();
+            }))
+            .child(
+                icon(icons::GIT_COMMIT)
+                    .size(px(14.0))
+                    .text_color(theme.text_muted),
+            )
+            .child(SharedString::from("Recent commits"))
+            .child(div().flex_1())
+            .when(!status.recent_commits.is_empty(), |el| {
+                el.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme.text_muted)
+                        .child(SharedString::from(status.recent_commits.len().to_string())),
+                )
+            })
+            .child(chevron(self.github.commits_expanded, theme)),
         );
         if self.github.commits_expanded {
             if status.recent_commits.is_empty() {
@@ -893,43 +1118,6 @@ impl Shell {
         );
 
         body.into_any_element()
-    }
-
-    /// Branch selector for read-only browsing of the repo's branches.
-    fn branch_chip(
-        &self,
-        status: &GitHubStatus,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let fade = "github-branch-chip";
-        div()
-            .id("github-branch-chip")
-            .max_w_full()
-            .flex()
-            .items_center()
-            .gap(px(4.0))
-            .text_size(px(11.5))
-            .text_color(motion::hover_blend(fade, theme.text_muted, theme.text))
-            .cursor_pointer()
-            .on_hover(motion::hover_listener(fade, cx.entity_id()))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.toggle_github_branch_picker(cx);
-            }))
-            .aria_label(format!("Select branch, currently {}", status.branch))
-            .child(
-                icon(icons::GIT_BRANCH)
-                    .size(px(11.0))
-                    .text_color(theme.text_muted),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .child(SharedString::from(status.branch.clone())),
-            )
-            .child(chevron(self.github.branch_picker_open, theme))
-            .into_any_element()
     }
 
     fn github_branch_picker(
@@ -1495,43 +1683,6 @@ fn divider() -> impl IntoElement {
         .mx(px(8.0))
         .my(px(4.0))
         .bg(crate::theme::hairline(0.08))
-}
-
-fn disclosure_label(
-    label: &'static str,
-    count: Option<String>,
-    expanded: bool,
-    theme: &Theme,
-) -> impl IntoElement {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(6.0))
-        .px(px(10.0))
-        .py(px(7.0))
-        .text_size(px(10.5))
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(theme.text_faint)
-        .child(
-            icon(if expanded {
-                icons::ALT_ARROW_DOWN
-            } else {
-                icons::ALT_ARROW_RIGHT
-            })
-            .size(px(11.0))
-            .text_color(theme.text_faint),
-        )
-        .child(SharedString::from(label.to_uppercase()))
-        .child(div().flex_1())
-        .when_some(count, |el, count| {
-            el.child(
-                div()
-                    .px(px(5.0))
-                    .rounded_full()
-                    .bg(crate::theme::wash(0.08))
-                    .child(SharedString::from(count)),
-            )
-        })
 }
 
 fn empty_note(text: &'static str, theme: &Theme) -> impl IntoElement {

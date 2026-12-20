@@ -275,6 +275,9 @@ pub struct Shell {
     /// Absent = collapsed (the default on first launch); persisted in
     /// `UiSettings::expanded_spaces` and pruned with the spaces.
     pub(super) expanded_spaces: std::collections::HashSet<String>,
+    /// Last selected session per project, kept visible when its project is
+    /// collapsed even after another session becomes active.
+    pub(super) collapsed_space_sessions: std::collections::HashMap<String, String>,
     /// Space/filter keys whose session list has been expanded past the 5-row cap.
     pub(super) show_all_sessions: std::collections::HashSet<String>,
     /// Lazy panes: no entity (and no RPC) until first opened.
@@ -458,8 +461,10 @@ pub struct Shell {
     /// per process — the engine spawns `<cli> --version` for every harness.
     cli_updates: Vec<HarnessCliStatus>,
     cli_check_started: bool,
-    /// The card's × — session-scoped: a relaunch surfaces the same updates.
-    cli_updates_dismissed: bool,
+    /// Harnesses whose update card the user dismissed — session-scoped per
+    /// harness: a relaunch surfaces the same updates, and a later check that
+    /// drops and re-adds one surfaces its new card.
+    cli_updates_dismissed: HashSet<HarnessId>,
     /// Per-harness row lifecycle in the home card (idle/updating/updated/failed).
     cli_update_rows: HashMap<HarnessId, CliUpdateRow>,
     /// How this binary was installed — decides the strip's click behavior.
@@ -881,7 +886,7 @@ impl Shell {
             update_observed: None,
             cli_updates: Vec::new(),
             cli_check_started: false,
-            cli_updates_dismissed: false,
+            cli_updates_dismissed: HashSet::new(),
             cli_update_rows: HashMap::new(),
             install: komet_update::detect_install(),
             onboarding,
@@ -894,6 +899,7 @@ impl Shell {
             boot,
             data_dir,
             expanded_spaces: settings.expanded_spaces.clone(),
+            collapsed_space_sessions: std::collections::HashMap::new(),
             show_all_sessions: std::collections::HashSet::new(),
             settings,
             panels: SessionPanels::default(),
@@ -1488,7 +1494,13 @@ impl Shell {
                             shell
                                 .cli_update_rows
                                 .retain(|harness, _| present.contains(harness));
-                            shell.cli_updates = updates;
+                            shell
+                                .cli_updates_dismissed
+                                .retain(|harness| present.contains(harness));
+                            shell.cli_updates = merge_harness_updates(
+                                std::mem::take(&mut shell.cli_updates),
+                                updates,
+                            );
                             cx.notify();
                         }
                     })

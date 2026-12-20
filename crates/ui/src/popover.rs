@@ -305,22 +305,23 @@ pub fn classify_key(key: &str, cmd: bool, ctrl: bool) -> MenuKey {
 pub const CARD_RADIUS: f32 = 14.0;
 
 pub fn popover_card(theme: &Theme) -> gpui::Div {
-    let card = div()
+    // Glossy glass: top-lit sheen over the translucent frost tint, a strong
+    // rim hairline and a two-layer elevation shadow.
+    let base = if theme.is_frost() {
+        theme.glass_overlay()
+    } else {
+        theme.surface_overlay
+    };
+    div()
         .border_1()
-        .border_color(hairline(if theme.is_frost() { 0.14 } else { 0.10 }))
+        .border_color(hairline(if theme.is_frost() { 0.16 } else { 0.12 }))
         .rounded(px(CARD_RADIUS))
-        .shadow_lg()
+        .shadow(theme.glossy_shadow())
+        .bg(theme.glossy_bg(base))
         .p(px(4.0))
         .overflow_hidden()
         .text_size(px(13.0))
-        .text_color(theme.text);
-    if theme.is_frost() {
-        // Translucent tint — the backdrop blur beneath it comes from the
-        // [`crate::frost::frosted`] wrapper at the mount helpers below.
-        card.bg(theme.glass_overlay())
-    } else {
-        card.bg(theme.surface_overlay)
-    }
+        .text_color(theme.text)
 }
 
 /// [`popover_card`] without the `p-1` inset — for popovers that manage their

@@ -744,8 +744,7 @@ impl Shell {
                     )
                     .when(has_selection, |el| el.child(status))
                     .when(has_spaces && has_selection, |el| {
-                        el.when_some(self.render_plan_card(cx), |el, card| el.child(card))
-                            .child(self.render_widget_strip(cx))
+                        el.child(self.render_widget_strip(cx))
                             .child(self.composer.clone())
                     })
                     .child(self.render_terminal_container(cx))
@@ -957,11 +956,10 @@ impl Shell {
             .into_any_element()
     }
 
-    /// The selected chat's current plan, above the composer. Visible while
+    /// The selected chat's current plan for the Overview menu. Visible while
     /// work remains: once every task is done the transcript chips keep the
-    /// record and the card leaves the chrome. Width matches the composer column
-    /// so the two read as one stack; nothing here takes focus or blocks typing.
-    fn render_plan_card(&self, cx: &App) -> Option<AnyElement> {
+    /// record and the card leaves the chrome.
+    pub(super) fn render_plan_card(&self, cx: &App) -> Option<AnyElement> {
         let state = self.state.read(cx);
         let plan = state.active_plan.as_deref()?;
         let total = plan.len();
@@ -970,93 +968,85 @@ impl Shell {
         let theme = Theme::of(cx).clone();
         Some(
             div()
+                .id("active-plan")
                 .w_full()
-                .max_w(px(768.0))
-                .mx_auto()
-                .px(px(Theme::SPACE_LG))
-                .pb(px(Theme::SPACE_SM))
+                .rounded(px(Theme::CONTROL_RADIUS))
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.surface_raised)
+                .px(px(Theme::SPACE_MD))
+                .py(px(Theme::SPACE_SM))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
                 .child(
                     div()
-                        .id("active-plan")
-                        .w_full()
-                        .rounded(px(Theme::CONTROL_RADIUS))
-                        .border_1()
-                        .border_color(theme.border)
-                        .bg(theme.surface_raised)
-                        .px(px(Theme::SPACE_MD))
-                        .py(px(Theme::SPACE_SM))
                         .flex()
-                        .flex_col()
-                        .gap(px(4.0))
+                        .items_center()
+                        .justify_between()
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .justify_between()
+                                .gap(px(6.0))
                                 .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(
-                                            icon(icons::CHECKLIST)
-                                                .size(px(13.0))
-                                                .text_color(theme.text_muted),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(12.0))
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(theme.text)
-                                                .child("Plan"),
-                                        ),
+                                    icon(icons::CHECKLIST)
+                                        .size(px(13.0))
+                                        .text_color(theme.text_muted),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.0))
-                                        .text_color(theme.text_muted)
-                                        .child(SharedString::from(format!("{done}/{total}"))),
+                                        .text_size(px(12.0))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.text)
+                                        .child("Plan"),
                                 ),
                         )
-                        .children(plan.iter().take(rows).map(|item| {
+                        .child(
                             div()
-                                .flex()
-                                .items_start()
-                                .gap(px(6.0))
-                                .text_size(px(12.0))
-                                .child(
-                                    div()
-                                        .w(px(14.0))
-                                        .flex_none()
-                                        .text_color(if item.done {
-                                            theme.success
-                                        } else {
-                                            theme.text_faint
-                                        })
-                                        .child(if item.done { "✓" } else { "○" }),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_color(if item.done {
-                                            theme.text_muted.opacity(0.7)
-                                        } else {
-                                            theme.text
-                                        })
-                                        .child(SharedString::from(item.text.clone())),
-                                )
-                        }))
-                        .when(hidden > 0, |el| {
-                            el.child(
-                                div()
-                                    .pl(px(20.0))
-                                    .text_size(px(11.0))
-                                    .text_color(theme.text_faint)
-                                    .child(SharedString::from(format!("+{hidden} more"))),
-                            )
-                        }),
+                                .text_size(px(11.0))
+                                .text_color(theme.text_muted)
+                                .child(SharedString::from(format!("{done}/{total}"))),
+                        ),
                 )
+                .children(plan.iter().take(rows).map(|item| {
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(px(6.0))
+                        .text_size(px(12.0))
+                        .child(
+                            div()
+                                .w(px(14.0))
+                                .flex_none()
+                                .text_color(if item.done {
+                                    theme.success
+                                } else {
+                                    theme.text_faint
+                                })
+                                .child(if item.done { "✓" } else { "○" }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(if item.done {
+                                    theme.text_muted.opacity(0.7)
+                                } else {
+                                    theme.text
+                                })
+                                .child(SharedString::from(item.text.clone())),
+                        )
+                }))
+                .when(hidden > 0, |el| {
+                    el.child(
+                        div()
+                            .pl(px(20.0))
+                            .text_size(px(11.0))
+                            .text_color(theme.text_faint)
+                            .child(SharedString::from(format!("+{hidden} more"))),
+                    )
+                })
                 .into_any_element(),
         )
     }

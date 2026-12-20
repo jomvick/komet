@@ -37,6 +37,7 @@ impl Shell {
 
         let header = div()
             .id("threads-section-toggle")
+            .group("threads-section-toggle")
             .flex()
             .flex_row()
             .items_center()
@@ -92,13 +93,15 @@ impl Shell {
                     .justify_center()
                     .rounded(px(6.0))
                     .cursor_pointer()
+                    .opacity(0.0)
+                    .group_hover("threads-section-toggle", |style| style.opacity(1.0))
                     .hover(|style| style.bg(theme.glass_hover()))
                     .on_click(cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
                         this.open_new_thread(cx);
                     }))
                     .child(
-                        icon(icons::PLUS)
+                        icon(icons::PEN_NEW_SQUARE)
                             .size(px(14.0))
                             .text_color(theme.text_muted.opacity(0.8)),
                     ),
@@ -300,8 +303,7 @@ impl Shell {
         } else {
             trigger
         };
-        // Same metrics as the Threads header's `+` (24px button, 14px glyph):
-        // one new-session control per section, in the header.
+        // Same metrics as the Threads header's new-session control.
         let new_project_session = div()
             .id("sidebar-new-project-session")
             .aria_label("New project session")
@@ -312,13 +314,15 @@ impl Shell {
             .justify_center()
             .rounded(px(6.0))
             .cursor_pointer()
+            .opacity(0.0)
+            .group_hover("project-tree-toggle", |style| style.opacity(1.0))
             .hover(|style| style.bg(theme.glass_hover()))
             .on_click(cx.listener(|this, _, _, cx| {
                 cx.stop_propagation();
                 this.open_new_project_session(cx);
             }))
             .child(
-                icon(icons::PLUS)
+                icon(icons::PEN_NEW_SQUARE)
                     .size(px(14.0))
                     .text_color(theme.text_muted.opacity(0.8)),
             );
@@ -328,6 +332,7 @@ impl Shell {
             let project_count = self.state.read(cx).spaces.len();
             let project_header = div()
                 .id("project-tree-toggle")
+                .group("project-tree-toggle")
                 .flex_1()
                 .min_w_0()
                 .h(px(29.0))
@@ -1165,10 +1170,8 @@ impl Shell {
 
     /// Builds one collapsible project header for the "All projects" grouped
     /// view: `[📁 icon] [Project name] ── [N]`.
-    /// Clicking toggles `expanded_spaces` for the given space ID. No `+` here:
-    /// the section header's single `+` (like the Threads header) is the one
-    /// new-session control — a per-folder `+` showed up as a second `+`
-    /// alongside it (user report).
+    /// Clicking toggles `expanded_spaces`; the hover action starts a session
+    /// in this specific project.
     pub(crate) fn render_space_folder_header(
         &mut self,
         folder_id: String,
@@ -1183,7 +1186,9 @@ impl Shell {
         let hover_key = format!("folder-header-{key}");
         let click_hover = hover_key.clone();
         let hover_text = hover_key.clone();
+        let action_hover = hover_key.clone();
         let menu_space = folder_id.clone();
+        let new_session_space = folder_id.clone();
         let project_logo = {
             self.state
                 .read(cx)
@@ -1192,6 +1197,7 @@ impl Shell {
         };
         div()
             .id(SharedString::from(format!("folder-header-{key}")))
+            .group(hover_key.clone())
             .flex()
             .flex_row()
             .items_center()
@@ -1266,6 +1272,30 @@ impl Shell {
                         .child(SharedString::from(format!("{session_count}"))),
                 )
             })
+            .child(
+                div()
+                    .id(SharedString::from(format!("folder-new-session-{key}")))
+                    .aria_label("New project session")
+                    .size(px(24.0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .opacity(0.0)
+                    .group_hover(action_hover, |style| style.opacity(1.0))
+                    .hover(|style| style.bg(theme.glass_hover()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.open_new_session_in(Some(new_session_space.clone()), cx);
+                    }))
+                    .child(
+                        icon(icons::PEN_NEW_SQUARE)
+                            .size(px(14.0))
+                            .text_color(theme.text_muted.opacity(0.8)),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -1381,6 +1411,17 @@ impl Shell {
         };
 
         let selected = self.state.read(cx).selected_chat.clone();
+        if let Some(selected_id) = selected.as_deref()
+            && let Some(group) = groups.iter().find(|group| {
+                group
+                    .sessions
+                    .iter()
+                    .any(|(_, chat, _, _)| chat.id == selected_id)
+            })
+        {
+            self.collapsed_space_sessions
+                .insert(group.id.clone(), selected_id.to_string());
+        }
         let mut elements: Vec<AnyElement> = Vec::new();
 
         if !self.settings.project_tree_expanded {
@@ -1418,10 +1459,14 @@ impl Shell {
             elements.push(header);
 
             if is_collapsed {
+                let pinned_session = self
+                    .collapsed_space_sessions
+                    .get(&group.id)
+                    .map(String::as_str);
                 if let Some((status, chat, folder, branch)) = group
                     .sessions
                     .into_iter()
-                    .find(|(_, chat, _, _)| selected.as_deref() == Some(chat.id.as_str()))
+                    .find(|(_, chat, _, _)| pinned_session == Some(chat.id.as_str()))
                 {
                     elements.push(
                         div()

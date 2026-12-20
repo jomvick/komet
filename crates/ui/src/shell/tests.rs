@@ -125,7 +125,7 @@ fn update_notification_preferences_gate_background_pings() {
 }
 
 #[test]
-fn cli_update_popup_hides_while_an_update_is_running() {
+fn cli_updates_busy_tracks_any_updating_row() {
     let statuses = vec![HarnessCliStatus {
         harness: HarnessId::ClaudeCode,
         installed_version: Some("1.0.0".into()),
@@ -139,6 +139,94 @@ fn cli_update_popup_hides_while_an_update_is_running() {
 
     assert!(!cli_updates_busy(&idle, &statuses));
     assert!(cli_updates_busy(&busy, &statuses));
+}
+
+#[test]
+fn merged_harness_updates_front_new_arrivals_and_keep_survivors() {
+    let existing = harness_updates(
+        vec![
+            cli_status(HarnessId::ClaudeCode, "1.0.0", "1.1.0", true),
+            cli_status(HarnessId::Codex, "2.0.0", "2.1.0", true),
+        ],
+        None,
+    );
+    let incoming = harness_updates(
+        vec![
+            cli_status(HarnessId::Codex, "2.0.0", "2.2.0", true),
+            cli_status(HarnessId::Grok, "3.0.0", "3.1.0", true),
+        ],
+        None,
+    );
+
+    let merged = merge_harness_updates(existing, incoming);
+    let order: Vec<HarnessId> = merged.iter().map(|status| status.harness).collect();
+    assert_eq!(
+        order,
+        vec![HarnessId::Grok, HarnessId::Codex],
+        "new arrival fronts the stack; removed update drops; survivor stays"
+    );
+    assert_eq!(merged[1].latest_version.as_deref(), Some("2.2.0"));
+}
+
+#[test]
+fn dismissed_harness_updates_are_filtered_from_the_stack() {
+    let statuses = harness_updates(
+        vec![
+            cli_status(HarnessId::ClaudeCode, "1.0.0", "1.1.0", true),
+            cli_status(HarnessId::Codex, "2.0.0", "2.1.0", true),
+        ],
+        None,
+    );
+    let dismissed = HashSet::from([HarnessId::ClaudeCode]);
+
+    let visible = visible_harness_updates(&statuses, &dismissed);
+    assert_eq!(
+        visible
+            .iter()
+            .map(|status| status.harness)
+            .collect::<Vec<_>>(),
+        vec![HarnessId::Codex]
+    );
+    let all_dismissed = HashSet::from([HarnessId::ClaudeCode, HarnessId::Codex]);
+    assert!(visible_harness_updates(&statuses, &all_dismissed).is_empty());
+}
+
+#[test]
+fn update_stack_tucks_layers_then_fans_them_out() {
+    let heights = [56.0, 56.0, 56.0];
+    let collapsed = update_stack_layout(&heights, 0.0);
+    assert_eq!(collapsed.tops, vec![0.0, 7.0, 14.0]);
+    assert_eq!(collapsed.insets, vec![0.0, 12.0, 24.0]);
+    assert_eq!(collapsed.height, 70.0, "front card + two 7px peeks");
+    assert_eq!(collapsed.footer_top, 70.0);
+
+    let expanded = update_stack_layout(&heights, 1.0);
+    assert_eq!(expanded.tops, vec![0.0, 64.0, 128.0]);
+    assert_eq!(expanded.insets, vec![0.0, 0.0, 0.0]);
+    assert_eq!(expanded.footer_top, 192.0);
+    assert_eq!(expanded.height, 224.0, "cards + footer gap + footer");
+
+    let half = update_stack_layout(&heights, 0.5);
+    assert_eq!(half.tops, vec![0.0, 35.5, 71.0]);
+
+    // Deeper cards stay hidden while collapsed even if taller (failed rows).
+    let deeper = [56.0, 56.0, 56.0, 72.0];
+    assert_eq!(update_stack_layout(&deeper, 0.0).height, 70.0);
+    // Expanded: three 56s + the 72 tall card + three 8px gaps + footer.
+    assert_eq!(update_stack_layout(&deeper, 1.0).height, 304.0);
+}
+
+#[test]
+fn update_card_height_grows_only_for_failed_rows() {
+    assert_eq!(cli_update_card_height(None), HARNESS_UPDATE_CARD_HEIGHT);
+    assert_eq!(
+        cli_update_card_height(Some(&CliUpdateRow::Idle)),
+        HARNESS_UPDATE_CARD_HEIGHT
+    );
+    assert_eq!(
+        cli_update_card_height(Some(&CliUpdateRow::Failed("boom".into()))),
+        HARNESS_UPDATE_FAILED_HEIGHT
+    );
 }
 
 #[tokio::test]

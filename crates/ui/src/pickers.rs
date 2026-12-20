@@ -303,6 +303,14 @@ const MODEL_POPOVER_WIDTH: f32 = 360.0;
 const TRAITS_PANE_WIDTH: f32 = 200.0;
 
 /// Whether a model exposes reasoning levels or model-specific options.
+/// Whether a mouse-down outside the picker card dismisses it. The detached
+/// traits preview is anchored outside the card's hitbox, so a press there is
+/// not an outside click — and dismissing on mousedown would unmount the
+/// preview before its slider stops can receive the click.
+fn outside_press_dismisses(traits_preview_hovered: bool) -> bool {
+    !traits_preview_hovered
+}
+
 fn model_has_traits(model: &Model) -> bool {
     !model.reasoning_levels.is_empty() || !model.options.is_empty()
 }
@@ -380,6 +388,9 @@ pub struct Pickers {
     /// The harness/model picker's rail selection (favorites vs the effective
     /// harness's list). Re-primed on every open.
     model_rail: ModelRail,
+    /// Harness whose models the picker is browsing (a rail click); the
+    /// committed harness changes only when a model row is picked.
+    viewed_harness: Option<HarnessId>,
     harnesses: Loadable<Vec<HarnessDescriptor>>,
     models: HashMap<HarnessId, Loadable<Vec<Model>>>,
     /// A live refresh requested while the initial cached load was still in
@@ -394,6 +405,9 @@ pub struct Pickers {
     active: usize,
     /// Model whose reasoning/options preview follows pointer hover.
     hovered_model: Option<(HarnessId, String)>,
+    /// Pointer is over the detached traits preview (anchored outside the
+    /// picker card) — keeps the outside-click dismiss from firing.
+    traits_preview_hovered: bool,
     /// Device column selection in the space popover. `None` = the canvas's
     /// effective device; picking another lists that machine's projects without
     /// re-homing the canvas or closing the popover.
@@ -564,6 +578,7 @@ impl Pickers {
             draft_owner,
             open,
             model_rail: ModelRail::default(),
+            viewed_harness: None,
             harnesses: Loadable::Idle,
             models: HashMap::new(),
             pending_live_refresh: HashSet::new(),
@@ -572,6 +587,7 @@ impl Pickers {
             worktrees_only: false,
             active: 0,
             hovered_model: None,
+            traits_preview_hovered: false,
             space_device: None,
             space_env: None,
             model_scroll: gpui::ScrollHandle::new(),
@@ -890,7 +906,9 @@ impl Pickers {
         // harness list itself.
         if kind == PickerKind::HarnessModel {
             self.model_rail = ModelRail::Harness;
+            self.viewed_harness = None;
             self.hovered_model = None;
+            self.traits_preview_hovered = false;
         }
         // The keyboard-nav highlight starts ON the selected row — row 0
         // otherwise reads as a second active row (user report).
@@ -1397,7 +1415,28 @@ impl Pickers {
         cx.notify();
     }
 
+    fn view_harness(&mut self, harness: HarnessId, cx: &mut Context<Self>) {
+        self.model_rail = ModelRail::Harness;
+        self.viewed_harness = Some(harness);
+        self.hovered_model = None;
+        self.traits_preview_hovered = false;
+        self.model_scroll.set_offset(gpui::Point::default());
+        self.ensure_models(harness, ModelsLoad::LiveRefresh, cx);
+        self.active = self.selected_model_index(cx);
+        self.model_scroll.scroll_to_item(self.active);
+        cx.notify();
+    }
+
+    /// The harness the model list is browsing (a rail click) unless a pick
+    /// committed a different one.
+    fn viewed_harness(&self, cx: &App) -> Option<HarnessId> {
+        self.viewed_harness.or_else(|| self.effective_harness(cx))
+    }
+
     fn pick_model(&mut self, model_id: String, cx: &mut Context<Self>) {
+        self.viewed_harness = None;
+        self.hovered_model = None;
+        self.traits_preview_hovered = false;
         self.animate_close(cx);
         self.commit_model_pick(model_id, cx);
     }
@@ -1419,6 +1458,7 @@ impl Pickers {
     /// [`Self::pick_model`] without dismissing the popover; kept for callers
     /// that commit a model while configuring its traits.
     fn commit_model_pick(&mut self, model_id: String, cx: &mut Context<Self>) {
+        self.viewed_harness = None;
         let existing_chat = self.state.read(cx).selected_chat.is_some();
         if existing_chat {
             // Existing chat: persist to the chat row (Mutate setChatConfig) —
@@ -1654,7 +1694,7 @@ impl Pickers {
     /// — favorites across harnesses, or the effective harness's list with its
     /// starred rows floated to the top (t3 `groupFavorites`).
     fn visible_model_rows(&self, cx: &App) -> Vec<ModelRowData> {
-        let effective = self.effective_harness(cx);
+        let effective = self.viewed_harness(cx);
         let mut descriptors = self.rail_descriptors(cx);
         let row = |descriptor: &HarnessDescriptor, model: &Model| ModelRowData {
             harness: descriptor.id,
@@ -3384,7 +3424,11 @@ impl Pickers {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.on_key_down(event, window, cx)
             }))
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close(cx)))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                if outside_press_dismisses(this.traits_preview_hovered) {
+                    this.close(cx);
+                }
+            }))
             .flex()
             .flex_col()
             .child(content)
@@ -3694,6 +3738,7 @@ impl Pickers {
         }
 
         let effective = self.effective_harness(cx);
+        let viewed = self.viewed_harness(cx);
         let model_scroll = self.model_scroll.clone();
         let query = self.search.read(cx).text().trim().to_string();
         let searching = !query.is_empty();
@@ -3776,7 +3821,7 @@ impl Pickers {
             );
             for (ix, descriptor) in descriptors.iter().enumerate() {
                 let harness = descriptor.id;
-                let is_viewed = !favorites_view && effective == Some(harness);
+                let is_viewed = !favorites_view && viewed == Some(harness);
                 let (icon_path, tint) = harness_brand_icon(harness);
                 column = column.child(
                     div()
@@ -3791,9 +3836,7 @@ impl Pickers {
                         .cursor_pointer()
                         .when(!is_viewed, |el| el.hover(|s| s.bg(crate::theme::ink(0.06))))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.model_rail = ModelRail::Harness;
-                            this.pick_harness(harness, cx);
-                            cx.notify();
+                            this.view_harness(harness, cx);
                         }))
                         .child(crate::icons::icon(icon_path).size(px(18.0)).text_color(
                             tint.unwrap_or(if is_viewed {
@@ -3842,7 +3885,7 @@ impl Pickers {
 
         // ── model rows, flat — the scroll container's direct children so
         //    keyboard `scroll_to_item(active)` maps 1:1.
-        let effective_models = effective.and_then(|h| self.models.get(&h));
+        let effective_models = viewed.and_then(|h| self.models.get(&h));
         let list_children: Vec<AnyElement> = if !rows.is_empty() {
             rows.iter()
                 .enumerate()
@@ -3885,6 +3928,7 @@ impl Pickers {
                             let next_preview = has_traits.then(|| hovered_model.clone());
                             let changed = this.hovered_model != next_preview;
                             this.hovered_model = next_preview;
+                            this.traits_preview_hovered = false;
                             if this.active != ix || changed {
                                 this.active = ix;
                                 cx.notify();
@@ -4106,7 +4150,11 @@ impl Pickers {
             .child(content)
             .into_any_element();
         popover::popover_card(&theme)
+            .id("model-traits-preview")
             .w(px(TRAITS_PANE_WIDTH + 12.0))
+            .on_hover(cx.listener(|this, hovered: &bool, _, _cx| {
+                this.traits_preview_hovered = *hovered;
+            }))
             .child(content)
             .into_any_element()
     }
@@ -4936,6 +4984,14 @@ mod tests {
             reasoning_levels: Vec::new(),
             options: Vec::new(),
         }
+    }
+
+    #[test]
+    fn detached_traits_preview_clicks_do_not_dismiss_the_picker() {
+        // Preview stops and option rows live in a deferred overlay outside the
+        // picker card's hitbox; treat presses there as inside.
+        assert!(!outside_press_dismisses(true));
+        assert!(outside_press_dismisses(false));
     }
 
     #[test]

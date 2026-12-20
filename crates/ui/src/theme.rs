@@ -581,8 +581,65 @@ impl Theme {
     pub fn glass_overlay(&self) -> Hsla {
         match self.appearance {
             Appearance::Dark => oklch(0.33, 0.0, 0.0).opacity(0.34),
-            Appearance::Light => self.surface_overlay.opacity(0.85),
+            Appearance::Light => self.surface_overlay.opacity(0.86),
         }
+    }
+
+    /// Top-lit glass sheen tone painted into glossy plates.
+    pub fn glass_sheen(&self) -> Hsla {
+        match self.appearance {
+            Appearance::Dark => hsla(0.0, 0.0, 1.0, 0.10),
+            Appearance::Light => hsla(0.0, 0.0, 1.0, 0.55),
+        }
+    }
+
+    /// Glossy glass fill: a top-lit sheen fading into the translucent base
+    /// tint. Used by floating cards and the composer pill so surfaces read as
+    /// lit glass rather than flat paint.
+    pub fn glossy_bg(&self, base: Hsla) -> gpui::Background {
+        let sheen = self.glass_sheen();
+        gpui::linear_gradient(
+            180.0,
+            gpui::linear_color_stop(mix(base, sheen, 0.55), 0.0),
+            gpui::linear_color_stop(base, 0.45),
+        )
+    }
+
+    /// Glossy elevation: tight contact shadow + soft ambient spread + inset
+    /// top rim highlight. The rim is what reads as a polished glass edge.
+    pub fn glossy_shadow(&self) -> Vec<gpui::BoxShadow> {
+        let (contact_a, ambient_a, rim_a) = match self.appearance {
+            Appearance::Dark => (0.34, 0.46, 0.10),
+            Appearance::Light => (0.06, 0.10, 0.65),
+        };
+        let mut shadows = vec![
+            gpui::BoxShadow {
+                color: hsla(0.0, 0.0, 0.0, contact_a),
+                offset: gpui::point(gpui::px(0.0), gpui::px(2.0)),
+                blur_radius: gpui::px(6.0),
+                spread_radius: gpui::px(0.0),
+                inset: false,
+            },
+            gpui::BoxShadow {
+                color: hsla(0.0, 0.0, 0.0, ambient_a),
+                offset: gpui::point(gpui::px(0.0), gpui::px(12.0)),
+                blur_radius: gpui::px(32.0),
+                spread_radius: gpui::px(-8.0),
+                inset: false,
+            },
+        ];
+        shadows.push(rim_shadow(rim_a));
+        shadows
+    }
+
+    /// Edge-only glossy rim (inset top highlight): safe over translucent
+    /// frost fills where a drop shadow would show through.
+    pub fn glossy_rim_shadow(&self) -> Vec<gpui::BoxShadow> {
+        let rim_a = match self.appearance {
+            Appearance::Dark => 0.10,
+            Appearance::Light => 0.65,
+        };
+        vec![rim_shadow(rim_a)]
     }
 
     /// The composer pill / question panel fill. Light's `input_bg` is opaque
@@ -593,7 +650,10 @@ impl Theme {
     /// is already glass-native.
     pub fn input_glass_bg(&self) -> Hsla {
         if self.is_frost() && matches!(self.appearance, Appearance::Light) {
-            self.input_bg.opacity(0.30)
+            // Porcelain glass: enough white body (72%) that long transcript
+            // text keeps AA contrast over the bleed-through blur while the
+            // sheen/border still read as a floating pane.
+            self.input_bg.opacity(0.72)
         } else {
             self.input_bg
         }
@@ -703,37 +763,31 @@ impl Theme {
     pub fn light() -> Self {
         Self {
             appearance: Appearance::Light,
-            bg: grey(0xff), // main panel — clean white
-            // Deeper than ~neutral-100 looks on paper: the content card is pure
-            // white and sits *inside* this surface, so too small a step leaves the
-            // whole window one flat sheet with a hairline drawn on it.
-            surface: neutral(0.968),
-            // A real grey, NOT white. This is the opaque-plate tone — user
-            // message bubbles, the jump-to-bottom pill — and those sit directly
-            // on the white content plane with no border or shadow to save them.
-            // White here made the user's own messages vanish into the page.
-            // Popovers do not use this; they have their own ladder below.
-            surface_raised: neutral(0.940),
-            surface_card: grey(0xff),
-            surface_dialog: grey(0xff),
-            surface_overlay: grey(0xff),
-            element_hover: hsla(0.0, 0.0, 0.10, 0.06),
-            element_active: hsla(0.0, 0.0, 0.10, 0.10),
-            border: hsla(0.0, 0.0, 0.0, 0.10),
-            border_strong: hsla(0.0, 0.0, 0.0, 0.17),
-            // ~neutral-850. Pure neutral-900 measures 17.9:1 on white — *more*
-            // contrast than dark mode's 16.1:1, which reads as harsh rather than
-            // crisp. Backing off to 0.25 lands at ~16:1: the same perceived
-            // weight as the dark theme, not the maximum available.
-            text: neutral(0.25),
-            text_muted: neutral(0.439), // ~neutral-600 → ~7.7:1
-            // A touch darker than dark mode's neutral-500 counterpart: the light
-            // sidebar is a real grey, and faint text has to clear its floor there
-            // too, not just on the white content plane.
-            text_faint: neutral(0.535),
-            text_dim: neutral(0.50),
-            solid: neutral(0.205),    // near-black plate, deeper than body text
-            on_solid: neutral(0.985), // near-white label
+            // Glossy porcelain canvas: a faint cool-tinted off-white instead of
+            // pure #fff — less glare/eye strain while long content still reads
+            // clean, and the tint lets layered glass plates separate by depth.
+            bg: oklch(0.974, 0.005, 250.0),
+            // Chrome recedes one step *down*: a cool mist grey so the content
+            // sheet floats above the sidebar with a soft edge.
+            surface: oklch(0.948, 0.007, 250.0),
+            // Bare raised plate (message bubbles, jump pill): clearly below the
+            // canvas in lightness so it reads without border/shadow.
+            surface_raised: oklch(0.920, 0.009, 250.0),
+            surface_card: oklch(0.993, 0.003, 250.0),
+            surface_dialog: oklch(0.994, 0.002, 250.0),
+            surface_overlay: oklch(0.994, 0.002, 250.0),
+            element_hover: oklch(0.30, 0.020, 250.0).opacity(0.07),
+            element_active: oklch(0.30, 0.020, 250.0).opacity(0.12),
+            border: oklch(0.35, 0.020, 250.0).opacity(0.16),
+            border_strong: oklch(0.32, 0.022, 250.0).opacity(0.26),
+            // Deep ink with a whisper of cool hue: same ~16:1 weight as dark
+            // mode, comfortable rather than harsh.
+            text: oklch(0.198, 0.012, 250.0),
+            text_muted: oklch(0.425, 0.014, 250.0),
+            text_faint: oklch(0.505, 0.014, 250.0),
+            text_dim: oklch(0.465, 0.014, 250.0),
+            solid: oklch(0.220, 0.010, 250.0),
+            on_solid: oklch(0.985, 0.003, 250.0),
             // Slate marker tone — darker than body text, so it still reads as
             // the "important" ink on white without any hue at all.
             accent: rgb8(0x14, 0x14, 0x13), // #141413
@@ -748,11 +802,11 @@ impl Theme {
             success_muted: oklch(0.508, 0.118, 165.612), // emerald-700
             // Opaque pills darken on hover here rather than brighten — same
             // "brighten the plate, don't wash it out" rule, read the other way.
-            surface_raised_hover: neutral(0.900),
+            surface_raised_hover: oklch(0.892, 0.010, 250.0),
             // A recessed strip on white needs far less ink than on near-black;
             // the dark 16% would read as a bruise.
             band: band_for(Appearance::Light),
-            input_bg: grey(0xff),
+            input_bg: oklch(0.996, 0.002, 250.0),
             selection: rgb8(0x14, 0x14, 0x13).opacity(0.14),
             cursor: hsla(0.0, 0.0, 0.0, 0.55),
             caret: rgb8(0x14, 0x14, 0x13),
@@ -978,6 +1032,16 @@ fn scrollbar_thumb_colors(theme: &Theme) -> (Hsla, Hsla, Hsla) {
 impl Default for Theme {
     fn default() -> Self {
         Self::dark()
+    }
+}
+
+fn rim_shadow(alpha: f32) -> gpui::BoxShadow {
+    gpui::BoxShadow {
+        color: hsla(0.0, 0.0, 1.0, alpha),
+        offset: gpui::point(gpui::px(0.0), gpui::px(1.0)),
+        blur_radius: gpui::px(0.0),
+        spread_radius: gpui::px(0.0),
+        inset: true,
     }
 }
 
@@ -1693,21 +1757,26 @@ mod tests {
         }
     }
 
-    /// Light mode flattens the ladder onto white on purpose — separation comes
-    /// from border and shadow. Assert that explicitly so nobody "fixes" it by
-    /// reintroducing lightness steps that would tint popovers grey.
+    /// Light mode lifts the floating ladder just above the tinted canvas —
+    /// separation comes from gloss, border and shadow. Assert the cards stay
+    /// near-white and above the canvas rather than returning to flat #fff
+    /// glare.
     #[test]
-    fn light_elevation_is_flat_white_and_leans_on_borders() {
+    fn light_elevation_is_glossy_porcelain_and_leans_on_borders() {
         let l = Theme::light();
         for (name, c) in [
             ("surface_card", l.surface_card),
             ("surface_dialog", l.surface_dialog),
             ("surface_overlay", l.surface_overlay),
         ] {
-            assert_eq!(c.l, 1.0, "light {name} should be white");
+            assert!(c.l >= 0.985, "light {name} should read as a lifted sheet");
+            assert!(
+                c.l > l.bg.l,
+                "light {name} must sit above the canvas tone"
+            );
         }
-        // With no lightness step available, the border is the only separator —
-        // it has to actually register against the plane behind it.
+        // With no strong lightness step available, the border is the only
+        // separator — it has to actually register against the plane behind it.
         assert!(contrast_ratio(flatten(l.border, l.bg), l.bg) > 1.15);
     }
 
@@ -1738,7 +1807,8 @@ mod tests {
         }
     }
 
-    /// Monochrome discipline: neutrals carry no saturation in either appearance.
+    /// Monochrome discipline: neutrals stay near-achromatic — a whisper of
+    /// cool tint is allowed for the porcelain canvas, never a saturated color.
     #[test]
     fn neutrals_are_achromatic() {
         for t in [Theme::dark(), Theme::light()] {
@@ -1752,7 +1822,12 @@ mod tests {
                 t.solid,
                 t.on_solid,
             ] {
-                assert_eq!(c.s, 0.0, "{:?} neutral has chroma", t.appearance);
+                assert!(
+                    c.s <= 0.02,
+                    "{:?} neutral has chroma {:.3}",
+                    t.appearance,
+                    c.s
+                );
                 assert_eq!(c.a, 1.0, "{:?} neutral is translucent", t.appearance);
             }
             // The accent is *nearly* achromatic by design (ivory #faf9f5 keeps
@@ -1921,6 +1996,30 @@ mod tests {
             );
         }
         set_current_appearance(Appearance::Dark);
+    }
+
+    /// Glossy glass recipe: every appearance has a visible top sheen, an
+    /// inset rim highlight, and outer elevation layers that never vanish.
+    #[test]
+    fn glossy_glass_tokens_exist_in_both_appearances() {
+        for t in [Theme::dark(), Theme::light()] {
+            assert!(
+                t.glass_sheen().a > 0.05,
+                "{:?} sheen is invisible",
+                t.appearance
+            );
+            let shadows = t.glossy_shadow();
+            assert!(
+                shadows.iter().any(|s| s.inset),
+                "{:?} glossy shadow lacks its rim highlight",
+                t.appearance
+            );
+            assert!(
+                shadows.iter().filter(|s| !s.inset).count() >= 2,
+                "{:?} glossy shadow needs contact + ambient layers",
+                t.appearance
+            );
+        }
     }
 
     #[test]

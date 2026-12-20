@@ -371,18 +371,8 @@ impl Shell {
                     .pl(px(8.0))
                     // Clipped: a long base-ref name must truncate inside the
                     // controls, never paint under the buttons to the right.
-                    .child(header_icon_button(
-                        "expand-changes",
-                        icons::EXPAND_ARROWS,
-                        &theme,
-                        cx.entity_id(),
-                        cx.listener(|this, _, _, cx| this.toggle_right_pane_expand(cx)),
-                    ))
-                    .children(pane_panel_toggle)
-                    // The header's controls stay at the PANE'S LEFT edge. At
-                    // the right edge they land under the window's own
-                    // maximize/close buttons in takeover and stop receiving
-                    // clicks (user report).
+                    // Tabs scroll in the space left of the trailing controls;
+                    // expand + pane toggle sit at the far right beside them.
                     .child(
                         div()
                             .flex_1()
@@ -391,6 +381,14 @@ impl Shell {
                             .overflow_hidden()
                             .child(controls),
                     )
+                    .child(header_icon_button(
+                        "expand-changes",
+                        icons::EXPAND_ARROWS,
+                        &theme,
+                        cx.entity_id(),
+                        cx.listener(|this, _, _, cx| this.toggle_right_pane_expand(cx)),
+                    ))
+                    .children(pane_panel_toggle)
                     .into_any_element(),
             )
         } else {

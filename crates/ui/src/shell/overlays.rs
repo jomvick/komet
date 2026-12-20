@@ -101,8 +101,9 @@ pub fn cli_row_pending(rows: &HashMap<HarnessId, CliUpdateRow>, harness: Harness
     )
 }
 
-/// Any active update means the stale status card is no longer helpful: it would
-/// otherwise sit on the window while an installer is already running.
+/// Whether an update is in flight. The stack keeps rendering the live card
+/// state, but disables the other cards' actions (and "Update all") while one
+/// runs so installers never fight over the same global CLI lock.
 pub fn cli_updates_busy(
     rows: &HashMap<HarnessId, CliUpdateRow>,
     statuses: &[HarnessCliStatus],
@@ -110,6 +111,135 @@ pub fn cli_updates_busy(
     statuses
         .iter()
         .any(|status| matches!(rows.get(&status.harness), Some(CliUpdateRow::Updating)))
+}
+
+/// Update cards the user has not dismissed yet, front first.
+pub fn visible_harness_updates(
+    statuses: &[HarnessCliStatus],
+    dismissed: &HashSet<HarnessId>,
+) -> Vec<HarnessCliStatus> {
+    statuses
+        .iter()
+        .filter(|status| !dismissed.contains(&status.harness))
+        .cloned()
+        .collect()
+}
+
+/// Merge a poll result into the existing update rows: surviving harnesses keep
+/// their order and refresh their version data; newly discovered updates go to
+/// the front so the stack's front card is always the newest arrival.
+pub fn merge_harness_updates(
+    existing: Vec<HarnessCliStatus>,
+    incoming: Vec<HarnessCliStatus>,
+) -> Vec<HarnessCliStatus> {
+    let existing_ids: HashSet<HarnessId> = existing.iter().map(|status| status.harness).collect();
+    let mut incoming_by_harness: HashMap<HarnessId, HarnessCliStatus> = incoming
+        .iter()
+        .map(|status| (status.harness, status.clone()))
+        .collect();
+    let mut merged: Vec<HarnessCliStatus> = incoming
+        .into_iter()
+        .filter(|status| !existing_ids.contains(&status.harness))
+        .collect();
+    for old in existing {
+        if let Some(status) = incoming_by_harness.remove(&old.harness) {
+            merged.push(status);
+        }
+    }
+    merged
+}
+
+/// Card geometry for the agent-update toast stack (Bencho ToastStack pattern
+/// adapted to gpui, which has no div scale transform: tucked layers shrink via
+/// inset width instead of `scale()`).
+pub const HARNESS_UPDATE_CARD_WIDTH: f32 = 356.0;
+pub const HARNESS_UPDATE_CARD_HEIGHT: f32 = 56.0;
+pub const HARNESS_UPDATE_FAILED_HEIGHT: f32 = 72.0;
+pub const HARNESS_UPDATE_STACK_PEEK: f32 = 7.0;
+pub const HARNESS_UPDATE_STACK_GAP: f32 = 8.0;
+pub const HARNESS_UPDATE_STACK_INSET: f32 = 12.0;
+pub const HARNESS_UPDATE_STACK_MAX_TUCKED: usize = 2;
+pub const HARNESS_UPDATE_FOOTER_HEIGHT: f32 = 32.0;
+
+/// Height of one update card; failed rows carry an extra error line.
+pub fn cli_update_card_height(row: Option<&CliUpdateRow>) -> f32 {
+    if matches!(row, Some(CliUpdateRow::Failed(_))) {
+        HARNESS_UPDATE_FAILED_HEIGHT
+    } else {
+        HARNESS_UPDATE_CARD_HEIGHT
+    }
+}
+
+/// Stack geometry for a hover-open fraction `0..=1` (0 collapsed: front card
+/// plus up to two tucked slivers; 1 expanded: every card fanned out into a
+/// column with the footer). Pure so the tucked/fanned math is testable.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UpdateStackLayout {
+    pub tops: Vec<f32>,
+    pub insets: Vec<f32>,
+    pub footer_top: f32,
+    pub height: f32,
+}
+
+pub fn update_stack_layout(heights: &[f32], open: f32) -> UpdateStackLayout {
+    let open = open.clamp(0.0, 1.0);
+    let Some(&first) = heights.first() else {
+        return UpdateStackLayout::default();
+    };
+    let n = heights.len();
+    let collapsed_layers = n.min(1 + HARNESS_UPDATE_STACK_MAX_TUCKED);
+    let mut collapsed_tops = vec![0.0; n];
+    let mut collapsed_bottom = first;
+    for i in 1..collapsed_layers {
+        let top = (collapsed_bottom + HARNESS_UPDATE_STACK_PEEK - heights[i]).max(0.0);
+        collapsed_tops[i] = top;
+        collapsed_bottom = collapsed_bottom.max(top + heights[i]);
+    }
+    let last_collapsed = collapsed_tops[collapsed_layers - 1];
+    for top in &mut collapsed_tops[collapsed_layers..] {
+        *top = last_collapsed;
+    }
+
+    let mut expanded_tops = vec![0.0; n];
+    let mut expanded_bottom = 0.0;
+    for (i, &height) in heights.iter().enumerate() {
+        expanded_tops[i] = if i == 0 {
+            0.0
+        } else {
+            expanded_bottom + HARNESS_UPDATE_STACK_GAP
+        };
+        expanded_bottom = expanded_tops[i] + height;
+    }
+
+    let tops: Vec<f32> = collapsed_tops
+        .iter()
+        .zip(&expanded_tops)
+        .map(|(&collapsed, &expanded)| motion::lerp(collapsed, expanded, open))
+        .collect();
+    let insets: Vec<f32> = (0..n)
+        .map(|i| {
+            if i == 0 {
+                0.0
+            } else {
+                let depth = i.min(HARNESS_UPDATE_STACK_MAX_TUCKED) as f32;
+                depth * HARNESS_UPDATE_STACK_INSET * (1.0 - open)
+            }
+        })
+        .collect();
+    let cards_bottom = tops
+        .iter()
+        .zip(heights)
+        .take(if open <= 0.0 { collapsed_layers } else { n })
+        .map(|(&top, &height)| top + height)
+        .fold(0.0_f32, f32::max);
+    let footer_top = cards_bottom + HARNESS_UPDATE_STACK_GAP * open;
+    let height = cards_bottom + (HARNESS_UPDATE_STACK_GAP + HARNESS_UPDATE_FOOTER_HEIGHT) * open;
+    UpdateStackLayout {
+        tops,
+        insets,
+        footer_top,
+        height,
+    }
 }
 
 /// Enabled harnesses on this device. `None` (registry unavailable) means
@@ -246,14 +376,183 @@ pub fn reconnect_banner(
     }
 }
 
+/// Visual/interaction flags for one [`cli_update_card`].
+struct CliUpdateCardStyle {
+    fill: gpui::Hsla,
+    content_opacity: f32,
+    interactive: bool,
+    can_update: bool,
+}
+
+/// One glossy update card: brand mark, harness name, versions/result line,
+/// in-place action, and per-card dismiss ×. Non-front cards fade their content
+/// in while the stack fans out; their controls only become interactive once
+/// fanned (the caller gates that via `interactive`). `can_update` is false
+/// while another installer runs, so the action dims instead of fighting the
+/// global CLI lock.
+fn cli_update_card(
+    theme: &Theme,
+    status: &HarnessCliStatus,
+    state: &CliUpdateRow,
+    style: CliUpdateCardStyle,
+    cx: &mut Context<Shell>,
+) -> gpui::Div {
+    let CliUpdateCardStyle {
+        fill,
+        content_opacity,
+        interactive,
+        can_update,
+    } = style;
+    let harness = status.harness;
+    let (brand, tint) = crate::pickers::harness_brand_icon(harness);
+    let subline: AnyElement = match state {
+        CliUpdateRow::Updated(version) => div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .text_size(px(11.5))
+            .line_height(px(15.0))
+            .text_color(theme.success)
+            .child(icon(icons::CHECK).size(px(11.0)).text_color(theme.success))
+            .child(SharedString::from(match version {
+                Some(version) => format!("Updated to {version}"),
+                None => "Updated".to_string(),
+            }))
+            .into_any_element(),
+        _ => div()
+            .min_w_0()
+            .truncate()
+            .text_size(px(11.5))
+            .line_height(px(15.0))
+            .text_color(theme.text_muted)
+            .child(SharedString::from(cli_update_versions(status)))
+            .into_any_element(),
+    };
+    let mut middle = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(1.0))
+        .child(
+            div()
+                .truncate()
+                .text_size(px(13.0))
+                .line_height(px(17.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme.text)
+                .child(SharedString::from(harness.display_name())),
+        )
+        .child(subline);
+    if let CliUpdateRow::Failed(error) = state {
+        middle = middle.child(
+            div()
+                .truncate()
+                .text_size(px(11.0))
+                .line_height(px(14.0))
+                .text_color(theme.danger)
+                .child(error.clone()),
+        );
+    }
+
+    let action_label = match state {
+        CliUpdateRow::Idle => Some("Update"),
+        CliUpdateRow::Failed(_) => Some("Retry"),
+        CliUpdateRow::Updating | CliUpdateRow::Updated(_) => None,
+    };
+    let action: Option<AnyElement> = match (state, action_label) {
+        (CliUpdateRow::Updating, _) => Some(
+            div()
+                .flex_none()
+                .text_size(px(11.5))
+                .text_color(theme.text_muted)
+                .child(SharedString::from("Updating…"))
+                .into_any_element(),
+        ),
+        (_, Some(label)) => {
+            let btn = div()
+                .flex_none()
+                .px(px(9.0))
+                .py(px(4.0))
+                .rounded(px(8.0))
+                .bg(theme.text)
+                .text_size(px(12.0))
+                .line_height(px(15.0))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme.on_solid)
+                .child(SharedString::from(label));
+            Some(if interactive && can_update {
+                btn.id(format!("harness-update-{}", harness.display_name()))
+                    .cursor_pointer()
+                    .hover(|style| style.opacity(0.9))
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.update_harness_cli(harness, cx)),
+                    )
+                    .into_any_element()
+            } else {
+                btn.when(!can_update, |el| el.opacity(0.45))
+                    .into_any_element()
+            })
+        }
+        _ => None,
+    };
+
+    let close_btn = div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(20.0))
+        .rounded(px(6.0))
+        .child(
+            icon(icons::CLOSE)
+                .size(px(12.0))
+                .text_color(theme.text_muted),
+        );
+    let close = if interactive {
+        close_btn
+            .id(format!("harness-update-dismiss-{}", harness.display_name()))
+            .cursor_pointer()
+            .hover(|style| style.opacity(0.7))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.cli_updates_dismissed.insert(harness);
+                cx.notify();
+            }))
+            .into_any_element()
+    } else {
+        close_btn.into_any_element()
+    };
+
+    let row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .w_full()
+        .h_full()
+        .px(px(12.0))
+        .opacity(content_opacity)
+        .child(
+            icon(brand)
+                .size(px(18.0))
+                .text_color(tint.unwrap_or(theme.text_muted)),
+        )
+        .child(middle)
+        .when_some(action, |el, action| el.child(action))
+        .child(close);
+    popover::popover_card_flush(theme)
+        .size_full()
+        .bg(theme.glossy_bg(fill))
+        .child(row)
+}
+
 impl Shell {
     /// Run the CLI's own updater, then verify the version the binary reports.
-    /// Failures stay on the row instead of a modal.
+    /// Failures stay on the row instead of a modal. One installer at a time:
+    /// concurrent npm installs fight over the same global lock.
     pub(super) fn update_harness_cli(&mut self, harness: HarnessId, cx: &mut Context<Self>) {
-        if matches!(
-            self.cli_update_rows.get(&harness),
-            Some(CliUpdateRow::Updating)
-        ) {
+        if cli_updates_busy(&self.cli_update_rows, &self.cli_updates) {
             return;
         }
         let Some(engine) = self.state.read(cx).engine().cloned() else {
@@ -274,11 +573,16 @@ impl Shell {
     }
 
     /// Sequential on purpose: concurrent npm installs fight over the same
-    /// global lock.
+    /// global lock. Only cards still on screen are updated — a dismissed
+    /// update is a decision, not a queue entry.
     pub(super) fn update_all_harness_clis(&mut self, cx: &mut Context<Self>) {
+        if cli_updates_busy(&self.cli_update_rows, &self.cli_updates) {
+            return;
+        }
         let targets: Vec<HarnessId> = self
             .cli_updates
             .iter()
+            .filter(|status| !self.cli_updates_dismissed.contains(&status.harness))
             .map(|status| status.harness)
             .filter(|harness| cli_row_pending(&self.cli_update_rows, *harness))
             .collect();
@@ -331,204 +635,166 @@ impl Shell {
         }
     }
 
-    /// Floating notification for agent CLI updates. It remains visible across
-    /// routes and active sessions, and stays dismissed after × for this run.
+    /// Floating stack of agent-CLI update cards (Bencho ToastStack pattern):
+    /// collapsed it shows the newest card with slivers of up to two updates
+    /// tucked behind; hovering fans every card into a column with the shared
+    /// footer, and leaving tucks them back. It stays visible across routes and
+    /// active sessions; each card dismisses itself for this run and
+    /// updates/retries in place.
     pub(super) fn render_harness_updates_card(
         &mut self,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if self.cli_updates.is_empty() || self.cli_updates_dismissed {
+        let visible = visible_harness_updates(&self.cli_updates, &self.cli_updates_dismissed);
+        if visible.is_empty() {
             return None;
         }
         let theme = Theme::of(cx).clone();
+        let open = motion::hover_t("harness-updates-stack");
+        // Busy spans every row, including dismissed ones still installing:
+        // the global CLI lock does not care whether its card is visible.
         let busy = cli_updates_busy(&self.cli_update_rows, &self.cli_updates);
-        // While a CLI update is running, the popup would otherwise remain in the
-        // way and look like a stale prompt instead of a live update. Hide it until
-        // the status settles so the user can keep working without the stale card.
-        if busy {
-            return None;
-        }
-        let pending = self
-            .cli_updates
+        let pending = visible
             .iter()
             .filter(|status| cli_row_pending(&self.cli_update_rows, status.harness))
             .count();
-        let any_updated = self.cli_updates.iter().any(|status| {
+        let any_updated = visible.iter().any(|status| {
             matches!(
                 self.cli_update_rows.get(&status.harness),
                 Some(CliUpdateRow::Updated(_))
             )
         });
-        let title = if self.cli_updates.len() == 1 {
-            "Harness update available"
+        let heights: Vec<f32> = visible
+            .iter()
+            .map(|status| cli_update_card_height(self.cli_update_rows.get(&status.harness)))
+            .collect();
+        let layout = update_stack_layout(&heights, open);
+        let overlay_base = if theme.is_frost() {
+            theme.glass_overlay()
         } else {
-            "Harness updates available"
+            theme.surface_overlay
+        };
+        let hint = if any_updated {
+            "Model picker refreshed with the new version’s models."
+        } else {
+            "New models often need the latest version."
         };
 
-        let mut header = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .px(px(12.0))
-            .py(px(10.0))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(13.0))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(theme.text)
-                    .child(SharedString::from(title)),
-            );
-        if pending > 1 {
-            header = header.child(
-                div()
-                    .id("harness-updates-update-all")
-                    .flex_none()
-                    .px(px(8.0))
-                    .py(px(4.0))
-                    .rounded(px(6.0))
-                    .text_size(px(12.0))
-                    .text_color(theme.text_muted)
-                    .cursor_pointer()
-                    .hover(|style| style.opacity(0.7))
-                    .child(SharedString::from("Update all"))
-                    .on_click(cx.listener(|this, _, _, cx| this.update_all_harness_clis(cx))),
-            );
-        }
-        header = header.child(
-            div()
-                .id("harness-updates-dismiss")
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(20.0))
-                .rounded(px(6.0))
-                .when(busy, |el| el.opacity(0.4).cursor_default())
-                .when(!busy, |el| {
-                    el.cursor_pointer()
-                        .hover(|style| style.opacity(0.7))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.cli_updates_dismissed = true;
-                            cx.notify();
-                        }))
-                })
-                .child(
-                    icon(icons::CLOSE)
-                        .size(px(13.0))
-                        .text_color(theme.text_muted),
-                ),
-        );
+        let mut stack = div()
+            .id("harness-updates-stack")
+            .relative()
+            .w(px(HARNESS_UPDATE_CARD_WIDTH))
+            .h(px(layout.height))
+            .on_hover(motion::hover_listener(
+                "harness-updates-stack",
+                cx.entity_id(),
+            ))
+            .occlude();
 
-        let mut card = popover::popover_card_flush(&theme)
-            .w(px(340.0))
-            .child(header);
-        card = card.child(div().h(px(1.0)).bg(theme.border));
-        for status in &self.cli_updates {
-            let harness = status.harness;
-            let (brand, tint) = crate::pickers::harness_brand_icon(harness);
+        // Paint deepest first so the front card stays topmost while tucked
+        // cards slide out from behind it on hover.
+        for index in (0..visible.len()).rev() {
+            let tucked_beyond = index > HARNESS_UPDATE_STACK_MAX_TUCKED;
+            if tucked_beyond && open <= 0.0 {
+                continue;
+            }
+            let status = &visible[index];
             let state = self
                 .cli_update_rows
-                .get(&harness)
+                .get(&status.harness)
                 .cloned()
                 .unwrap_or(CliUpdateRow::Idle);
-            let info: AnyElement = match &state {
-                CliUpdateRow::Updated(version) => div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.0))
-                    .text_size(px(12.0))
-                    .text_color(theme.success)
-                    .child(icon(icons::CHECK).size(px(12.0)).text_color(theme.success))
-                    .child(SharedString::from(match version {
-                        Some(version) => format!("Updated to {version}"),
-                        None => "Updated".to_string(),
-                    }))
-                    .into_any_element(),
-                _ => div()
-                    .text_size(px(12.0))
-                    .text_color(theme.text_muted)
-                    .child(SharedString::from(cli_update_versions(status)))
-                    .into_any_element(),
-            };
-            let action = match &state {
-                CliUpdateRow::Updating => Some(
-                    div()
-                        .text_size(px(12.0))
-                        .text_color(theme.text_muted)
-                        .child(SharedString::from("Updating…"))
-                        .into_any_element(),
-                ),
-                CliUpdateRow::Updated(_) => None,
-                CliUpdateRow::Idle | CliUpdateRow::Failed(_) => {
-                    let label = if matches!(&state, CliUpdateRow::Failed(_)) {
-                        "Retry"
-                    } else {
-                        "Update"
-                    };
-                    Some(
-                        popover::btn_primary(&theme, label)
-                            .id(format!("harness-update-{}", harness.display_name()))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_harness_cli(harness, cx)
-                            }))
-                            .into_any_element(),
-                    )
-                }
-            };
-            let mut row = div()
+            let depth = index.min(HARNESS_UPDATE_STACK_MAX_TUCKED) as f32;
+            let tint = ((1.0 - open) * 0.30 * depth).clamp(0.0, 0.6);
+            let fill = crate::theme::mix(overlay_base, theme.surface_raised, tint);
+            // Only the front card and fully fanned cards take clicks: tucked
+            // buttons behind the front card must never intercept a press.
+            let interactive = index == 0 || open >= 0.999;
+            let content_opacity = if index == 0 { 1.0 } else { open };
+            let card_opacity = if tucked_beyond { open } else { 1.0 };
+            let card = cli_update_card(
+                &theme,
+                status,
+                &state,
+                CliUpdateCardStyle {
+                    fill,
+                    content_opacity,
+                    interactive,
+                    can_update: !busy,
+                },
+                cx,
+            );
+            let card = crate::frost::frosted(popover::CARD_RADIUS, crate::frost::MENU_BLUR, card)
+                .into_any_element();
+            let inset = layout.insets[index];
+            stack = stack.child(
+                div()
+                    .absolute()
+                    .top(px(layout.tops[index]))
+                    .left(px(inset))
+                    .w(px(HARNESS_UPDATE_CARD_WIDTH - 2.0 * inset))
+                    .h(px(heights[index]))
+                    .opacity(card_opacity)
+                    .child(card),
+            );
+        }
+
+        if open > 0.0 {
+            let mut footer_row = div()
                 .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .px(px(12.0))
-                .py(px(8.0))
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .w_full()
+                .h(px(HARNESS_UPDATE_FOOTER_HEIGHT))
+                .px(px(10.0))
                 .child(
                     div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(10.0))
-                        .child(
-                            icon(brand)
-                                .size(px(16.0))
-                                .text_color(tint.unwrap_or(theme.text_muted)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_size(px(13.0))
-                                .text_color(theme.text)
-                                .child(SharedString::from(harness.display_name())),
-                        )
-                        .child(info)
-                        .when_some(action, |el, action| el.child(action)),
-                );
-            if let CliUpdateRow::Failed(error) = &state {
-                row = row.child(
-                    div()
-                        .pl(px(26.0))
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
                         .text_size(px(11.0))
-                        .text_color(theme.danger)
-                        .child(error.clone()),
+                        .line_height(px(14.0))
+                        .text_color(theme.text_muted)
+                        .child(SharedString::from(hint)),
+                );
+            if pending > 1 && !busy && open >= 0.999 {
+                footer_row = footer_row.child(
+                    div()
+                        .id("harness-updates-update-all")
+                        .flex_none()
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(7.0))
+                        .text_size(px(11.5))
+                        .line_height(px(15.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text)
+                        .cursor_pointer()
+                        .hover(|style| style.opacity(0.7))
+                        .child(SharedString::from("Update all"))
+                        .on_click(cx.listener(|this, _, _, cx| this.update_all_harness_clis(cx))),
                 );
             }
-            card = card.child(row);
+            let footer = popover::popover_card_flush(&theme)
+                .size_full()
+                .bg(theme.glossy_bg(overlay_base))
+                .child(footer_row);
+            let footer =
+                crate::frost::frosted(popover::CARD_RADIUS, crate::frost::MENU_BLUR, footer);
+            stack = stack.child(
+                div()
+                    .absolute()
+                    .top(px(layout.footer_top))
+                    .left(px(0.0))
+                    .w(px(HARNESS_UPDATE_CARD_WIDTH))
+                    .h(px(HARNESS_UPDATE_FOOTER_HEIGHT * open))
+                    .overflow_hidden()
+                    .opacity(open)
+                    .child(footer),
+            );
         }
-        card = card.child(div().h(px(1.0)).bg(theme.border));
-        card = card.child(
-            div()
-                .px(px(12.0))
-                .py(px(8.0))
-                .text_size(px(12.0))
-                .text_color(theme.text_muted.opacity(0.75))
-                .child(SharedString::from(if any_updated {
-                    "Model picker refreshed with the new version’s models."
-                } else {
-                    "New models often need the latest version."
-                })),
-        );
+
         Some(
             div()
                 .absolute()
@@ -541,12 +807,10 @@ impl Shell {
                             .anchor(gpui::Anchor::TopRight)
                             .snap_to_window_with_margin(px(12.0))
                             .child(
-                                // Only the card occludes: the padding that
+                                // Only the stack occludes: the padding that
                                 // pushes it below the titlebar must not swallow
                                 // clicks on the window controls up there.
-                                div()
-                                    .pt(px(Theme::TITLEBAR_HEIGHT + 4.0))
-                                    .child(card.occlude()),
+                                div().pt(px(Theme::TITLEBAR_HEIGHT + 4.0)).child(stack),
                             ),
                     )
                     .priority(1)

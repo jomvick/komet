@@ -8851,10 +8851,14 @@ impl Render for Composer {
         // lesson; user report).
         let pill = div()
             .rounded(px(18.0))
-            .bg(pill_bg)
+            .bg(theme.glossy_bg(pill_bg))
             .border_1()
             .border_color(theme.border)
-            .when(!theme.is_glass(), |el| el.shadow_lg());
+            .shadow(if theme.is_frost() {
+                theme.glossy_rim_shadow()
+            } else {
+                theme.glossy_shadow()
+            });
         // The pill's bottom edge is stationary on screen (the composer sits at
         // the bottom of the shell column; growth moves the TOP edge), so the
         // controls pin to the bottom and only the text glides with the reveal
