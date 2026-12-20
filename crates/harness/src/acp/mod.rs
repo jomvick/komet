@@ -363,10 +363,16 @@ fn copilot_home_without_native_mcp_from(
     let isolated = tempfile::tempdir()?;
     for entry in std::fs::read_dir(source)? {
         let entry = entry?;
-        if entry.file_name() == "mcp-config.json" {
+        let name = entry.file_name();
+        if matches!(
+            name.to_str(),
+            Some("mcp-config.json" | ".mcp-writer.lock" | ".mcp-writer.binding")
+        ) {
+            // Copilot binds these lock files to the original home directory;
+            // they must be recreated inside the isolated home.
             continue;
         }
-        let target = isolated.path().join(entry.file_name());
+        let target = isolated.path().join(name);
         let is_dir = std::fs::metadata(entry.path())?.is_dir();
         symlink_path(&entry.path(), &target, is_dir)?;
     }
@@ -5959,6 +5965,10 @@ mod tests {
             r#"{"mcpServers":{"supabase":{"command":"server"}}}"#,
         )
         .expect("write native MCP config");
+        std::fs::write(source.path().join(".mcp-writer.lock"), b"lock")
+            .expect("write native MCP lock");
+        std::fs::write(source.path().join(".mcp-writer.binding"), b"binding")
+            .expect("write native MCP lock binding");
         std::fs::write(source.path().join("settings.json"), r#"{"theme":"dark"}"#)
             .expect("write other setting");
 
@@ -5975,7 +5985,18 @@ mod tests {
                 .expect("read preserved settings"),
             r#"{"theme":"dark"}"#
         );
+        assert!(!isolated.path().join(".mcp-writer.lock").exists());
+        assert!(!isolated.path().join(".mcp-writer.binding").exists());
         assert!(source.path().join("mcp-config.json").is_file());
+        assert_eq!(
+            std::fs::read(source.path().join(".mcp-writer.lock")).expect("native lock remains"),
+            b"lock"
+        );
+        assert_eq!(
+            std::fs::read(source.path().join(".mcp-writer.binding"))
+                .expect("native lock binding remains"),
+            b"binding"
+        );
     }
 
     #[test]
@@ -6187,6 +6208,89 @@ mod tests {
         assert_eq!(
             config_option_sets(&json!({"sessionId": "s"}), Some("x"), &["high"], &no_opts),
             Vec::new()
+        );
+    }
+
+    #[test]
+    fn hermes_gateway_thought_level_ladder_and_effort_values_adapt_to_wire() {
+        use ReasoningLevel::*;
+        let response = json!({
+            "sessionId": "s-hermes",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "name": "Model",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": "nous/upstage/solar-mini",
+                    "options": [
+                        { "value": "nous/upstage/solar-mini", "name": "Nous Portal · upstage/solar-mini" },
+                    ],
+                },
+                {
+                    "id": "reasoning_effort",
+                    "name": "Reasoning effort",
+                    "category": "thought_level",
+                    "type": "select",
+                    "currentValue": "default",
+                    "options": [
+                        { "value": "default", "name": "Default" },
+                        { "value": "none", "name": "None" },
+                        { "value": "minimal", "name": "Minimal" },
+                        { "value": "low", "name": "Low" },
+                        { "value": "medium", "name": "Medium" },
+                        { "value": "high", "name": "High" },
+                        { "value": "xhigh", "name": "Extra High" },
+                        { "value": "max", "name": "Max" },
+                        { "value": "ultra", "name": "Ultra" },
+                    ],
+                },
+            ],
+        });
+        let catalog = &(hermes_spec().models)();
+        let models = models_from_session(&response, catalog);
+        assert_eq!(models.len(), 1);
+        // Hermes gateway advertises the full ladder; `default`/`none` have no
+        // unified ReasoningLevel and are not stops.
+        assert_eq!(
+            models[0].reasoning_levels,
+            vec![Minimal, Low, Medium, High, XHigh, Max, Ultra]
+        );
+        let no_opts = serde_json::Map::new();
+        for (level, expected) in [
+            (Minimal, "minimal"),
+            (Low, "low"),
+            (Medium, "medium"),
+            (High, "high"),
+            (XHigh, "xhigh"),
+            (Max, "max"),
+            (Ultra, "ultra"),
+        ] {
+            let efforts = default_effort_values(Some(level), Some(&models[0].id));
+            assert_eq!(
+                config_option_sets(&response, Some(&models[0].id), &efforts, &no_opts),
+                vec![("reasoning_effort".to_owned(), json!({ "value": expected }))],
+                "{level:?}"
+            );
+        }
+        // The in-process Hermes server advertises no thought_level option:
+        // the picker must not invent a ladder.
+        let no_thought_level = json!({
+            "sessionId": "s-hermes",
+            "configOptions": [{
+                "id": "model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "nous/upstage/solar-mini",
+                "options": [
+                    { "value": "nous/upstage/solar-mini", "name": "Nous Portal · upstage/solar-mini" },
+                ],
+            }],
+        });
+        assert!(
+            models_from_session(&no_thought_level, catalog)
+                .iter()
+                .all(|m| m.reasoning_levels.is_empty())
         );
     }
 
