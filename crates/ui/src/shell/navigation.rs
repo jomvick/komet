@@ -457,6 +457,14 @@ impl Shell {
         cx.notify();
     }
 
+    pub(super) fn open_automation_detail(&mut self, automation_id: String, cx: &mut Context<Self>) {
+        self.open_automations(cx);
+        let _ = self.automations_outlet(cx);
+        if let Some(page) = &self.automations_page {
+            page.update(cx, |page, cx| page.show_detail(automation_id, cx));
+        }
+    }
+
     /// Lazily create the shell-owned Automations page and return it renderable.
     pub(super) fn automations_outlet(&mut self, cx: &mut Context<Self>) -> AnyElement {
         if self.automations_page.is_none() {
@@ -465,7 +473,11 @@ impl Shell {
             self.automations_sub = Some(cx.subscribe(
                 &page,
                 |this: &mut Shell, _, event: &AutomationsEvent, cx| {
-                    let AutomationsEvent::OpenSession(chat_id) = event;
+                    let AutomationsEvent::OpenSession {
+                        chat_id,
+                        automation_id,
+                    } = event;
+                    this.automation_return = Some((chat_id.clone(), automation_id.clone()));
                     this.route = Route::Chat;
                     this.nav.push(NavEntry::Chat(chat_id.clone()));
                     this.state.update(cx, |state, cx| {

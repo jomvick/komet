@@ -508,6 +508,7 @@ mod tests {
             owner_environment_id: "local".into(),
             harness: HarnessId::Mock,
             model: None,
+            allowed_composio_tools: vec![],
             targets: vec![AutomationTarget {
                 environment_id: "local".into(),
                 space_id: "space-1".into(),

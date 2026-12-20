@@ -380,8 +380,7 @@ impl ExtensionsPage {
     }
 
     pub fn on_shown(&mut self, cx: &mut Context<Self>) {
-        // The inventory is static between explicit refreshes; re-probing on every
-        // visit to Settings only churns the Composio catalog fetch.
+        self.refresh_inventory(cx);
         if !self.loaded {
             self.refresh(cx);
         }
@@ -450,43 +449,11 @@ impl ExtensionsPage {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.refresh_inventory(cx);
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             self.set_status("The local engine is unavailable.", true);
             return;
         };
-        self.status = None;
-        self.status_is_error = false;
-        let target = self.state.read(cx).active_workspace_device();
-
-        if self.inventory_refresh_task.is_none() {
-            let engine = engine.clone();
-            self.inventory_refresh_task = Some(cx.spawn(async move |this, cx| {
-                let result = engine
-                    .client()
-                    .call(methods::LIST_HARNESS_EXTENSIONS, target_param(&target))
-                    .await
-                    .map_err(|error| error.to_string())
-                    .and_then(|value| {
-                        serde_json::from_value::<Vec<ExtEntry>>(value).map_err(|e| e.to_string())
-                    });
-                this.update(cx, |page, cx| {
-                    page.inventory_refresh_task = None;
-                    match result {
-                        Ok(entries) => {
-                            let (grouped, agents) = build_grouped_entries(&entries);
-                            page.entries = entries;
-                            page.grouped = grouped;
-                            page.cache.agents = agents;
-                            page.loaded = true;
-                            page.rebuild_cache();
-                        }
-                        Err(error) => page.set_status(error, true),
-                    }
-                    cx.notify();
-                })
-                .ok();
-            }));
-        }
 
         if self.composio_refresh_task.is_none() {
             self.composio_refresh_task = Some(cx.spawn(async move |this, cx| {
@@ -562,6 +529,45 @@ impl ExtensionsPage {
                 .ok();
             }));
         }
+    }
+
+    fn refresh_inventory(&mut self, cx: &mut Context<Self>) {
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            self.set_status("The local engine is unavailable.", true);
+            return;
+        };
+        self.status = None;
+        self.status_is_error = false;
+        if self.inventory_refresh_task.is_some() {
+            return;
+        }
+        let target = self.state.read(cx).active_workspace_device();
+        self.inventory_refresh_task = Some(cx.spawn(async move |this, cx| {
+            let result = engine
+                .client()
+                .call(methods::LIST_HARNESS_EXTENSIONS, target_param(&target))
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|value| {
+                    serde_json::from_value::<Vec<ExtEntry>>(value).map_err(|e| e.to_string())
+                });
+            this.update(cx, |page, cx| {
+                page.inventory_refresh_task = None;
+                match result {
+                    Ok(entries) => {
+                        let (grouped, agents) = build_grouped_entries(&entries);
+                        page.entries = entries;
+                        page.grouped = grouped;
+                        page.cache.agents = agents;
+                        page.loaded = true;
+                        page.rebuild_cache();
+                    }
+                    Err(error) => page.set_status(error, true),
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
     }
 
     fn mutate(

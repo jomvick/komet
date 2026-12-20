@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
@@ -86,6 +86,7 @@ fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> 
 pub struct McpPolicy {
     rules: HashMap<(String, String), Decision>,
     session_memo: HashMap<(String, String), Decision>,
+    automation_allowlist: Option<HashSet<String>>,
 }
 
 fn is_read_tool(tool: &str) -> bool {
@@ -114,6 +115,17 @@ impl McpPolicy {
         Self {
             rules: HashMap::new(),
             session_memo: HashMap::new(),
+            automation_allowlist: None,
+        }
+    }
+
+    /// Strict per-run policy for automation integrations. Selected tools are
+    /// pre-authorized; every other or unknown tool is denied.
+    pub fn automation_allowlist(tools: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            rules: HashMap::new(),
+            session_memo: HashMap::new(),
+            automation_allowlist: Some(tools.into_iter().collect()),
         }
     }
 
@@ -140,6 +152,16 @@ impl McpPolicy {
 
     pub fn decide(&self, server: &str, tool: &str, readonly: bool) -> Decision {
         let key = (server.to_string(), tool.to_string());
+        if self.rules.get(&key) == Some(&Decision::Deny) {
+            return Decision::Deny;
+        }
+        if let Some(allowed) = &self.automation_allowlist {
+            return if allowed.contains(tool) {
+                Decision::Allow
+            } else {
+                Decision::Deny
+            };
+        }
         if let Some(d) = self.rules.get(&key) {
             return *d;
         }
@@ -161,6 +183,16 @@ impl McpPolicy {
     /// Unknown tools default to Ask, Deny always wins.
     pub fn check(&self, server: &str, tool: &str) -> Decision {
         let key = (server.to_string(), tool.to_string());
+        if self.rules.get(&key) == Some(&Decision::Deny) {
+            return Decision::Deny;
+        }
+        if let Some(allowed) = &self.automation_allowlist {
+            return if allowed.contains(tool) {
+                Decision::Allow
+            } else {
+                Decision::Deny
+            };
+        }
         if let Some(d) = self.rules.get(&key) {
             return *d;
         }
@@ -192,5 +224,19 @@ mod tests {
         p.set_rule("komet", "write_file", Decision::Deny);
         p.memoize("komet", "write_file", Decision::Allow);
         assert_eq!(p.decide("komet", "write_file", false), Decision::Deny);
+    }
+
+    #[test]
+    fn automation_allowlist_allows_only_selected_tools_without_prompts() {
+        let p = McpPolicy::automation_allowlist(vec!["composio_gmail_send_email".into()]);
+        assert_eq!(
+            p.decide("komet", "composio_gmail_send_email", false),
+            Decision::Allow
+        );
+        assert_eq!(
+            p.decide("komet", "composio_github_create_issue", true),
+            Decision::Deny
+        );
+        assert_eq!(p.check("komet", "unknown_tool"), Decision::Deny);
     }
 }

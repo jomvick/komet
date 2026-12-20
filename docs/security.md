@@ -58,36 +58,36 @@ Explicit `sandbox_options` are validated by the engine (`validate_run_request`) 
 - **OpenCode:** the access chip always produces an `OPENCODE_CONFIG_CONTENT` overlay (`SandboxOptions.opencode` when set, otherwise `from_level(sandbox)`). Komet generates a minimal `opencode.json` and passes its CONTENT through the env var (final-precedence), so the user's own config is not touched. Configured native MCP servers are disabled in that child process only; Komet-injected servers remain opt-in per prompt. The bare per-tool fields `read`, `edit`, `external_directory`, `webfetch`, `websearch` are emitted alongside the `bash` pattern map; a bare field set AND present in `unscoped_actions` wins (no duplicate key). **Merge semantics validated live against opencode CLI 1.18.23** (`opencode debug config`, 2026-08-28): (1) `OPENCODE_CONFIG_CONTENT` wins over a project `opencode.json` for the `"*"` fallback — the old `OPENCODE_CONFIG` file mechanism LOST to project config (a project `allow` overrode the overlay's `ask`, silently weakening it); (2) the merge is deep — project-specific pattern entries (e.g. `git commit: allow`) survive the overlay, so komet's AllowAlways pattern updates still compose with user config. Residual: a live behavioral check that an `ask` pattern actually prompts through the ACP session (config-level precedence is verified; the ACP permission-bridge covers the runtime side and is integration-tested against the harness fixture).
 - **Sandbox `ask` (Paseo parity):** when an agent requests a tool permission at runtime (`session/request_permission`), komet surfaces it as a blocking `PermissionRequested` panel and only answers the agent after the user's decision; Deny also interrupts the run. Harnesses without an interactive permission surface (and decision races with a dead run) degrade to **Deny/cancelled — never a silent allow**.
 
-### Automation runs in Claude read-only mode
+### Automation tool permissions
 
-Claude automations configured as read-only use a dedicated `automation_read_only`
-permission policy: read/search tools and shell commands are approved without a
-permission prompt, while file-writing tools are denied immediately with an
-`Automation is read-only` explanation. This changes only Claude `can_use_tool`
-requests for automation runs; interactive Claude sessions keep the normal
-permission bridge. `AskUserQuestion` still reaches the user input bridge, and
-unknown or mutating tools (including MCP tools) still require the normal
-permission decision. The automation also enables Claude's sandbox, configures
-its filesystem `denyWrite` for `/`, disables unsandboxed-command fallback, and
-fails closed if Claude cannot provide the sandbox. This is still a CLI-level
-sandbox, not an OS isolation boundary (see above).
+Every automation run uses a fresh git worktree and `WorkspaceWrite`; the
+automation editor no longer offers a Read-only / Read & edit toggle. Worktrees
+keep the project's checked-out branch untouched, but they are **not** an OS
+boundary and do not confine processes or tools to that directory. Agent CLIs
+still run with the host user's privileges (see above).
 
-### Automation runs in edit mode
+Automations can be given an explicit allowlist of Composio tools. Komet exposes
+only those selected Composio tools to that run, allows those exact calls without
+a permission prompt, and denies every other Komet-injected MCP tool. Composio's
+`multi_execute` meta-tool is also restricted so every nested slug must be on the
+same allowlist. If a selected tool is unavailable, the Composio session cannot
+be created, or the harness cannot accept dynamic MCP tools, the run fails
+instead of continuing with broader or missing permissions. With no selected
+tools, Komet does not inject MCP tools into the automation run.
 
-Automations set to "Can edit" run with `auto_approve` and no `SandboxOptions`,
-in a fresh `komet/<name>` git worktree created off the project's current branch.
-The worktree keeps the user's own checkout untouched, but it is **not** a write
-boundary: for harnesses where auto-approve bypasses permissions (Claude gets
-`--dangerously-skip-permissions`), the agent can reach anything your user can.
-Use edit mode only on projects and machines you would trust an unattended agent
-with; prefer read-only otherwise.
+The allowlist currently covers Composio only. Komet-configured external MCP
+servers and Komet's internal MCP tools are not injected into automation runs;
+per-tool mediation for custom MCP servers is not implemented. This is not a
+general allowlist for native agent-CLI tools, filesystem access, or network
+access. Do not treat it as a substitute for OS-level isolation or as a guarantee
+that an unattended agent is confined to the worktree.
 
 ### External MCP integrations
 
 - Composio uses its current Platform REST API v3.1 session endpoints from the Rust engine; the official SDKs are Python and TypeScript, with no Rust SDK. Each user supplies a Composio Platform project API key. Komet validates it, stores it only in the device OS credential store, and scopes Composio sessions to the stable Komet device ID. The key is never serialized into sync documents, the MCP secret file, agent process arguments, logs, or RPC replies.
 - Composio's connected-account credentials remain hosted by Composio and are scoped to that device ID; removing the local API key does not delete those remote accounts. OAuth authorization happens in the user's browser through a Composio Connect Link.
-- Agent tool calls are exposed through Komet's per-run local MCP endpoint and Composio session execution API, not injected as a direct hosted Composio MCP connection. Komet disables Composio's connection manager, workbench, proxy execution, and Instant usage for these sessions. Known read-only action slugs can run without a prompt; mutating and unrecognized actions require Komet's permission panel for each call. A multi-execute batch is classified as read-only only when every discovered tool slug is read-only; otherwise the entire batch requires approval.
-- Komet-managed internal and external MCP servers are injected only for a prompt when the user explicitly requests them with `/mcp <prompt>`; configured `always_load` servers remain subject to this per-prompt opt-in. For Copilot, Komet uses a temporary `COPILOT_HOME` that omits the user's native MCP file while preserving the other user config entries; for OpenCode and Devin, native OpenCode MCP entries are disabled in a per-process overlay unless their names match servers explicitly configured for that prompt in Komet. These changes do not modify CLI config files, so standalone CLI behavior is unchanged. Copilot workspace MCP files and Devin's Claude-compatible imported MCP config are not covered yet; other providers' native MCP configs remain outside this control.
+- Agent tool calls are exposed through Komet's per-run local MCP endpoint and Composio session execution API, not injected as a direct hosted Composio MCP connection. Komet disables Composio's connection manager, workbench, proxy execution, and Instant usage for these sessions. In automation runs, the selected per-automation allowlist is the authority; in interactive runs, known read-only action slugs can run without a prompt and mutating or unrecognized actions require Komet's permission panel. Automation `multi_execute` calls are accepted only when every nested slug is explicitly selected.
+- On harnesses with dynamic MCP support, ordinary runs receive only Komet's `komet.add_connector` and `komet.install_skill` tools by default; both remain subject to Komet's per-tool permission prompt. This lets agents request a connector or install a skill without granting access to connected services. Broader Komet tools and configured external MCP servers are injected only when the user explicitly requests them with `/mcp <prompt>`; configured `always_load` servers remain subject to this per-prompt opt-in. For Copilot, Komet uses a temporary `COPILOT_HOME` that omits the user's native MCP file while preserving the other user config entries; for OpenCode and Devin, native OpenCode MCP entries are disabled in a per-process overlay unless their names match servers explicitly configured for that prompt in Komet. These changes do not modify CLI config files, so standalone CLI behavior is unchanged. Copilot workspace MCP files and Devin's Claude-compatible imported MCP config are not covered yet; other providers' native MCP configs remain outside this control.
 - Other external MCP actions are not mediated by Komet's permission bridge, so per-action confirmation is not enforced for those servers. Review their tool calls and only connect accounts whose actions are appropriate for the selected agent.
 
 ## Remote environments (paired machines)

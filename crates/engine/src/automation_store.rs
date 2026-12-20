@@ -274,6 +274,7 @@ impl AutomationStore {
                 || automation.targets != existing.targets
                 || automation.trigger != existing.trigger
                 || automation.enabled != existing.enabled
+                || automation.allowed_composio_tools != existing.allowed_composio_tools
                 || automation.mode != existing.mode;
             let now = chrono::Utc::now();
             let updated = Automation {
@@ -1135,6 +1136,7 @@ mod tests {
             owner_environment_id: "local".into(),
             harness: HarnessId::Codex,
             model: None,
+            allowed_composio_tools: vec![],
             targets: vec![AutomationTarget {
                 environment_id: "local".into(),
                 space_id: "space-1".into(),
@@ -1744,6 +1746,34 @@ mod tests {
             unreachable!()
         };
         assert_eq!(new_run.targets.len(), 2);
+    }
+
+    #[test]
+    fn changing_composio_allowlist_cancels_pending_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = AutomationService::open(dir.path()).unwrap();
+        service.upsert(definition("a-edit-tools")).unwrap();
+        let RunRequestOutcome::Recorded(old_run) = service
+            .request_run("a-edit-tools", "schedule:2030-01-01T09:00:00+00:00")
+            .unwrap()
+        else {
+            unreachable!()
+        };
+
+        let mut edited = service.get("a-edit-tools").unwrap();
+        edited.allowed_composio_tools = vec!["GMAIL_SEARCH_EMAILS".into()];
+        let updated = service.upsert(edited).unwrap();
+        assert_eq!(updated.version, 2);
+
+        let old_run = service.run(&old_run.id).unwrap();
+        assert_eq!(old_run.status, AutomationRunStatus::Paused);
+        assert!(
+            old_run.targets[0]
+                .detail
+                .as_deref()
+                .unwrap()
+                .contains("definition changed")
+        );
     }
 
     #[test]

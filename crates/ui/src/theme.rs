@@ -1770,10 +1770,7 @@ mod tests {
             ("surface_overlay", l.surface_overlay),
         ] {
             assert!(c.l >= 0.985, "light {name} should read as a lifted sheet");
-            assert!(
-                c.l > l.bg.l,
-                "light {name} must sit above the canvas tone"
-            );
+            assert!(c.l > l.bg.l, "light {name} must sit above the canvas tone");
         }
         // With no strong lightness step available, the border is the only
         // separator — it has to actually register against the plane behind it.

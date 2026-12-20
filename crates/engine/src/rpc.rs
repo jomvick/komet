@@ -941,8 +941,15 @@ impl EngineRpc {
         };
 
         let dispatch = async {
-            use komet_proto::automation::AutomationMode;
             self.validate_automation_target(&automation.owner_environment_id, target)?;
+            if !automation.allowed_composio_tools.is_empty()
+                && !komet_harness::capabilities::supports_dynamic_mcp_bool(automation.harness)
+            {
+                return Err(RpcError::Failed(format!(
+                    "{} does not support connected tools in automation runs",
+                    automation.harness.as_str()
+                )));
+            }
             let space = self
                 .workspace
                 .space(&target.space_id)
@@ -953,58 +960,30 @@ impl EngineRpc {
                         target.space_id
                     ))
                 })?;
-            // Unattended runs never sit on an approval: read-only runs stay
-            // sandboxed, edit runs get a throwaway worktree, and any prompt the
-            // harness still raises is auto-denied after this window.
+            // Every automation runs against a throwaway worktree. Selected
+            // Composio tools are separately allow-listed by the internal MCP
+            // endpoint; tools not selected are denied without a prompt.
             const UNATTENDED_PERMISSION_TIMEOUT_MS: u64 = 10 * 60 * 1000;
-            let (sandbox, mut sandbox_options, cwd, worktree_branch) = match automation.mode {
-                AutomationMode::ReadOnly => (
-                    komet_proto::SandboxLevel::ReadOnly,
-                    Some(komet_proto::SandboxOptions::from_level(
-                        komet_proto::SandboxLevel::ReadOnly,
-                    )),
-                    space.path.clone(),
-                    None,
-                ),
-                AutomationMode::Edit => {
-                    let repo = std::path::Path::new(&space.path);
-                    let base = self.repos.current_branch(repo).await.map_err(|error| {
-                        RpcError::Failed(format!("edit mode needs a git repository: {error}"))
-                    })?;
-                    if base == "HEAD" {
-                        return Err(RpcError::Failed(
-                            "edit mode needs the project to be on a branch (detached HEAD)".into(),
-                        ));
-                    }
-                    let worktree =
-                        self.repos
-                            .create_worktree(repo, &base)
-                            .await
-                            .map_err(|error| {
-                                RpcError::Failed(format!("could not create a worktree: {error}"))
-                            })?;
-                    (
-                        komet_proto::SandboxLevel::WorkspaceWrite,
-                        None,
-                        worktree.path,
-                        Some(worktree.branch),
-                    )
-                }
-            };
-            if automation.mode == AutomationMode::ReadOnly
-                && automation.harness == komet_proto::HarnessId::ClaudeCode
-                && let Some(claude) = sandbox_options
-                    .as_mut()
-                    .and_then(|options| options.claude.as_mut())
-            {
-                claude.automation_read_only = true;
-                claude.enabled = Some(true);
-                claude.allow_unsandboxed_commands = false;
-                claude.fail_if_unavailable = true;
-                claude.settings.sandbox = Some(serde_json::json!({
-                    "filesystem": { "denyWrite": ["/"] }
-                }));
+            let repo = std::path::Path::new(&space.path);
+            let base = self.repos.current_branch(repo).await.map_err(|error| {
+                RpcError::Failed(format!("automation needs a git repository: {error}"))
+            })?;
+            if base == "HEAD" {
+                return Err(RpcError::Failed(
+                    "automation needs the project to be on a branch (detached HEAD)".into(),
+                ));
             }
+            let worktree = self
+                .repos
+                .create_worktree(repo, &base)
+                .await
+                .map_err(|error| {
+                    RpcError::Failed(format!("could not create a worktree: {error}"))
+                })?;
+            let sandbox = komet_proto::SandboxLevel::WorkspaceWrite;
+            let sandbox_options = None;
+            let cwd = worktree.path;
+            let worktree_branch = Some(worktree.branch);
             let detail = worktree_branch.map(|branch| format!("Worktree branch {branch}"));
             let chat_id = crate::new_id();
             let config = komet_proto::ChatConfig {
@@ -1015,9 +994,14 @@ impl EngineRpc {
                 sandbox,
                 mcp_server_ids: Vec::new(),
             };
-            let chat_cwd = (cwd != space.path).then(|| cwd.clone());
             self.workspace
-                .create_chat(&chat_id, Some(&space.id), None, Some(config), chat_cwd)
+                .create_chat(
+                    &chat_id,
+                    None,
+                    Some(&space.device_id),
+                    Some(config),
+                    Some(cwd.clone()),
+                )
                 .map_err(|error| RpcError::Failed(error.to_string()))?;
             let request = komet_proto::RunRequest {
                 prompt: automation.instructions.clone(),
@@ -1033,7 +1017,7 @@ impl EngineRpc {
                 attachments: Vec::new(),
                 worktree: None,
                 permission_timeout_ms: Some(UNATTENDED_PERMISSION_TIMEOUT_MS),
-                use_mcp: false,
+                use_mcp: !automation.allowed_composio_tools.is_empty(),
                 mcp: None,
                 mcp_external: Vec::new(),
             };
@@ -1052,6 +1036,8 @@ impl EngineRpc {
                 .map_err(|error| RpcError::Failed(error.to_string()))?;
             self.sessions
                 .set_automation_origin(&chat_id, &automation.id);
+            self.sessions
+                .set_automation_composio_tools(&chat_id, automation.allowed_composio_tools.clone());
             let command_id = match self.doc_host.queue_command(
                 &chat_id,
                 SessionCommandPayload::Run {
@@ -1714,6 +1700,27 @@ impl EngineRpc {
                             RpcError::Failed(format!("Composio account lookup failed: {error}"))
                         })?;
                 RpcReply::value(&serde_json::json!({ "accounts": accounts }))
+            }
+            methods::LIST_COMPOSIO_TOOLS => {
+                let api = self.composio_api()?;
+                let tools = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    api.create_session().await?.tools().await
+                })
+                .await
+                .map_err(|_| RpcError::Failed("Composio tool lookup timed out".into()))?
+                .map_err(|error| {
+                    RpcError::Failed(format!("Composio tool lookup failed: {error}"))
+                })?;
+                let tools: Vec<_> = tools
+                    .into_iter()
+                    .map(|tool| {
+                        serde_json::json!({
+                            "slug": tool.slug,
+                            "description": tool.description,
+                        })
+                    })
+                    .collect();
+                RpcReply::value(&serde_json::json!({ "tools": tools }))
             }
             methods::CONNECT_COMPOSIO_INTEGRATION => {
                 #[derive(Deserialize)]
@@ -2595,6 +2602,14 @@ impl RpcService for EngineRpc {
                 p.automation
                     .validate()
                     .map_err(|error| RpcError::Failed(error.to_string()))?;
+                if !p.automation.allowed_composio_tools.is_empty()
+                    && !komet_harness::capabilities::supports_dynamic_mcp_bool(p.automation.harness)
+                {
+                    return Err(RpcError::Failed(format!(
+                        "{} does not support connected tools in automation runs",
+                        p.automation.harness.as_str()
+                    )));
+                }
                 for target in &p.automation.targets {
                     self.validate_automation_target(&p.automation.owner_environment_id, target)?;
                 }
