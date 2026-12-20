@@ -97,6 +97,7 @@ async fn save_automation_requires_every_target_to_be_routable_by_owner_engine() 
         owner_environment_id: "local".into(),
         harness: HarnessId::Mock,
         model: None,
+        allowed_composio_tools: vec![],
         targets: vec![AutomationTarget {
             environment_id: environment_id.into(),
             space_id: space_id.into(),
@@ -162,6 +163,7 @@ async fn removed_target_fails_independently_without_path_fallback() {
         owner_environment_id: "local".into(),
         harness: HarnessId::Mock,
         model: None,
+        allowed_composio_tools: vec![],
         targets: ["space-1", "space-2"]
             .into_iter()
             .map(|space_id| AutomationTarget {
@@ -260,6 +262,7 @@ async fn run_now_keeps_routable_sibling_when_another_target_is_removed() {
         owner_environment_id: "local".into(),
         harness: HarnessId::Mock,
         model: None,
+        allowed_composio_tools: vec![],
         targets: ["space-1", "space-2"]
             .into_iter()
             .map(|space_id| AutomationTarget {
@@ -361,6 +364,7 @@ async fn interrupting_linked_automation_session_releases_the_graceful_drain_guar
         owner_environment_id: "local".into(),
         harness: HarnessId::Mock,
         model: None,
+        allowed_composio_tools: vec![],
         targets: vec![AutomationTarget {
             environment_id: "local".into(),
             space_id: "space-interrupt".into(),
@@ -468,6 +472,7 @@ async fn two_target_run_survives_reload_without_duplicating_sessions_and_can_pau
         owner_environment_id: "local".into(),
         harness: HarnessId::Mock,
         model: None,
+        allowed_composio_tools: vec![],
         targets: ["space-1", "space-2"]
             .into_iter()
             .map(|space_id| AutomationTarget {
@@ -587,6 +592,7 @@ async fn automations_are_durable_and_run_requests_are_idempotent() {
         owner_environment_id: "local".into(),
         harness: HarnessId::ClaudeCode,
         model: None,
+        allowed_composio_tools: vec![],
         targets: vec![AutomationTarget {
             environment_id: "local".into(),
             space_id: "space-1".into(),
@@ -733,6 +739,7 @@ async fn completed_session_is_persisted_as_one_debounced_automation_event() {
         owner_environment_id: "local".into(),
         harness: HarnessId::Mock,
         model: None,
+        allowed_composio_tools: vec![],
         targets: vec![origin_target.clone()],
         trigger: AutomationTrigger::Event {
             kind: AutomationEventKind::SessionCompleted,
@@ -834,6 +841,7 @@ async fn active_target_run_blocks_scheduled_overlap_until_it_finishes() {
         owner_environment_id: "local".into(),
         harness: HarnessId::Mock,
         model: None,
+        allowed_composio_tools: vec![],
         targets: vec![AutomationTarget {
             environment_id: "local".into(),
             space_id: "space-1".into(),
@@ -964,6 +972,7 @@ async fn run_to_completion(script: Vec<AgentEvent>) -> (AutomationRun, Automatio
         owner_environment_id: "local".into(),
         harness: HarnessId::Mock,
         model: None,
+        allowed_composio_tools: vec![],
         targets: vec![AutomationTarget {
             environment_id: "local".into(),
             space_id: "space-1".into(),
@@ -989,6 +998,16 @@ async fn run_to_completion(script: Vec<AgentEvent>) -> (AutomationRun, Automatio
         .expect("run automation");
 
     let chat_id = started.targets[0].chat_id.clone().expect("session link");
+    let chat = core
+        .workspace
+        .chat(&chat_id)
+        .expect("read run chat")
+        .expect("run chat exists");
+    assert!(
+        chat.space_id.is_none(),
+        "automation runs should appear in Threads, not under their target project"
+    );
+    assert_eq!(chat.cwd.as_deref(), Some(project_dir.to_str().unwrap()));
     let doc = core.doc_host.open(&chat_id).expect("open run doc");
     let queued = doc.doc().read_commands().expect("queued commands");
     assert!(queued.iter().any(|cmd| matches!(

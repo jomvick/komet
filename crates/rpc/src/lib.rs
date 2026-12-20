@@ -252,6 +252,7 @@ pub mod methods {
     pub const DELETE_COMPOSIO_API_KEY: &str = "DeleteComposioApiKey";
     pub const SEARCH_COMPOSIO_INTEGRATIONS: &str = "SearchComposioIntegrations";
     pub const LIST_COMPOSIO_ACCOUNTS: &str = "ListComposioAccounts";
+    pub const LIST_COMPOSIO_TOOLS: &str = "ListComposioTools";
     pub const CONNECT_COMPOSIO_INTEGRATION: &str = "ConnectComposioIntegration";
     pub const DISCONNECT_COMPOSIO_ACCOUNT: &str = "DisconnectComposioAccount";
     // Environments — remote workspaces backed by their own sync server. All are

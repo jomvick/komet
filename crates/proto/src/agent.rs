@@ -1402,8 +1402,9 @@ pub struct RunRequest {
     pub worktree: Option<WorktreeSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_timeout_ms: Option<u64>,
-    /// Opt in to Komet and configured external MCP servers for this prompt.
-    /// Defaults off so MCP startup never adds latency unless explicitly requested.
+    /// Activate MCP for this run. The engine may enable this on supported
+    /// harnesses for Komet's approval-gated extension tools; broader Komet and
+    /// configured external MCP servers still require explicit user opt-in.
     #[serde(default)]
     pub use_mcp: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

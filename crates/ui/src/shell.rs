@@ -242,6 +242,7 @@ pub struct Shell {
     /// corresponding editor surface on this frame.
     pending_workspace_file: Option<(String, Option<u32>)>,
     composer: Entity<Composer>,
+    automation_return: Option<(String, String)>,
     global_search_open: bool,
     global_search_input: Entity<ComposerInput>,
     global_search_focus_pending: bool,
@@ -770,6 +771,7 @@ impl Shell {
             transcript,
             pending_workspace_file: None,
             composer,
+            automation_return: None,
             global_search_open: false,
             global_search_input,
             global_search_focus_pending: false,

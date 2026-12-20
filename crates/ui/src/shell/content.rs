@@ -501,6 +501,41 @@ impl Shell {
         let _ = (text, border);
         let has_selection = self.state.read(cx).selected_chat.is_some();
         let has_spaces = !self.state.read(cx).spaces.is_empty();
+        let selected_chat = self.state.read(cx).selected_chat.clone();
+        let automation_return = self
+            .automation_return
+            .as_ref()
+            .filter(|(chat_id, _)| selected_chat.as_deref() == Some(chat_id.as_str()))
+            .map(|(_, automation_id)| automation_id.clone())
+            .map(|automation_id| {
+                div()
+                    .w_full()
+                    .max_w(px(768.0))
+                    .mx_auto()
+                    .px(px(Theme::SPACE_LG))
+                    .pb(px(6.0))
+                    .child(
+                        div()
+                            .id("automation-view-details")
+                            .aria_label("View automation details")
+                            .role(gpui::Role::Button)
+                            .cursor_pointer()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(theme.border.opacity(0.8))
+                            .bg(theme.surface.opacity(0.28))
+                            .px(px(11.0))
+                            .py(px(6.0))
+                            .text_size(px(11.5))
+                            .text_color(theme.text)
+                            .hover(|style| style.bg(theme.surface.opacity(0.65)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_automation_detail(automation_id.clone(), cx)
+                            }))
+                            .child("View automation"),
+                    )
+                    .into_any_element()
+            });
         let home_canvas = !has_selection;
         self.composer.update(cx, |composer, cx| {
             composer.set_home_canvas(home_canvas, cx);
@@ -745,6 +780,7 @@ impl Shell {
                     .when(has_selection, |el| el.child(status))
                     .when(has_spaces && has_selection, |el| {
                         el.child(self.render_widget_strip(cx))
+                            .children(automation_return)
                             .child(self.composer.clone())
                     })
                     .child(self.render_terminal_container(cx))
