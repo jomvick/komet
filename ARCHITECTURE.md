@@ -13,7 +13,7 @@ or network calls are required. Multi-device sync is built (Loro CRDT docs throug
 - Optional sync uses Loro CRDT docs (loro-mirror model) through the self-hosted `komet-sync`
   server (`crates/sync-server`: Rust + SQLite rooms + FS blobs, bearer-token auth).
 - Everything device-side is Rust; no TypeScript services remain.
-- Token-usage display inside the CRDT chat doc is excluded (`WatchUsage`, per-message token columns, profile heatmap). Settings → Usage keeps provider quota and CLI-log-derived tokens locally, clearly sourced and never synced into chat docs.
+- Usage accounting stays outside the CRDT chat doc (`WatchUsage`, per-message token columns, profile heatmap remain excluded). Settings → Usage combines local agent-log and Komet-measured tokens, known-model API-equivalent cost estimates, provider quota, and measured run duration locally; records are clearly sourced and never synced into chat docs.
 - Frontend is **gpui** (pinned Zed rev). Virtualization + markdown techniques ported from
   **mugen + pretext** (`docs/research/mugen-pretext.md`).
 - One binary, **headed or headless**. Smooth transitions/animations
@@ -23,7 +23,7 @@ or network calls are required. Multi-device sync is built (Loro CRDT docs throug
 
 ```
 gpui UI ─ in-proc/localhost RPC ─ engine A ══ device-room relay ══ engine B ─ RPC ─ gpui UI
-                     │     optional komet-sync server: rooms, blobs, bearer auth    │
+                     │     optional komet-sync server: rooms, blobs, auth           │
                      └── optional Loro sync ─ session/registry rooms (per chat) ────┘
                                            └─ Workspace registry room ─────────────┘
 ```
@@ -33,7 +33,14 @@ gpui UI ─ in-proc/localhost RPC ─ engine A ══ device-room relay ══ e
 - **UI = viewport** (was Electron): gpui app rendering engine state. Talks the same typed RPC whether the engine is in-process or a separate daemon. Organized around **spaces** — (device, folder) pairs, local or synced according to the active profile. The sidebar is the data: an attention-sorted Sessions list, filtered by a searchable spaces dropdown ("All spaces" included) that also hosts space management. The horizontal tabs are a **device-local viewport** onto that list (`ui-settings.json` `openTabs`, cross-space): closing a tab is local-only — archiving is an explicit sidebar action — and a sidebar click (re)opens a session as a tab. The new-session canvas carries a space picker (defaulting to the sidebar filter, else the last selected space); new sessions are minted onto the picked space's device via relay-forwardable RPCs.
 - **Sync server (`komet-sync-server`)**: self-hosted Rust service (VPS via Docker or any PC).
   SQLite per room (frames), blobs on the filesystem, and the operator-configured
-  shared bearer token (`KOMET_SYNC_TOKEN`).
+  shared bearer token (`KOMET_SYNC_TOKEN`) for standalone sync deployments.
+- **Remote environments (`komet serve`)**: an isolated sync server plus an engine
+  on the remote machine. Pairing uses version-2, single-use invitations (15-minute
+  expiry) exchanged for per-controller credentials; credentials are stored hashed
+  server-side and can be individually listed or revoked with `komet access`.
+  `komet access migrate` explicitly rotates existing shared-bearer `serve.json`
+  configurations and requires controllers to pair again. This is separate from the
+  standalone sync-server `KOMET_SYNC_TOKEN` configuration.
 
 ### Headed / headless
 Single binary `komet`:
@@ -105,7 +112,7 @@ Two persistent doc kinds. When sync is enabled they share one loro-protocol room
    run journal), tail/diff sidecars. Constants carried over (`STREAM_COMMIT_MS=120`,
    `DO_FLUSH_MS=5s`, compaction at 8MB, retain 30d, tail 64).
 
-2. **Workspace registry doc** (per profile) — the `registry1` snapshot stores spaces (id, deviceId, path, name?, gitDetected, checkoutId), the chats index (id, deviceId, title, archived, cwd, branch, checkoutId, spaceId, lastSeenAt, lastMessagePreview/At, config), devices, session-status rows, and checkout-diff summary pointers. A space is a device+folder pair in the active profile; the owning device's `SpacesSync` stamps git presence so branch pickers and the diff sidebar can gate without another RPC. Local scope keeps the registry entirely in its profile store. Synced and development scopes join `/registry/{orgId}/ws`, backed by the private per-user room `reg1/{orgId}/{userId}`; rows are never visible to every member of an organization.
+2. **Workspace registry doc** (per profile) — the `registry1` snapshot stores spaces (id, deviceId, path, name?, gitDetected, checkoutId), the chats index (id, deviceId, title, archived, cwd, branch, checkoutId, spaceId, parentChatId, lastSeenAt, lastMessagePreview/At, config), devices, session-status rows, and checkout-diff summary pointers. A space is a device+folder pair in the active profile; the owning device's `SpacesSync` stamps git presence so branch pickers and the diff sidebar can gate without another RPC. Local scope keeps the registry entirely in its profile store. Synced and development scopes join `/registry/{orgId}/ws`, backed by the private per-user room `reg1/{orgId}/{userId}`; rows are never visible to every member of an organization.
 
    Writer discipline: each device writes its own device and session-status rows, rows for chats it hosts, and git stamps for spaces it owns. Creates, renames, archives, and seen marks are LWW sets accepted from any device. `deleteSpace` tombstones the space and every chat/session row in it in one commit. Presence uses ephemeral room frames rather than durable heartbeat writes.
 
@@ -124,6 +131,17 @@ Send/steer/interrupt/respondInput = durable command entries in the session doc (
 executed by the chat's **host** device (executor gated on chat ownership; mark-processed BEFORE
 execute; steer with no live run dispatches as the next turn). Offline sends queue in the doc.
 This is komet's proven design, kept verbatim.
+
+Komet Pilot exposes explicit cross-provider task delegation through `delegate_task` and
+`get_delegated_task`. Each accepted task is a separate child chat linked by `parentChatId`,
+shown under its parent in the session list, and dispatched to a different enabled provider on
+a fresh `komet/<name>` git worktree. The worktree starts from the parent's current committed
+branch; dirty or untracked primary-checkout files are not copied or changed. Delegation is
+approval-gated for each call, capped at eight direct children and 12,000 task characters, and
+uses the `WorkspaceWrite` sandbox with auto-approval and internal MCP disabled. The parent
+provider retrieves the child's status and up to 6,000 characters of result output with
+`get_delegated_task`. This is a local-engine capability; remote-environment routing and
+copying working-tree changes are deliberately not included.
 
 ## 3. Cargo workspace
 
@@ -256,6 +274,18 @@ Direct ports of komet behaviors (spec: feature-inventory §3):
   resolve from PATH / npm global bins / login-shell PATH (`shell_env.rs`); a `mock` harness
   covers tests. The bespoke stream-json (Claude) and app-server JSON-RPC (Codex) harnesses
   were retired with the ACP conversion — those modules now hold static model catalogs.
+- **Cross-harness delegation (planned)**: only an explicit user request may ask the primary
+  chat's agent to delegate. The primary remains the coordinator: it selects a target harness
+  and model, launches a child session in an isolated workspace, tracks its lifecycle, and
+  receives the child's result before replying. The durable relationship must link the parent
+  chat and originating tool-use id to the child chat; retries must be idempotent. Child
+  sessions should reuse existing chat status and harness execution rather than inventing a
+  second agent runtime. The session UI will render linked children as branches under the
+  parent, with provider and live status. This is separate from native ACP subagents, which
+  Komet currently observes inside one harness and one chat. The branch marker on those spawn
+  chips is only the first visual cue: cross-provider launch, cancellation, recovery, and
+  result handoff are not implemented yet, and no delegate tool should be advertised until
+  those engine paths exist.
 - **Repos/diffs**: git2 or `git` subprocess (subprocess — matches komet, avoids libgit2 edge
   cases); worktrees under `~/.komet/worktrees`; fs watchers (`notify`) + 2min repair; diff
   capture (patch + numstat + untracked, 3MiB cap, sha256) → workspace registry summary + diff

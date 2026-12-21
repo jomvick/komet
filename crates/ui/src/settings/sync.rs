@@ -1,13 +1,11 @@
 //! Settings → Sync: what this machine syncs to, the devices paired through a
-//! `komet://pair/` link, and the pairing wizard that turns a pasted link into a
-//! workspace. The link carries a token that grants shell on the far host, so it
-//! is never rendered, logged, or quoted back in an error message — only
-//! re-encoded into the clipboard when the user asks for it.
+//! `komet://pair/` invitation, and the pairing wizard that turns a pasted link
+//! into a workspace. Invitations are short-lived and single-use.
 
 use futures::future::Either;
 use gpui::{
-    AnyElement, App, AsyncApp, ClipboardItem, Context, Entity, EntityId, EventEmitter,
-    SharedString, Subscription, Task, Window, div, prelude::*, px,
+    AnyElement, App, AsyncApp, Context, Entity, EntityId, EventEmitter, SharedString, Subscription,
+    Task, Window, div, prelude::*, px,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -182,12 +180,6 @@ pub struct SyncPage {
     task: Option<Task<()>>,
     remove: Option<RemoveDialog>,
     remove_task: Option<Task<()>>,
-    copied: Option<String>,
-    /// Which device's copy just failed. The link comes back from the engine, so
-    /// a dead engine is the one way this can fail — the button says so instead
-    /// of looking like it worked.
-    copy_failed: Option<String>,
-    copy_task: Option<Task<()>>,
     error: Option<SharedString>,
     _link_events: Subscription,
     _observe: Subscription,
@@ -231,9 +223,6 @@ impl SyncPage {
             task: None,
             remove: None,
             remove_task: None,
-            copied: None,
-            copy_failed: None,
-            copy_task: None,
             error: None,
             _link_events,
             _observe: observe,
@@ -403,59 +392,6 @@ impl SyncPage {
         self.failure = Some(message.into());
         self.failure_hint = hint;
         self.task = None;
-        cx.notify();
-    }
-
-    /// Copy one device's pairing link. The bearer is not in the rows this page
-    /// lists (every environment reply comes back redacted), so the link is
-    /// re-encoded by the engine and fetched: a link built from a row here would
-    /// carry an empty token and fail at paste time.
-    fn copy_link(&mut self, env: &Environment, cx: &mut Context<Self>) {
-        self.copy_failed = None;
-        let Some(engine) = self.state.read(cx).local_engine().cloned() else {
-            self.copy_failed = Some(env.id.clone());
-            cx.notify();
-            return;
-        };
-        let client = engine.client_arc();
-        let id = env.id.clone();
-        self.copy_task = Some(cx.spawn(async move |this, cx| {
-            let answer = deadline_call(
-                client,
-                methods::ENVIRONMENT_LINK,
-                serde_json::json!({ "id": &id }),
-                cx,
-            )
-            .await;
-            let link = answer.ok().and_then(|value| {
-                value
-                    .get("link")
-                    .and_then(|link| link.as_str())
-                    .map(str::to_string)
-            });
-            let Some(link) = link else {
-                this.update(cx, |page, cx| {
-                    page.copy_failed = Some(id);
-                    cx.notify();
-                })
-                .ok();
-                return;
-            };
-            this.update(cx, |page, cx| {
-                page.copied = Some(id);
-                cx.write_to_clipboard(ClipboardItem::new_string(link));
-                cx.notify();
-            })
-            .ok();
-            cx.background_executor()
-                .timer(Duration::from_millis(1500))
-                .await;
-            this.update(cx, |page, cx| {
-                page.copied = None;
-                cx.notify();
-            })
-            .ok();
-        }));
         cx.notify();
     }
 
@@ -846,8 +782,6 @@ impl Render for SyncPage {
         let view_id = cx.entity_id();
         let dialog = self.render_remove_dialog(window.viewport_size(), cx);
         let adding = self.adding;
-        let copied = self.copied.clone();
-        let failed_copy = self.copy_failed.clone();
 
         let mut device_rows: Vec<AnyElement> = Vec::new();
         for (ix, env) in envs.iter().enumerate() {
@@ -881,8 +815,6 @@ impl Render for SyncPage {
             } else {
                 "unknown".to_string()
             };
-            let is_copied = copied.as_deref() == Some(env.id.as_str());
-            let copy_failed = failed_copy.as_deref() == Some(env.id.as_str());
             let row_env = env.clone();
             let mut meta = vec![
                 div()
@@ -925,23 +857,6 @@ impl Render for SyncPage {
                             .flex_col()
                             .child(widgets::row_title(theme, env.label.clone()))
                             .child(widgets::meta_line(theme, meta)),
-                    )
-                    .child(
-                        widgets::ghost_action(theme)
-                            .id(("copy-pair-link", ix))
-                            .opacity(if is_copied { 1.0 } else { 0.85 })
-                            .hover(|s| widgets::ghost_hover(theme, s))
-                            .on_click(cx.listener({
-                                let env = row_env.clone();
-                                move |this, _, _, cx| this.copy_link(&env, cx)
-                            }))
-                            .child(SharedString::from(if is_copied {
-                                "Link copied"
-                            } else if copy_failed {
-                                "Couldn't copy"
-                            } else {
-                                "Copy link"
-                            })),
                     )
                     .child(
                         widgets::ghost_action(theme)
@@ -1079,7 +994,7 @@ impl Render for SyncPage {
                     .when(!self.embedded, |el| {
                         el.child(widgets::page_subtitle(
                             theme,
-                            "This machine's sync status, plus the devices paired with a komet:// link.",
+                            "This machine's sync status and paired devices. Create new one-time invitations with `komet access invite` on the server.",
                         ))
                     })
                     .when_some(self.error.clone(), |el, message| {

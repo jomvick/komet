@@ -765,6 +765,7 @@ async fn recover_stale_does_not_resume_run_hosted_by_another_device() {
             created_at: chrono::Utc::now(),
             harness_session_id: None,
             room_gen: None,
+            parent_chat_id: None,
             harness_session_cwd: None,
             space_id: Some("space-1".into()),
             last_seen_at: Some(chrono::Utc::now()),

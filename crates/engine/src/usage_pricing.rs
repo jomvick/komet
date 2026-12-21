@@ -321,6 +321,7 @@ mod tests {
                 cached_input_tokens: cached,
                 output_tokens: output,
                 reasoning_tokens: 0,
+                ..UsageTotals::default()
             },
         }
     }

@@ -114,7 +114,10 @@ fn query_pairs(query: Option<&str>) -> HashMap<String, String> {
     query
         .unwrap_or_default()
         .split('&')
-        .filter_map(|pair| pair.split_once('='))
+        .filter_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            (key != "token").then_some((key, value))
+        })
         .map(|(key, value)| (key.to_string(), value.to_string()))
         .collect()
 }
@@ -186,7 +189,13 @@ impl DeviceRelay {
     /// Serve one device-room socket until it closes. `role=host` claims the room; any
     /// other role is a client identified by the `connId` it dialed with — that id is
     /// what `from`/`to` route on.
-    pub async fn serve(self, room: String, socket: WebSocket, query: Option<String>) {
+    pub async fn serve(
+        self,
+        room: String,
+        socket: WebSocket,
+        query: Option<String>,
+        mut revoked: Option<tokio::sync::watch::Receiver<bool>>,
+    ) {
         let query = query_pairs(query.as_deref());
         let is_host = query.get("role").map(String::as_str) == Some("host");
         let conn_id = query
@@ -200,8 +209,12 @@ impl DeviceRelay {
         let writer = tokio::spawn(pump(sender, rx));
 
         let mut inbound = receiver;
-        while let Some(message) = inbound.next().await {
-            match message {
+        loop {
+            tokio::select! {
+                biased;
+                _ = crate::auth::wait_for_revocation(&mut revoked) => break,
+                message = inbound.next() => match message {
+                Some(message) => match message {
                 Ok(Message::Binary(bytes)) => {
                     if !self.route(&room, is_host, &conn_id, &tx, bytes.to_vec()) {
                         break;
@@ -224,6 +237,9 @@ impl DeviceRelay {
                 }
                 Ok(Message::Close(_)) | Err(_) => break,
                 Ok(Message::Pong(_)) => {}
+                },
+                None => break,
+                }
             }
         }
 
@@ -482,6 +498,7 @@ mod tests {
         let query = query_pairs(Some("role=client&connId=c1&token=t"));
         assert_eq!(query.get("role").map(String::as_str), Some("client"));
         assert_eq!(query.get("connId").map(String::as_str), Some("c1"));
+        assert!(!query.contains_key("token"));
         assert!(query_pairs(None).is_empty());
     }
 

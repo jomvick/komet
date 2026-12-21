@@ -274,7 +274,24 @@ fn chat(id: &str, device_id: &str) -> Chat {
         space_id: None,
         last_seen_at: None,
         room_gen: None,
+        parent_chat_id: None,
     }
+}
+
+#[test]
+fn parent_chat_relationship_roundtrips_with_registry_rows() {
+    let mut doc = RegistryDoc::new("dev-a");
+    doc.upsert_chat(&chat("parent", "dev-a")).unwrap();
+    doc.upsert_chat(&chat("child", "dev-a")).unwrap();
+    assert!(doc.set_chat_parent("child", "parent").unwrap());
+    assert_eq!(
+        doc.chat("child")
+            .unwrap()
+            .and_then(|chat| chat.parent_chat_id),
+        Some("parent".into())
+    );
+    assert!(!doc.set_chat_parent("missing", "parent").unwrap());
+    assert!(!doc.set_chat_parent("parent", "parent").unwrap());
 }
 
 fn space(id: &str, device_id: &str, path: &str) -> Space {

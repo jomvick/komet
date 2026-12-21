@@ -39,7 +39,17 @@ pub type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 // `WsError` is tungstenite's own error type, returned as-is to callers.
 #[allow(clippy::result_large_err)]
 pub async fn connect_ws(url: &str) -> Result<WsStream, WsError> {
-    let request = url.into_client_request()?;
+    let (url, token) = move_query_token_to_header(url)?;
+    let mut request = url.into_client_request()?;
+    if let Some(token) = token {
+        let value = format!("Bearer {token}")
+            .parse()
+            .map_err(|error| WsError::Io(io::Error::new(io::ErrorKind::InvalidInput, error)))?;
+        request.headers_mut().insert(
+            tokio_tungstenite::tungstenite::http::header::AUTHORIZATION,
+            value,
+        );
+    }
     let uri = request.uri();
     let host = uri
         .host()
@@ -63,6 +73,32 @@ pub async fn connect_ws(url: &str) -> Result<WsStream, WsError> {
         tokio_tungstenite::client_async_tls_with_config(request, stream, None, None).await?;
     crate::wake::notify_online();
     Ok(ws)
+}
+
+fn move_query_token_to_header(raw_url: &str) -> io::Result<(String, Option<String>)> {
+    let Some((base, query)) = raw_url.split_once('?') else {
+        return Ok((raw_url.to_string(), None));
+    };
+    let mut token = None;
+    let mut remaining = Vec::new();
+    for pair in query.split('&') {
+        if let Some(value) = pair.strip_prefix("token=") {
+            if token.replace(value.to_string()).is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "multiple WebSocket bearer parameters",
+                ));
+            }
+        } else if !pair.is_empty() {
+            remaining.push(pair);
+        }
+    }
+    let url = if remaining.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}?{}", remaining.join("&"))
+    };
+    Ok((url, token))
 }
 
 /// Race TCP connects over an already-ordered address list: one new attempt per
@@ -134,6 +170,21 @@ mod tests {
 
     fn addr(s: &str) -> SocketAddr {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn bearer_is_removed_from_the_websocket_url() {
+        let (url, token) =
+            move_query_token_to_header("wss://edge.example/session/chat?token=secret&device=dev-1")
+                .unwrap();
+        assert_eq!(url, "wss://edge.example/session/chat?device=dev-1");
+        assert_eq!(token.as_deref(), Some("secret"));
+        assert!(!url.contains("secret"));
+    }
+
+    #[test]
+    fn duplicate_bearer_parameters_are_rejected() {
+        assert!(move_query_token_to_header("wss://edge.example/ws?token=one&token=two").is_err());
     }
 
     #[test]

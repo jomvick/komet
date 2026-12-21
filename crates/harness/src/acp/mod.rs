@@ -1300,6 +1300,13 @@ impl AcpHarness {
         harness
     }
 
+    /// Probe an unsaved custom agent before it is added to Komet's manifest.
+    pub async fn check_custom_agent(
+        agent: &komet_proto::CustomAcpAgent,
+    ) -> Result<Vec<Model>, HarnessError> {
+        Self::from_custom_agent(agent).models().await
+    }
+
     fn from_custom_agent(agent: &komet_proto::CustomAcpAgent) -> Self {
         let mut harness = Self::custom_agents();
         harness.custom_agents_path = None;
@@ -6876,6 +6883,19 @@ mod tests {
         assert!(models[0].options.iter().any(|o| o.id == "serviceTier"));
         // …unknown ids get none.
         assert!(models[1].options.is_empty());
+    }
+
+    #[test]
+    fn static_catalog_does_not_create_models_without_wire_advertisement() {
+        let response = json!({
+            "sessionId": "s-1",
+            "configOptions": [],
+        });
+        let models = models_from_session(&response, &crate::codex::catalog::static_models());
+        assert!(
+            models.is_empty(),
+            "catalog metadata must not be presented as models the agent advertises"
+        );
     }
 
     #[test]

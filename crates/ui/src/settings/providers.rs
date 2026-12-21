@@ -42,6 +42,23 @@ const MAX_POLL_FAILURES: u32 = 6;
 /// How long the post-`Done` wait for the saved account may run before the
 /// dialog offers an explicit retry instead of polling forever (issue #77).
 const POST_DONE_WAIT: Duration = Duration::from_secs(60);
+const CUSTOM_ACP_PRESETS: [(&str, &str, &str, &[&str]); 3] = [
+    ("goose", "Goose", "goose", &["acp"]),
+    ("qwen", "Qwen Code", "qwen", &["--acp"]),
+    ("omp", "Oh My Pi", "omp", &["acp"]),
+];
+
+fn suggested_custom_agent_id(name: &str) -> String {
+    let mut slug = String::new();
+    for character in name.to_ascii_lowercase().chars() {
+        if character.is_ascii_alphanumeric() {
+            slug.push(character);
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    slug.trim_matches('-').chars().take(64).collect()
+}
 
 /// Agents whose CLI login or provider credentials are required before runs.
 /// The first four have native account management; the rest authenticate in
@@ -585,6 +602,14 @@ pub struct ProvidersPage {
     custom_command_input: Entity<ComposerInput>,
     custom_args_input: Entity<ComposerInput>,
     custom_env_input: Entity<ComposerInput>,
+    custom_agents_loading: bool,
+    custom_agents_error: Option<SharedString>,
+    custom_agent_form_error: Option<SharedString>,
+    custom_agent_feedback: Option<(bool, SharedString)>,
+    custom_agent_saving: bool,
+    custom_agent_checking: bool,
+    editing_custom_agent_id: Option<String>,
+    confirm_remove_custom_agent: Option<String>,
     harnesses_task: Option<Task<()>>,
     accounts_task: Option<Task<()>>,
     load_generation: u64,
@@ -681,6 +706,14 @@ impl ProvidersPage {
             custom_command_input,
             custom_args_input,
             custom_env_input,
+            custom_agents_loading: false,
+            custom_agents_error: None,
+            custom_agent_form_error: None,
+            custom_agent_feedback: None,
+            custom_agent_saving: false,
+            custom_agent_checking: false,
+            editing_custom_agent_id: None,
+            confirm_remove_custom_agent: None,
             harnesses_task: None,
             accounts_task: None,
             load_generation: 0,
@@ -730,33 +763,107 @@ impl ProvidersPage {
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             return;
         };
+        self.custom_agents_loading = true;
+        self.custom_agents_error = None;
         let params = self.with_target(serde_json::json!({}), cx);
         cx.spawn(async move |this, cx| {
-            if let Ok(value) = engine
+            let result = engine
                 .client()
                 .call(methods::LIST_CUSTOM_ACP_AGENTS, params)
-                .await
-                && let Ok(agents) =
-                    serde_json::from_value::<Vec<komet_engine::custom_acp::CustomAcpAgent>>(value)
-            {
-                this.update(cx, |page, cx| {
-                    page.custom_agents = agents;
-                    cx.notify();
-                })
-                .ok();
-            }
+                .await;
+            this.update(cx, |page, cx| {
+                page.custom_agents_loading = false;
+                match result {
+                    Ok(value) => match serde_json::from_value(value) {
+                        Ok(agents) => {
+                            page.custom_agents = agents;
+                            page.custom_agents_error = None;
+                        }
+                        Err(error) => {
+                            page.custom_agents_error =
+                                Some(format!("Could not read custom ACP agents: {error}").into());
+                        }
+                    },
+                    Err(error) => {
+                        page.custom_agents_error =
+                            Some(format!("Could not load custom ACP agents: {error}").into())
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
         })
         .detach();
     }
 
-    fn save_custom_agent(&mut self, cx: &mut Context<Self>) {
-        let agent = komet_engine::custom_acp::CustomAcpAgent {
-            id: self
-                .custom_id_input
+    fn set_custom_agent_form(
+        &mut self,
+        agent: Option<&komet_engine::custom_acp::CustomAcpAgent>,
+        cx: &mut Context<Self>,
+    ) {
+        let id = agent.map(|agent| agent.id.as_str()).unwrap_or_default();
+        let name = agent.map(|agent| agent.name.as_str()).unwrap_or_default();
+        let command = agent
+            .map(|agent| agent.command.as_str())
+            .unwrap_or_default();
+        let args = agent.map(|agent| agent.args.join("\n")).unwrap_or_default();
+        let env_names = agent
+            .map(|agent| agent.env_names.join("\n"))
+            .unwrap_or_default();
+        self.custom_id_input
+            .update(cx, |input, cx| input.set_text(id, cx));
+        self.custom_name_input
+            .update(cx, |input, cx| input.set_text(name, cx));
+        self.custom_command_input
+            .update(cx, |input, cx| input.set_text(command, cx));
+        self.custom_args_input
+            .update(cx, |input, cx| input.set_text(args, cx));
+        self.custom_env_input
+            .update(cx, |input, cx| input.set_text(env_names, cx));
+        self.editing_custom_agent_id = agent.map(|agent| agent.id.clone());
+        self.adding_custom_agent = true;
+        self.custom_agent_form_error = None;
+        self.custom_agent_feedback = None;
+    }
+
+    fn apply_custom_agent_preset(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some((id, name, command, args)) = CUSTOM_ACP_PRESETS.get(index) else {
+            return;
+        };
+        self.custom_id_input
+            .update(cx, |input, cx| input.set_text(*id, cx));
+        self.custom_name_input
+            .update(cx, |input, cx| input.set_text(*name, cx));
+        self.custom_command_input
+            .update(cx, |input, cx| input.set_text(*command, cx));
+        self.custom_args_input
+            .update(cx, |input, cx| input.set_text(args.join("\n"), cx));
+        self.custom_env_input
+            .update(cx, |input, cx| input.set_text("", cx));
+        self.custom_agent_form_error = None;
+        self.custom_agent_feedback = None;
+        cx.notify();
+    }
+
+    fn custom_agent_form_value(
+        &self,
+        cx: &Context<Self>,
+    ) -> komet_engine::custom_acp::CustomAcpAgent {
+        let id = self.editing_custom_agent_id.clone().unwrap_or_else(|| {
+            self.custom_id_input
                 .read(cx)
                 .text()
                 .trim()
-                .to_ascii_lowercase(),
+                .to_ascii_lowercase()
+        });
+        let enabled = self
+            .custom_agents
+            .iter()
+            .find(|agent| agent.id == id)
+            .map(|agent| agent.enabled)
+            .unwrap_or(true);
+        komet_engine::custom_acp::CustomAcpAgent {
+            id,
             name: self.custom_name_input.read(cx).text().trim().to_owned(),
             command: self.custom_command_input.read(cx).text().trim().to_owned(),
             args: self
@@ -777,30 +884,139 @@ impl ProvidersPage {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
                 .collect(),
-            enabled: true,
-        };
+            enabled,
+        }
+    }
+
+    fn save_custom_agent(&mut self, cx: &mut Context<Self>) {
+        let mut agent = self.custom_agent_form_value(cx);
+        if agent.id.is_empty() {
+            agent.id = suggested_custom_agent_id(&agent.name);
+            self.custom_id_input
+                .update(cx, |input, cx| input.set_text(agent.id.clone(), cx));
+        }
+        if agent.name.trim().is_empty() || agent.command.trim().is_empty() {
+            self.custom_agent_form_error =
+                Some("Add a display name and command before saving.".into());
+            cx.notify();
+            return;
+        }
+        if agent.id.is_empty() {
+            self.custom_agent_form_error =
+                Some("Could not generate an agent ID; enter one using lowercase letters, digits, or hyphens.".into());
+            cx.notify();
+            return;
+        }
         let Some(engine) = self.state.read(cx).engine().cloned() else {
-            self.error = Some("Engine not connected".into());
+            self.custom_agent_form_error = Some("Engine not connected".into());
             cx.notify();
             return;
         };
-        let params = self.with_target(serde_json::to_value(agent).unwrap_or_default(), cx);
+        let value = match serde_json::to_value(agent) {
+            Ok(value) => value,
+            Err(error) => {
+                self.custom_agent_form_error = Some(error.to_string().into());
+                cx.notify();
+                return;
+            }
+        };
+        let params = self.with_target(value, cx);
+        self.custom_agent_saving = true;
+        self.custom_agent_form_error = None;
         cx.spawn(async move |this, cx| {
             let result = engine
                 .client()
                 .call(methods::SAVE_CUSTOM_ACP_AGENT, params)
                 .await;
             this.update(cx, |page, cx| {
+                page.custom_agent_saving = false;
                 match result {
                     Ok(value) => match serde_json::from_value(value) {
                         Ok(agents) => {
                             page.custom_agents = agents;
                             page.adding_custom_agent = false;
-                            page.error = None;
+                            page.editing_custom_agent_id = None;
+                            page.custom_agent_feedback = Some((
+                                true,
+                                "Agent saved. Select one of its models in the model picker.".into(),
+                            ));
+                            page.custom_agent_form_error = None;
                         }
-                        Err(err) => page.error = Some(err.to_string().into()),
+                        Err(err) => page.custom_agent_form_error = Some(err.to_string().into()),
                     },
-                    Err(err) => page.error = Some(err.to_string().into()),
+                    Err(err) => page.custom_agent_form_error = Some(err.to_string().into()),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn check_custom_agent(&mut self, cx: &mut Context<Self>) {
+        let agent = self.custom_agent_form_value(cx);
+        if agent.command.trim().is_empty() {
+            self.custom_agent_form_error = Some("Add a command before checking the agent.".into());
+            cx.notify();
+            return;
+        }
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            self.custom_agent_form_error = Some("Engine not connected".into());
+            cx.notify();
+            return;
+        };
+        let value = match serde_json::to_value(agent) {
+            Ok(value) => value,
+            Err(error) => {
+                self.custom_agent_form_error = Some(error.to_string().into());
+                cx.notify();
+                return;
+            }
+        };
+        let params = self.with_target(value, cx);
+        self.custom_agent_checking = true;
+        self.custom_agent_form_error = None;
+        self.custom_agent_feedback = None;
+        cx.spawn(async move |this, cx| {
+            let result = engine
+                .client()
+                .call(methods::CHECK_CUSTOM_ACP_AGENT, params)
+                .await;
+            this.update(cx, |page, cx| {
+                page.custom_agent_checking = false;
+                match result {
+                    Ok(value) => match serde_json::from_value::<Vec<komet_proto::Model>>(value) {
+                        Ok(models) if models.is_empty() => {
+                            page.custom_agent_feedback = Some((
+                                false,
+                                "The agent replied but advertised no models. Check its login and ACP setup.".into(),
+                            ));
+                        }
+                        Ok(models) => {
+                            let mut labels: Vec<_> =
+                                models.iter().take(4).map(|model| model.label.as_str()).collect();
+                            if models.len() > labels.len() {
+                                labels.push("…");
+                            }
+                            page.custom_agent_feedback = Some((
+                                true,
+                                format!(
+                                    "Connection successful: {} model(s) — {}",
+                                    models.len(),
+                                    labels.join(", ")
+                                )
+                                .into(),
+                            ));
+                        }
+                        Err(error) => {
+                            page.custom_agent_form_error =
+                                Some(format!("Could not read the agent check result: {error}").into());
+                        }
+                    },
+                    Err(error) => {
+                        page.custom_agent_feedback =
+                            Some((false, format!("Agent check failed: {error}").into()));
+                    }
                 }
                 cx.notify();
             })
@@ -811,22 +1027,46 @@ impl ProvidersPage {
 
     fn remove_custom_agent(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(engine) = self.state.read(cx).engine().cloned() else {
+            self.custom_agents_error = Some("Engine not connected".into());
+            self.confirm_remove_custom_agent = None;
+            cx.notify();
             return;
         };
-        let params = self.with_target(serde_json::json!({ "id": id }), cx);
+        let id = id.to_owned();
+        let params = self.with_target(serde_json::json!({ "id": id.clone() }), cx);
+        self.custom_agent_saving = true;
         cx.spawn(async move |this, cx| {
             let result = engine
                 .client()
                 .call(methods::REMOVE_CUSTOM_ACP_AGENT, params)
                 .await;
             this.update(cx, |page, cx| {
+                page.custom_agent_saving = false;
                 match result {
-                    Ok(value) => match serde_json::from_value(value) {
-                        Ok(agents) => page.custom_agents = agents,
-                        Err(err) => page.error = Some(err.to_string().into()),
+                    Ok(value) => match serde_json::from_value::<
+                        Vec<komet_engine::custom_acp::CustomAcpAgent>,
+                    >(value)
+                    {
+                        Ok(agents) => {
+                            page.custom_agents = agents;
+                            page.custom_agent_feedback =
+                                Some((true, "Agent removed from this device.".into()));
+                            if page.editing_custom_agent_id.as_deref() == Some(id.as_str()) {
+                                page.adding_custom_agent = false;
+                                page.editing_custom_agent_id = None;
+                            }
+                        }
+                        Err(err) => {
+                            page.custom_agents_error =
+                                Some(format!("Could not read removed agents: {err}").into())
+                        }
                     },
-                    Err(err) => page.error = Some(err.to_string().into()),
+                    Err(err) => {
+                        page.custom_agents_error =
+                            Some(format!("Could not remove custom ACP agent: {err}").into())
+                    }
                 }
+                page.confirm_remove_custom_agent = None;
                 cx.notify();
             })
             .ok();
@@ -877,6 +1117,7 @@ impl ProvidersPage {
         self.card_status_tasks.clear();
         self.load_harnesses(cx);
         self.load_accounts(cx);
+        self.load_custom_agents(cx);
     }
 
     /// Params with the `targetDeviceId` passthrough merged in. Resolved per
@@ -3069,43 +3310,414 @@ impl Render for ProvidersPage {
         let toolbar = self.render_toolbar(&theme, cx);
         let custom_agent_section = div()
             .mt(px(24.0))
-            .flex().flex_col().gap(px(8.0))
-            .child(div().mb(px(4.0)).text_size(px(14.5)).font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(theme.text).child(SharedString::from("Custom ACP agents")))
-            .child(div().text_size(px(12.0)).text_color(theme.text_muted)
-                .child(SharedString::from("Add any local agent that speaks the Agent Client Protocol. Commands run directly without a shell.")))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(14.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.text)
+                            .child("Custom ACP agents"),
+                    )
+                    .when(!self.adding_custom_agent, |el| {
+                        el.child(
+                            div()
+                                .id("custom-agent-add")
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(theme.border)
+                                .cursor_pointer()
+                                .text_color(theme.text)
+                                .child("+ Add an agent")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_custom_agent_form(None, cx);
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme.text_muted)
+                    .child("Add any local agent that speaks ACP. Komet saves its command and starts it directly, without a shell."),
+            )
+            .when_some(self.custom_agents_error.clone(), |el, message| {
+                el.child(widgets::error_strip(&theme, message))
+            })
+            .when(self.custom_agents_loading && self.custom_agents.is_empty(), |el| {
+                el.child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(theme.text_muted)
+                        .child("Loading custom agents…"),
+                )
+            })
+            .when(
+                !self.custom_agents_loading && self.custom_agents.is_empty() && self.custom_agents_error.is_none(),
+                |el| {
+                    el.child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_muted)
+                            .child("No custom agents yet. Add one to use any local ACP-compatible agent."),
+                    )
+                },
+            )
             .children(self.custom_agents.iter().map(|agent| {
                 let id = agent.id.clone();
-                div().flex().items_center().gap(px(8.0)).px(px(10.0)).py(px(8.0))
-                    .rounded(px(8.0)).border_1().border_color(theme.border)
-                    .child(div().flex_1().child(format!("{} · {}", agent.name, agent.command)))
-                    .child(div().id(SharedString::from(format!("custom-agent-remove-{}", agent.id)))
-                        .px(px(8.0)).py(px(4.0)).rounded(px(5.0)).cursor_pointer()
-                        .text_color(theme.text_muted).child(SharedString::from("Remove"))
-                        .on_click(cx.listener(move |this, _, _, cx| this.remove_custom_agent(&id, cx))))
+                let remove_id = id.clone();
+                let editable_agent = agent.clone();
+                let confirming = self.confirm_remove_custom_agent.as_deref() == Some(&agent.id);
+                let busy = self.custom_agent_saving || self.custom_agent_checking;
+                let command = std::iter::once(agent.command.as_str())
+                    .chain(agent.args.iter().map(String::as_str))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(theme.border)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .text_color(theme.text)
+                                            .child(agent.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(2.0))
+                                            .rounded(px(8.0))
+                                            .text_size(px(10.5))
+                                            .text_color(if agent.enabled {
+                                                theme.accent
+                                            } else {
+                                                theme.text_muted
+                                            })
+                                            .child(if agent.enabled { "Added" } else { "Disabled" }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_muted)
+                                    .child(command),
+                            ),
+                    )
+                    .child(if confirming {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("custom-agent-remove-confirm-{id}")))
+                                    .px(px(7.0))
+                                    .py(px(4.0))
+                                    .rounded(px(5.0))
+                                    .cursor_pointer()
+                                    .text_color(theme.warning)
+                                    .child("Confirm")
+                                    .when(!busy, |el| {
+                                        el.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.remove_custom_agent(&remove_id, cx);
+                                        }))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("custom-agent-remove-cancel-{id}")))
+                                    .px(px(7.0))
+                                    .py(px(4.0))
+                                    .rounded(px(5.0))
+                                    .cursor_pointer()
+                                    .text_color(theme.text_muted)
+                                    .child("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirm_remove_custom_agent = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .into_any_element()
+                    } else {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("custom-agent-edit-{}", agent.id)))
+                                    .px(px(7.0))
+                                    .py(px(4.0))
+                                    .rounded(px(5.0))
+                                    .cursor_pointer()
+                                    .text_color(theme.text_muted)
+                                    .when(busy, |el| el.opacity(0.5).cursor_default())
+                                    .child("Edit")
+                                    .when(!busy, |el| {
+                                        el.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.set_custom_agent_form(Some(&editable_agent), cx);
+                                            cx.notify();
+                                        }))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("custom-agent-remove-{}", agent.id)))
+                                    .px(px(7.0))
+                                    .py(px(4.0))
+                                    .rounded(px(5.0))
+                                    .cursor_pointer()
+                                    .text_color(theme.text_muted)
+                                    .when(busy, |el| el.opacity(0.5).cursor_default())
+                                    .child("Remove")
+                                    .when(!busy, |el| {
+                                        el.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.confirm_remove_custom_agent = Some(id.clone());
+                                            cx.notify();
+                                        }))
+                                    }),
+                            )
+                            .into_any_element()
+                    })
             }))
-            .when(self.adding_custom_agent, |el| {
-                el.child(crate::popover::dialog_field(self.custom_id_input.clone().into_any_element()))
-                    .child(crate::popover::dialog_field(self.custom_name_input.clone().into_any_element()))
-                    .child(crate::popover::dialog_field(self.custom_command_input.clone().into_any_element()))
-                    .child(crate::popover::dialog_field(self.custom_args_input.clone().into_any_element()))
-                    .child(crate::popover::dialog_field(self.custom_env_input.clone().into_any_element()))
-                    .child(div().text_size(px(11.0)).text_color(theme.text_muted)
-                        .child(SharedString::from("Environment names are inherited from Komet's process environment; secret values are not stored here.")))
-                    .child(div().flex().gap(px(8.0)).mt(px(6.0))
-                        .child(div().id("custom-agent-save").px(px(12.0)).py(px(7.0)).rounded(px(6.0))
-                            .bg(theme.accent_strong).text_color(theme.on_accent).cursor_pointer()
-                            .child(SharedString::from("Save agent"))
-                            .on_click(cx.listener(|this, _, _, cx| this.save_custom_agent(cx))))
-                        .child(div().id("custom-agent-cancel").px(px(12.0)).py(px(7.0)).rounded(px(6.0))
-                            .cursor_pointer().text_color(theme.text_muted).child(SharedString::from("Cancel"))
-                            .on_click(cx.listener(|this, _, _, cx| { this.adding_custom_agent = false; cx.notify(); }))))
+            .when_some(self.custom_agent_feedback.clone(), |el, (success, message)| {
+                el.child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(if success { theme.accent } else { theme.warning })
+                        .child(message),
+                )
             })
-            .when(!self.adding_custom_agent, |el| {
-                el.child(div().id("custom-agent-add").self_start().px(px(12.0)).py(px(7.0)).rounded(px(6.0))
-                    .border_1().border_color(theme.border).cursor_pointer().text_color(theme.text)
-                    .child(SharedString::from("Add agent manually"))
-                    .on_click(cx.listener(|this, _, _, cx| { this.adding_custom_agent = true; cx.notify(); })))
+            .when(self.adding_custom_agent, |el| {
+                let editing = self.editing_custom_agent_id.is_some();
+                let saving_or_checking = self.custom_agent_saving || self.custom_agent_checking;
+                el.child(
+                    div()
+                        .mt(px(4.0))
+                        .p(px(12.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.text)
+                                .child(if editing { "Edit agent" } else { "Add a custom agent" }),
+                        )
+                        .when(!editing, |form| {
+                            form.child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_muted)
+                                            .child("Start from a preset:"),
+                                    )
+                                    .children(CUSTOM_ACP_PRESETS.iter().enumerate().map(
+                                        |(index, (_, name, _, _))| {
+                                            div()
+                                                .id(("custom-agent-preset", index))
+                                                .px(px(8.0))
+                                                .py(px(4.0))
+                                                .rounded(px(5.0))
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .cursor_pointer()
+                                                .text_size(px(11.5))
+                                                .text_color(theme.text)
+                                                .child(*name)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.apply_custom_agent_preset(index, cx);
+                                                }))
+                                        },
+                                    )),
+                            )
+                        })
+                        .child(crate::popover::dialog_field(
+                            self.custom_name_input.clone().into_any_element(),
+                        ))
+                        .when(editing, |form| {
+                            form.child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_muted)
+                                    .child(format!(
+                                        "Agent ID: {}",
+                                        self.editing_custom_agent_id.as_deref().unwrap_or_default()
+                                    )),
+                            )
+                        })
+                        .when(!editing, |form| {
+                            form.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(crate::popover::dialog_field(
+                                                self.custom_id_input.clone().into_any_element(),
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("custom-agent-suggest-id")
+                                            .px(px(8.0))
+                                            .py(px(5.0))
+                                            .rounded(px(5.0))
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .cursor_pointer()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_muted)
+                                            .child("Suggest ID")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let id = suggested_custom_agent_id(
+                                                    this.custom_name_input.read(cx).text(),
+                                                );
+                                                this.custom_id_input.update(cx, |input, cx| {
+                                                    input.set_text(id, cx);
+                                                });
+                                            })),
+                                    ),
+                            )
+                        })
+                        .child(crate::popover::dialog_field(
+                            self.custom_command_input.clone().into_any_element(),
+                        ))
+                        .child(crate::popover::dialog_field(
+                            self.custom_args_input.clone().into_any_element(),
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_muted)
+                                .child("Enter one argument per line. Presets cover Goose, Qwen Code, and Oh My Pi."),
+                        )
+                        .child(crate::popover::dialog_field(
+                            self.custom_env_input.clone().into_any_element(),
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_muted)
+                                .child("One environment variable name per line. Values come from Komet's environment and are never saved here."),
+                        )
+                        .when_some(self.custom_agent_form_error.clone(), |form, message| {
+                            form.child(widgets::error_strip(&theme, message))
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .mt(px(4.0))
+                                .child(
+                                    div()
+                                        .id("custom-agent-check")
+                                        .px(px(10.0))
+                                        .py(px(6.0))
+                                        .rounded(px(6.0))
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .cursor_pointer()
+                                        .text_color(theme.text)
+                                        .when(saving_or_checking, |el| {
+                                            el.opacity(0.5).cursor_default()
+                                        })
+                                        .child(if self.custom_agent_checking {
+                                            "Checking…"
+                                        } else {
+                                            "Check agent"
+                                        })
+                                        .when(!saving_or_checking, |el| {
+                                            el.on_click(cx.listener(|this, _, _, cx| {
+                                                this.check_custom_agent(cx);
+                                            }))
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id("custom-agent-save")
+                                        .px(px(12.0))
+                                        .py(px(6.0))
+                                        .rounded(px(6.0))
+                                        .bg(theme.accent_strong)
+                                        .text_color(theme.on_accent)
+                                        .cursor_pointer()
+                                        .when(saving_or_checking, |el| {
+                                            el.opacity(0.5).cursor_default()
+                                        })
+                                        .child(if self.custom_agent_saving {
+                                            "Saving…"
+                                        } else if editing {
+                                            "Save changes"
+                                        } else {
+                                            "Add agent"
+                                        })
+                                        .when(!saving_or_checking, |el| {
+                                            el.on_click(cx.listener(|this, _, _, cx| {
+                                                this.save_custom_agent(cx);
+                                            }))
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id("custom-agent-cancel")
+                                        .px(px(8.0))
+                                        .py(px(6.0))
+                                        .rounded(px(6.0))
+                                        .cursor_pointer()
+                                        .text_color(theme.text_muted)
+                                        .child("Cancel")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.adding_custom_agent = false;
+                                            this.editing_custom_agent_id = None;
+                                            this.custom_agent_form_error = None;
+                                            this.custom_agent_feedback = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
             });
 
         // Cards paint from the static agent table first and reconcile with the
@@ -3310,6 +3922,32 @@ impl Render for ProvidersPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_agent_id_suggestions_are_normalized_and_bounded() {
+        assert_eq!(suggested_custom_agent_id("Goose"), "goose");
+        assert_eq!(suggested_custom_agent_id("Qwen Code"), "qwen-code");
+        assert_eq!(suggested_custom_agent_id("Oh My Pi"), "oh-my-pi");
+        assert_eq!(suggested_custom_agent_id("  !!!  "), "");
+        assert_eq!(suggested_custom_agent_id(&"a".repeat(80)).len(), 64);
+    }
+
+    #[test]
+    fn custom_agent_presets_use_the_expected_acp_commands() {
+        assert_eq!(CUSTOM_ACP_PRESETS.len(), 3);
+        assert_eq!(
+            CUSTOM_ACP_PRESETS[0],
+            ("goose", "Goose", "goose", &["acp"][..])
+        );
+        assert_eq!(
+            CUSTOM_ACP_PRESETS[1],
+            ("qwen", "Qwen Code", "qwen", &["--acp"][..])
+        );
+        assert_eq!(
+            CUSTOM_ACP_PRESETS[2],
+            ("omp", "Oh My Pi", "omp", &["acp"][..])
+        );
+    }
 
     fn usage_window(
         label: &str,

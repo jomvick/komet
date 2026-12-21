@@ -49,6 +49,7 @@ pub mod methods {
     pub const LIST_CUSTOM_ACP_AGENTS: &str = "ListCustomAcpAgents";
     pub const SAVE_CUSTOM_ACP_AGENT: &str = "SaveCustomAcpAgent";
     pub const REMOVE_CUSTOM_ACP_AGENT: &str = "RemoveCustomAcpAgent";
+    pub const CHECK_CUSTOM_ACP_AGENT: &str = "CheckCustomAcpAgent";
     /// Agent-native extension inventory (skills / MCP servers / plugins found
     /// in each agent's own config files, read-only) merged with the komet
     /// overlay's effective enabled state per agent. No params; IPC-only.
@@ -168,6 +169,12 @@ pub mod methods {
     /// Titlebar GitHub control data for a checkout (`Option<GitHubStatus>`):
     /// repo URL, branch, the branch's PR + checks, recent commits, diff stats.
     pub const GET_GITHUB_STATUS: &str = "GetGitHubStatus";
+    /// Read staged and unstaged paths for the Source Control composer.
+    pub const GET_GIT_WORKING_TREE: &str = "GetGitWorkingTree";
+    /// Stage/unstage explicit relative paths and commit the confirmed index.
+    pub const GIT_STAGE_PATHS: &str = "GitStagePaths";
+    pub const GIT_UNSTAGE_PATHS: &str = "GitUnstagePaths";
+    pub const GIT_COMMIT: &str = "GitCommit";
     pub const OPEN_PROJECT: &str = "OpenProject";
     pub const LIST_GIT_HISTORY: &str = "ListGitHistory";
     /// Update remote-tracking refs without changing HEAD, the index, or files.

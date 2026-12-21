@@ -788,6 +788,7 @@ impl WorkspaceHost {
                 harness_session_cwd: None,
                 space_id: space.as_ref().map(|s| s.id.clone()),
                 last_seen_at: None,
+                parent_chat_id: None,
             })
         })?;
         Ok(())
@@ -1004,6 +1005,14 @@ impl WorkspaceHost {
     /// HEAD-watcher reconciliation: the branch checked out at the chat's cwd.
     pub fn set_chat_branch(&self, chat_id: &str, branch: &str) -> Result<bool, EngineError> {
         Ok(self.mutate(|doc| doc.set_chat_branch(chat_id, branch))?)
+    }
+
+    pub fn set_chat_parent(
+        &self,
+        chat_id: &str,
+        parent_chat_id: &str,
+    ) -> Result<bool, EngineError> {
+        Ok(self.mutate(|doc| doc.set_chat_parent(chat_id, parent_chat_id))?)
     }
 
     /// Retarget a chat onto another folder (mid-session switch to an existing

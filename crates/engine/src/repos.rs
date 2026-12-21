@@ -20,9 +20,10 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use komet_proto::{
-    FileSearchMatch, FolderEntry, FolderListing, GitCheckoutState, GitHistoryCommit,
-    GitHistoryPage, GitHistoryRef, GitHistoryRefKind, GitHubChecks, GitHubPullRequest,
-    GitHubStatus, Repo, RepoRef, Worktree,
+    FileSearchMatch, FolderEntry, FolderListing, GitCheckoutState, GitCommitResult, GitFileChange,
+    GitHistoryCommit, GitHistoryPage, GitHistoryRef, GitHistoryRefKind, GitHubCheck, GitHubChecks,
+    GitHubPullRequest, GitHubReviewComment, GitHubStatus, GitWorkingTreeStatus, Repo, RepoRef,
+    Worktree,
 };
 
 use crate::EngineError;
@@ -40,6 +41,8 @@ const FILE_SEARCH_MAX_RESULTS: usize = 8;
 /// A dead network mount must not leave the composer search spinning forever.
 const FILE_SEARCH_TIMEOUT: Duration = Duration::from_secs(6);
 const GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+const GIT_PATHS_MAX: usize = 500;
+const GIT_OUTPUT_MAX_CHARS: usize = 32_000;
 const GIT_WORKTREE_TIMEOUT: Duration = Duration::from_secs(120);
 const GIT_NETWORK_TIMEOUT: Duration = Duration::from_secs(600);
 pub const GIT_HISTORY_DEFAULT_LIMIT: usize = 100;
@@ -280,6 +283,80 @@ impl Repos {
             }));
         }
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
+
+    async fn git_raw(
+        &self,
+        args: &[&str],
+        cwd: Option<&Path>,
+    ) -> Result<std::process::Output, EngineError> {
+        let mut cmd = tokio::process::Command::new("git");
+        cmd.no_console();
+        cmd.env("LC_ALL", "C").env("LANG", "C").args(args);
+        if let Some(cwd) = cwd {
+            cmd.current_dir(cwd);
+        }
+        cmd.stdin(std::process::Stdio::null()).kill_on_drop(true);
+        let operation = args.first().copied().unwrap_or("unknown");
+        let output = match tokio::time::timeout(GIT_COMMAND_TIMEOUT, cmd.output()).await {
+            Ok(Ok(output)) => output,
+            Ok(Err(error)) => {
+                return Err(EngineError::Other(format!("git spawn failed: {error}")));
+            }
+            Err(_) => {
+                return Err(EngineError::Other(format!(
+                    "git {operation} timed out after {} seconds",
+                    GIT_COMMAND_TIMEOUT.as_secs()
+                )));
+            }
+        };
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(EngineError::Other(if stderr.trim().is_empty() {
+                format!("git {operation} failed ({})", output.status)
+            } else {
+                format!("git: {}", stderr.trim())
+            }));
+        }
+        Ok(output)
+    }
+
+    async fn git_with_stdin(
+        &self,
+        args: &[&str],
+        cwd: &Path,
+        input: &[u8],
+    ) -> Result<std::process::Output, EngineError> {
+        use tokio::io::AsyncWriteExt;
+
+        let mut cmd = tokio::process::Command::new("git");
+        cmd.no_console()
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
+            .args(args)
+            .current_dir(cwd)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = cmd
+            .spawn()
+            .map_err(|error| EngineError::Other(format!("git spawn failed: {error}")))?;
+        let mut stdin = child.stdin.take().ok_or_else(|| {
+            EngineError::Other("git commit could not open its message input".into())
+        })?;
+        stdin.write_all(input).await.map_err(|error| {
+            EngineError::Other(format!("git commit message input failed: {error}"))
+        })?;
+        drop(stdin);
+        match tokio::time::timeout(GIT_COMMAND_TIMEOUT, child.wait_with_output()).await {
+            Ok(Ok(output)) => Ok(output),
+            Ok(Err(error)) => Err(EngineError::Other(format!("git commit failed: {error}"))),
+            Err(_) => Err(EngineError::Other(format!(
+                "git commit timed out after {} seconds",
+                GIT_COMMAND_TIMEOUT.as_secs()
+            ))),
+        }
     }
 
     async fn remote_branches_matching(
@@ -644,6 +721,148 @@ impl Repos {
         }
     }
 
+    /// Read the staged and unstaged file list and a stable snapshot of the
+    /// index. The snapshot lets the later confirmation reject an index changed
+    /// while the user was reviewing the commit.
+    pub async fn git_working_tree_status(
+        &self,
+        cwd: &Path,
+    ) -> Result<GitWorkingTreeStatus, EngineError> {
+        self.git(&["rev-parse", "--is-inside-work-tree"], Some(cwd))
+            .await?;
+        let branch = self
+            .git(&["branch", "--show-current"], Some(cwd))
+            .await
+            .unwrap_or_default();
+        let output = self
+            .git_raw(
+                &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+                Some(cwd),
+            )
+            .await?;
+        let files = parse_porcelain_status(&output.stdout)?;
+        let index_tree = self.git(&["write-tree"], Some(cwd)).await.ok();
+        Ok(GitWorkingTreeStatus {
+            branch: if branch.is_empty() {
+                "HEAD".into()
+            } else {
+                branch
+            },
+            files,
+            index_tree,
+        })
+    }
+
+    pub async fn stage_paths(&self, cwd: &Path, paths: &[&str]) -> Result<(), EngineError> {
+        let paths = self.validate_changed_paths(cwd, paths).await?;
+        let mut args = vec!["--literal-pathspecs", "add", "--"];
+        args.extend(paths.iter().map(String::as_str));
+        self.git(&args, Some(cwd)).await.map(|_| ())
+    }
+
+    pub async fn unstage_paths(&self, cwd: &Path, paths: &[&str]) -> Result<(), EngineError> {
+        let paths = self.validate_changed_paths(cwd, paths).await?;
+        let mut args = vec!["--literal-pathspecs", "restore", "--staged", "--"];
+        args.extend(paths.iter().map(String::as_str));
+        self.git(&args, Some(cwd)).await.map(|_| ())
+    }
+
+    async fn validate_changed_paths(
+        &self,
+        cwd: &Path,
+        paths: &[&str],
+    ) -> Result<Vec<String>, EngineError> {
+        let paths = validate_relative_git_paths(paths)?;
+        let status = self.git_working_tree_status(cwd).await?;
+        let known: HashSet<&str> = status
+            .files
+            .iter()
+            .flat_map(|file| [Some(file.path.as_str()), file.old_path.as_deref()])
+            .flatten()
+            .collect();
+        if let Some(path) = paths.iter().find(|path| !known.contains(path.as_str())) {
+            return Err(EngineError::Other(format!(
+                "Git path is not a changed file in this checkout: {path}"
+            )));
+        }
+        Ok(paths)
+    }
+
+    /// Commit only after checking that the staged paths and index still match
+    /// the snapshot the user reviewed. The message is sent over stdin so it is
+    /// not exposed in process arguments; hook output is returned verbatim.
+    pub async fn commit_staged(
+        &self,
+        cwd: &Path,
+        message: &str,
+        expected_paths: &[&str],
+        expected_index_tree: &str,
+    ) -> Result<GitCommitResult, EngineError> {
+        let message = message.trim();
+        if message.is_empty() {
+            return Err(EngineError::Other(
+                "Commit message must not be empty".into(),
+            ));
+        }
+        let expected_paths = validate_relative_git_paths(expected_paths)?;
+        if expected_paths.is_empty() {
+            return Err(EngineError::Other(
+                "Stage at least one file before committing".into(),
+            ));
+        }
+        let status = self.git_working_tree_status(cwd).await?;
+        let mut staged_paths: Vec<String> = status
+            .files
+            .iter()
+            .filter(|file| file.staged)
+            .map(|file| file.path.clone())
+            .collect();
+        staged_paths.sort();
+        let mut expected = expected_paths;
+        expected.sort();
+        if staged_paths != expected {
+            return Err(EngineError::Other(
+                "The staged files changed while the commit was being reviewed. Refresh Source Control and confirm again.".into(),
+            ));
+        }
+        let Some(index_tree) = status.index_tree else {
+            return Err(EngineError::Other(
+                "The staged index cannot be committed, likely because it contains unresolved conflicts.".into(),
+            ));
+        };
+        if index_tree != expected_index_tree {
+            return Err(EngineError::Other(
+                "The staged contents changed while the commit was being reviewed. Refresh Source Control and confirm again.".into(),
+            ));
+        }
+        let output = self
+            .git_with_stdin(&["commit", "--file=-"], cwd, message.as_bytes())
+            .await?;
+        if !output.status.success() {
+            let stdout = bounded_git_output(&output.stdout);
+            let stderr = bounded_git_output(&output.stderr);
+            return Err(EngineError::Other(format!(
+                "git commit failed ({}).\n{}{}",
+                output.status,
+                if stdout.is_empty() {
+                    String::new()
+                } else {
+                    format!("stdout:\n{stdout}\n")
+                },
+                if stderr.is_empty() {
+                    "stderr:\n(no output)".to_string()
+                } else {
+                    format!("stderr:\n{stderr}")
+                }
+            )));
+        }
+        let sha = self.git(&["rev-parse", "HEAD"], Some(cwd)).await?;
+        let summary = self
+            .git(&["log", "-1", "--format=%s", "HEAD"], Some(cwd))
+            .await?;
+        Ok(GitCommitResult { sha, summary })
+    }
+
     pub async fn github_repo_url(&self, repo_path: &Path) -> Result<Option<String>, EngineError> {
         let remotes = self.git(&["remote"], Some(repo_path)).await?;
         let mut names: Vec<&str> = remotes.lines().filter(|name| !name.is_empty()).collect();
@@ -718,7 +937,7 @@ impl Repos {
                 if detached {
                     None
                 } else {
-                    github_pull_request(repo_path, Some(&branch)).await
+                    github_pull_request(repo_path, &repo_url, Some(&branch)).await
                 }
             },
             self.recent_commits(repo_path, GITHUB_RECENT_COMMITS, &branch),
@@ -1613,7 +1832,11 @@ const GH_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// `gh pr view` for the checked-out branch. Every failure (no `gh`, signed
 /// out, offline, no PR, timeout) reads as "no pull request".
-async fn github_pull_request(repo_path: &Path, branch: Option<&str>) -> Option<GitHubPullRequest> {
+async fn github_pull_request(
+    repo_path: &Path,
+    repo_url: &str,
+    branch: Option<&str>,
+) -> Option<GitHubPullRequest> {
     let mut cmd = tokio::process::Command::new("gh");
     cmd.no_console();
     cmd.args(["pr", "view"]);
@@ -1636,12 +1859,18 @@ async fn github_pull_request(repo_path: &Path, branch: Option<&str>) -> Option<G
     if !output.status.success() {
         return None;
     }
-    parse_gh_pull_request(&output.stdout)
+    let mut pull_request = parse_gh_pull_request(&output.stdout)?;
+    if let Some(repository) = github_api_repository(repo_url) {
+        pull_request.review_comments =
+            github_review_comments(repo_path, &repository, pull_request.number).await;
+    }
+    Some(pull_request)
 }
 
 fn parse_gh_pull_request(json: &[u8]) -> Option<GitHubPullRequest> {
     let value: serde_json::Value = serde_json::from_slice(json).ok()?;
     let mut checks = GitHubChecks::default();
+    let mut failing_checks = Vec::new();
     for check in value["statusCheckRollup"].as_array().into_iter().flatten() {
         // CheckRun carries `status` + `conclusion`; StatusContext only `state`.
         let finished = check["status"]
@@ -1657,7 +1886,25 @@ fn parse_gh_pull_request(json: &[u8]) -> Option<GitHubPullRequest> {
             _ if !finished => checks.pending += 1,
             "SUCCESS" | "NEUTRAL" | "SKIPPED" => checks.passed += 1,
             "" | "PENDING" | "EXPECTED" => checks.pending += 1,
-            _ => checks.failed += 1,
+            _ => {
+                checks.failed += 1;
+                let name = check["name"]
+                    .as_str()
+                    .or_else(|| check["context"].as_str())
+                    .or_else(|| check["workflowName"].as_str())
+                    .unwrap_or("Failed check")
+                    .to_string();
+                let details_url = check["detailsUrl"]
+                    .as_str()
+                    .or_else(|| check["targetUrl"].as_str())
+                    .filter(|url| !url.is_empty())
+                    .map(str::to_string);
+                failing_checks.push(GitHubCheck {
+                    name,
+                    conclusion: outcome.clone(),
+                    details_url,
+                });
+            }
         }
     }
     Some(GitHubPullRequest {
@@ -1668,11 +1915,94 @@ fn parse_gh_pull_request(json: &[u8]) -> Option<GitHubPullRequest> {
         is_draft: value["isDraft"].as_bool().unwrap_or(false),
         base_ref: value["baseRefName"].as_str().unwrap_or("").to_string(),
         checks,
+        failing_checks,
+        review_comments: Vec::new(),
         review_decision: value["reviewDecision"]
             .as_str()
             .filter(|decision| !decision.is_empty())
             .map(str::to_string),
     })
+}
+
+fn github_api_repository(repo_url: &str) -> Option<String> {
+    let repository = repo_url.strip_prefix("https://github.com/")?;
+    let mut parts = repository.split('/');
+    let (owner, name) = (parts.next()?, parts.next()?);
+    let valid = |part: &str| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    };
+    if parts.next().is_some() || !valid(owner) || !valid(name) {
+        return None;
+    }
+    Some(format!("{owner}/{name}"))
+}
+
+async fn github_review_comments(
+    repo_path: &Path,
+    repository: &str,
+    pull_number: u64,
+) -> Vec<GitHubReviewComment> {
+    let mut cmd = tokio::process::Command::new("gh");
+    cmd.no_console();
+    let endpoint = format!(
+        "repos/{repository}/pulls/{pull_number}/comments?per_page=50&sort=created&direction=desc"
+    );
+    cmd.args(["api", endpoint.as_str()])
+        .current_dir(repo_path)
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GH_NO_UPDATE_NOTIFIER", "1")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let Ok(Ok(output)) = tokio::time::timeout(GH_TIMEOUT, cmd.output()).await else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    parse_gh_review_comments(&output.stdout)
+}
+
+fn parse_gh_review_comments(json: &[u8]) -> Vec<GitHubReviewComment> {
+    const BODY_LIMIT: usize = 4_000;
+    const DIFF_LIMIT: usize = 2_000;
+    fn truncate(value: &str, limit: usize) -> String {
+        let mut chars = value.chars();
+        let mut truncated: String = chars.by_ref().take(limit).collect();
+        if chars.next().is_some() {
+            truncated.push_str("…");
+        }
+        truncated
+    }
+
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(json) else {
+        return Vec::new();
+    };
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(50)
+        .filter_map(|comment| {
+            Some(GitHubReviewComment {
+                id: comment["id"].as_u64()?,
+                author: comment["user"]["login"]
+                    .as_str()
+                    .unwrap_or("unknown")
+                    .to_string(),
+                body: truncate(comment["body"].as_str().unwrap_or(""), BODY_LIMIT),
+                path: comment["path"].as_str()?.to_string(),
+                line: comment["line"]
+                    .as_u64()
+                    .or_else(|| comment["original_line"].as_u64())
+                    .and_then(|line| u32::try_from(line).ok()),
+                diff_hunk: truncate(comment["diff_hunk"].as_str().unwrap_or(""), DIFF_LIMIT),
+                url: comment["html_url"].as_str().unwrap_or("").to_string(),
+            })
+        })
+        .collect()
 }
 
 /// `(insertions, deletions)` from `git diff --shortstat` output.
@@ -1693,6 +2023,96 @@ fn parse_shortstat(out: &str) -> (u64, u64) {
         }
     }
     stats
+}
+
+fn parse_porcelain_status(bytes: &[u8]) -> Result<Vec<GitFileChange>, EngineError> {
+    let records: Vec<&[u8]> = bytes
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty())
+        .collect();
+    let mut files = Vec::new();
+    let mut index = 0;
+    while index < records.len() {
+        let record = records[index];
+        if record.len() < 4 || record[2] != b' ' {
+            return Err(EngineError::Other(
+                "Git returned an invalid porcelain status record".into(),
+            ));
+        }
+        let index_status = record[0];
+        let worktree_status = record[1];
+        let path = std::str::from_utf8(&record[3..])
+            .map_err(|_| EngineError::Other("Git path is not valid UTF-8".into()))?
+            .to_owned();
+        if path.is_empty() || path.chars().any(char::is_control) {
+            return Err(EngineError::Other(
+                "Git path contains unsupported control characters".into(),
+            ));
+        }
+        index += 1;
+        let old_path =
+            if matches!(index_status, b'R' | b'C') || matches!(worktree_status, b'R' | b'C') {
+                let old = records.get(index).ok_or_else(|| {
+                    EngineError::Other("Git returned an incomplete rename status".into())
+                })?;
+                index += 1;
+                Some(
+                    std::str::from_utf8(old)
+                        .map_err(|_| EngineError::Other("Git path is not valid UTF-8".into()))?
+                        .to_owned(),
+                )
+            } else {
+                None
+            };
+        files.push(GitFileChange {
+            path,
+            old_path,
+            index_status: char::from(index_status).to_string(),
+            worktree_status: char::from(worktree_status).to_string(),
+            staged: index_status != b' ' && index_status != b'?' && index_status != b'!',
+            unstaged: worktree_status != b' ' || index_status == b'?',
+        });
+    }
+    Ok(files)
+}
+
+fn validate_relative_git_paths(paths: &[&str]) -> Result<Vec<String>, EngineError> {
+    if paths.is_empty() || paths.len() > GIT_PATHS_MAX {
+        return Err(EngineError::Other(format!(
+            "Select between 1 and {GIT_PATHS_MAX} changed files"
+        )));
+    }
+    let mut seen = HashSet::new();
+    let mut validated = Vec::with_capacity(paths.len());
+    for path in paths {
+        let candidate = Path::new(path);
+        if path.is_empty()
+            || path.chars().any(char::is_control)
+            || candidate.is_absolute()
+            || !candidate
+                .components()
+                .all(|component| matches!(component, std::path::Component::Normal(_)))
+        {
+            return Err(EngineError::Other(
+                "Git paths must be plain relative file paths".into(),
+            ));
+        }
+        if seen.insert(*path) {
+            validated.push((*path).to_owned());
+        }
+    }
+    Ok(validated)
+}
+
+fn bounded_git_output(bytes: &[u8]) -> String {
+    let output = String::from_utf8_lossy(bytes);
+    if output.chars().count() <= GIT_OUTPUT_MAX_CHARS {
+        output.into_owned()
+    } else {
+        let mut bounded: String = output.chars().take(GIT_OUTPUT_MAX_CHARS).collect();
+        bounded.push_str("\n[output truncated]");
+        bounded
+    }
 }
 
 fn parse_history_log(
@@ -1850,6 +2270,178 @@ mod tests {
             .await
             .unwrap();
         assert!(commit.status.success());
+    }
+
+    #[test]
+    fn parses_staged_unstaged_untracked_and_renamed_paths() {
+        let files =
+            parse_porcelain_status(b" M modified.txt\0?? new.txt\0R  renamed.txt\0old name.txt\0")
+                .unwrap();
+        assert_eq!(files.len(), 3);
+        assert_eq!(files[0].path, "modified.txt");
+        assert!(!files[0].staged);
+        assert!(files[0].unstaged);
+        assert_eq!(files[1].path, "new.txt");
+        assert!(files[1].unstaged);
+        assert_eq!(files[2].path, "renamed.txt");
+        assert_eq!(files[2].old_path.as_deref(), Some("old name.txt"));
+        assert!(files[2].staged);
+        assert!(!files[2].unstaged);
+    }
+
+    #[test]
+    fn git_path_validation_rejects_traversal_and_deduplicates() {
+        assert!(validate_relative_git_paths(&["../outside"]).is_err());
+        assert!(validate_relative_git_paths(&["/absolute"]).is_err());
+        assert_eq!(
+            validate_relative_git_paths(&["src/main.rs", "src/main.rs"]).unwrap(),
+            vec!["src/main.rs"]
+        );
+    }
+
+    #[tokio::test]
+    async fn source_control_stages_unstages_and_commits_the_confirmed_index() {
+        let data = tempfile::tempdir().unwrap();
+        let repos = Repos::new(data.path(), "device");
+        let repo = data.path().join("repo");
+        init_test_repo(&repo).await;
+        for (key, value) in [
+            ("user.name", "Komet Test"),
+            ("user.email", "komet@example.invalid"),
+        ] {
+            let configured = tokio::process::Command::new("git")
+                .args(["config", key, value])
+                .current_dir(&repo)
+                .output()
+                .await
+                .unwrap();
+            assert!(configured.status.success());
+        }
+
+        std::fs::write(repo.join("file.txt"), b"two\n").unwrap();
+        let before = repos.git_working_tree_status(&repo).await.unwrap();
+        let clean_tree = before.index_tree.clone().expect("initial index tree");
+        assert!(
+            before
+                .files
+                .iter()
+                .any(|file| file.path == "file.txt" && file.unstaged)
+        );
+        repos.stage_paths(&repo, &["file.txt"]).await.unwrap();
+        let staged = repos.git_working_tree_status(&repo).await.unwrap();
+        assert!(
+            staged
+                .files
+                .iter()
+                .any(|file| file.path == "file.txt" && file.staged)
+        );
+        repos.unstage_paths(&repo, &["file.txt"]).await.unwrap();
+        let unstaged = repos.git_working_tree_status(&repo).await.unwrap();
+        assert!(
+            unstaged
+                .files
+                .iter()
+                .any(|file| file.path == "file.txt" && file.unstaged)
+        );
+
+        repos.stage_paths(&repo, &["file.txt"]).await.unwrap();
+        let confirmed = repos.git_working_tree_status(&repo).await.unwrap();
+        let expected_paths: Vec<&str> = confirmed
+            .files
+            .iter()
+            .filter(|file| file.staged)
+            .map(|file| file.path.as_str())
+            .collect();
+        let current_tree = confirmed.index_tree.unwrap();
+        assert_ne!(clean_tree, current_tree);
+        std::fs::write(repo.join("file.txt"), b"three\n").unwrap();
+        repos.stage_paths(&repo, &["file.txt"]).await.unwrap();
+        let stale = repos
+            .commit_staged(&repo, "Update file", &expected_paths, &current_tree)
+            .await
+            .expect_err("stale staged contents must require a new confirmation");
+        assert!(stale.to_string().contains("contents changed"));
+        let confirmed = repos.git_working_tree_status(&repo).await.unwrap();
+        let current_tree = confirmed.index_tree.unwrap();
+        let commit = repos
+            .commit_staged(&repo, "Update file", &expected_paths, &current_tree)
+            .await
+            .unwrap();
+        assert_eq!(commit.summary, "Update file");
+        assert_eq!(commit.sha.len(), 40);
+        assert!(
+            repos
+                .git_working_tree_status(&repo)
+                .await
+                .unwrap()
+                .files
+                .is_empty()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_commit_hook_output_is_returned_without_committing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let data = tempfile::tempdir().unwrap();
+        let repos = Repos::new(data.path(), "device");
+        let repo = data.path().join("repo");
+        init_test_repo(&repo).await;
+        for (key, value) in [
+            ("user.name", "Komet Test"),
+            ("user.email", "komet@example.invalid"),
+        ] {
+            let configured = tokio::process::Command::new("git")
+                .args(["config", key, value])
+                .current_dir(&repo)
+                .output()
+                .await
+                .unwrap();
+            assert!(configured.status.success());
+        }
+        std::fs::write(repo.join("file.txt"), b"two\n").unwrap();
+        repos.stage_paths(&repo, &["file.txt"]).await.unwrap();
+        let status = repos.git_working_tree_status(&repo).await.unwrap();
+        let paths: Vec<&str> = status
+            .files
+            .iter()
+            .filter(|file| file.staged)
+            .map(|file| file.path.as_str())
+            .collect();
+        let index_tree = status.index_tree.unwrap();
+        let hook = repo.join(".git/hooks/pre-commit");
+        std::fs::write(
+            &hook,
+            "#!/bin/sh\necho 'hook refused this commit' >&2\nexit 1\n",
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&hook).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&hook, permissions).unwrap();
+
+        let error = repos
+            .commit_staged(&repo, "Try commit", &paths, &index_tree)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("hook refused this commit"), "{error}");
+        assert!(
+            repos
+                .git(&["rev-parse", "--verify", "HEAD^"], Some(&repo))
+                .await
+                .is_err(),
+            "hook failure must not create a commit"
+        );
+        assert!(
+            repos
+                .git_working_tree_status(&repo)
+                .await
+                .unwrap()
+                .files
+                .iter()
+                .any(|file| file.staged)
+        );
     }
 
     #[tokio::test]
@@ -2047,7 +2639,7 @@ mod tests {
             "statusCheckRollup": [
                 {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"},
                 {"__typename": "CheckRun", "status": "IN_PROGRESS", "conclusion": ""},
-                {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "FAILURE"},
+                {"__typename": "CheckRun", "name": "test-linux", "detailsUrl": "https://github.com/o/r/actions/runs/42", "status": "COMPLETED", "conclusion": "FAILURE"},
                 {"__typename": "StatusContext", "state": "PENDING"},
                 {"__typename": "StatusContext", "state": "SUCCESS"}
             ]
@@ -2064,7 +2656,50 @@ mod tests {
                 pending: 2
             }
         );
+        assert_eq!(pr.failing_checks.len(), 1);
+        assert_eq!(pr.failing_checks[0].name, "test-linux");
+        assert_eq!(
+            pr.failing_checks[0].details_url.as_deref(),
+            Some("https://github.com/o/r/actions/runs/42")
+        );
         assert_eq!(parse_gh_pull_request(b"not json"), None);
+    }
+
+    #[test]
+    fn gh_review_comments_keep_file_line_and_link_context() {
+        let comments = parse_gh_review_comments(
+            br#"[
+                {
+                    "id": 8, "user": {"login": "reviewer"},
+                    "body": "Handle empty input.", "path": "src/api.rs",
+                    "line": null, "original_line": 27,
+                    "diff_hunk": "@@ -24,2 +24,3 @@", "html_url": "https://github.com/o/r/pull/52#discussion_r8"
+                }
+            ]"#,
+        );
+        assert_eq!(comments.len(), 1);
+        assert_eq!(comments[0].author, "reviewer");
+        assert_eq!(comments[0].path, "src/api.rs");
+        assert_eq!(comments[0].line, Some(27));
+        assert_eq!(comments[0].body, "Handle empty input.");
+        assert!(comments[0].url.ends_with("discussion_r8"));
+        assert!(parse_gh_review_comments(b"invalid").is_empty());
+    }
+
+    #[test]
+    fn github_api_repository_accepts_only_canonical_repository_paths() {
+        assert_eq!(
+            github_api_repository("https://github.com/acme/app"),
+            Some("acme/app".into())
+        );
+        assert_eq!(
+            github_api_repository("https://github.com/acme/app/other"),
+            None
+        );
+        assert_eq!(
+            github_api_repository("https://github.com/acme/app?x=1"),
+            None
+        );
     }
 
     #[test]

@@ -122,8 +122,7 @@ pub enum BrowserCommand {
         x: f32,
         y: f32,
     },
-    /// Clic en mode sélection : décrit l'élément sous le point et émet
-    /// `BrowserSurfaceEvent::AddElement`.
+    /// Clic en mode sélection : décrit l'élément pour créer un annotation draft.
     DescribeAt {
         x: f32,
         y: f32,
@@ -154,6 +153,10 @@ pub enum BrowserCommand {
         scale: f32,
     },
     CaptureScreenshot,
+    /// Captures a page image for a local, cropped annotation preview.
+    CaptureAnnotationScreenshot {
+        token: u64,
+    },
     /// Apparence Komet → `prefers-color-scheme` de la page.
     SetColorScheme {
         dark: bool,
@@ -202,6 +205,10 @@ pub enum BrowserEvent {
         index: i64,
     },
     Screenshot(Vec<u8>),
+    AnnotationScreenshot {
+        token: u64,
+        bytes: Vec<u8>,
+    },
     /// `Browser.downloadWillBegin` : un téléchargement démarre.
     DownloadStart {
         id: String,
@@ -536,6 +543,7 @@ fn run_session(
 
     let mut page_title = String::new();
     let mut screenshot_request_id: Option<u64> = None;
+    let mut annotation_screenshot_request_ids = std::collections::HashMap::new();
     let mut title_request_id: Option<u64> = None;
     let mut google_verification_request_id: Option<u64> = None;
     let mut overlay_request_id: Option<u64> = None;
@@ -862,6 +870,13 @@ fn run_session(
                 }
                 BrowserCommand::CaptureScreenshot => {
                     screenshot_request_id = Some(next_id);
+                    socket
+                        .send(Message::Text(cdp::capture_screenshot(next_id)))
+                        .map_err(|e| e.to_string())?;
+                    next_id += 1;
+                }
+                BrowserCommand::CaptureAnnotationScreenshot { token } => {
+                    annotation_screenshot_request_ids.insert(next_id, token);
                     socket
                         .send(Message::Text(cdp::capture_screenshot(next_id)))
                         .map_err(|e| e.to_string())?;
@@ -1450,6 +1465,20 @@ fn run_session(
                                     },
                                 );
                             }
+                        } else if let Some(token) =
+                            annotation_screenshot_request_ids.remove(&resp_id)
+                        {
+                            let bytes = val
+                                .get("result")
+                                .and_then(|r| r.get("data"))
+                                .and_then(Value::as_str)
+                                .and_then(|data| STANDARD.decode(data).ok())
+                                .unwrap_or_default();
+                            push_event(
+                                events,
+                                wake,
+                                BrowserEvent::AnnotationScreenshot { token, bytes },
+                            );
                         } else if screenshot_request_id == Some(resp_id) {
                             screenshot_request_id = None;
                             if let Some(base64_data) = val

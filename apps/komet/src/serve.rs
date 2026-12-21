@@ -1,11 +1,9 @@
 //! `komet serve` — turn this machine into a Komet environment in one command: a
 //! sync server, an engine that executes the sessions started there, and a
-//! pairing link to paste in the desktop app.
+//! single-use pairing invitation to paste in the desktop app.
 //!
-//! The persisted [`ServeConfig`] is the single source of truth for the token,
-//! namespace and public URL, so a service restart needs no environment variable.
-//! It is a secret: the file is 0600 and the link is only printed on the run that
-//! creates it (or when asked explicitly).
+//! The persisted [`ServeConfig`] is the single source of truth for the separate
+//! server/admin credentials, namespace and public URL.
 
 use std::path::{Path, PathBuf};
 
@@ -16,10 +14,15 @@ use komet_sync_server::ServerIdentity;
 pub const SERVE_FILE: &str = "serve.json";
 pub const DEFAULT_PORT: u16 = 8787;
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServeConfig {
-    pub token: String,
+    #[serde(default)]
+    pub auth_version: u8,
+    #[serde(default, alias = "token")]
+    pub server_token: String,
+    #[serde(default)]
+    pub admin_token: String,
     pub org_id: String,
     pub user_id: String,
     pub port: u16,
@@ -31,8 +34,7 @@ pub struct ServeConfig {
 impl ServeConfig {
     /// Load `{data_dir}/serve.json`, creating it on first run. Flags win over the
     /// file and are persisted back; the second value is `true` when this call
-    /// produced a pairing link that does not exist yet — first run, or the URL,
-    /// label or token changed. That is the run allowed to print the link.
+    /// produced a pairing invitation — first run, or the URL or label changed.
     ///
     /// `lan` fills in a missing public URL with this machine's LAN address —
     /// explicitly asked for, and only ever when no URL is configured yet: a
@@ -64,7 +66,15 @@ impl ServeConfig {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
             Err(err) => return Err(err.into()),
         };
-        let pick = |field: fn(&Self) -> String| stored.as_ref().map(field);
+        if stored.as_ref().is_some_and(|config| {
+            config.auth_version < PAIR_VERSION
+                || config.server_token.is_empty()
+                || config.admin_token.is_empty()
+        }) {
+            anyhow::bail!(
+                "this server still uses the shared bearer; run `komet access migrate` to revoke it and re-pair every device"
+            );
+        }
         let effective_port = port
             .or(stored.as_ref().map(|c| c.port))
             .unwrap_or(DEFAULT_PORT);
@@ -86,9 +96,22 @@ impl ServeConfig {
             None => None,
         };
         let config = Self {
-            token: pick(|c| c.token.clone()).unwrap_or_else(fresh_token),
-            org_id: pick(|c| c.org_id.clone()).unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-            user_id: pick(|c| c.user_id.clone())
+            auth_version: PAIR_VERSION,
+            server_token: stored
+                .as_ref()
+                .map(|c| c.server_token.clone())
+                .unwrap_or_else(fresh_token),
+            admin_token: stored
+                .as_ref()
+                .map(|c| c.admin_token.clone())
+                .unwrap_or_else(fresh_token),
+            org_id: stored
+                .as_ref()
+                .map(|c| c.org_id.clone())
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+            user_id: stored
+                .as_ref()
+                .map(|c| c.user_id.clone())
                 .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
             port: effective_port,
             public_url,
@@ -97,11 +120,12 @@ impl ServeConfig {
                 .filter(|label| !label.trim().is_empty())
                 .unwrap_or_else(default_label),
         };
-        if config.token.trim().is_empty()
+        if config.server_token.trim().is_empty()
+            || config.admin_token.trim().is_empty()
             || config.org_id.trim().is_empty()
             || config.user_id.trim().is_empty()
         {
-            anyhow::bail!("{}: empty token, org or user", path.display());
+            anyhow::bail!("{}: empty auth token, org or user", path.display());
         }
         if stored.as_ref() != Some(&config) {
             write_private(&path, &config)?;
@@ -111,9 +135,7 @@ impl ServeConfig {
         let link_is_new = match stored.as_ref() {
             None => true,
             Some(previous) => {
-                previous.token != config.token
-                    || previous.public_url != config.public_url
-                    || previous.label != config.label
+                previous.public_url != config.public_url || previous.label != config.label
             }
         };
         Ok((config, link_is_new))
@@ -128,26 +150,76 @@ impl ServeConfig {
     }
 }
 
+pub fn migrate_shared_bearer(data_dir: &Path) -> anyhow::Result<Option<ServeConfig>> {
+    let path = data_dir.join(SERVE_FILE);
+    let bytes = std::fs::read(&path)
+        .with_context(|| format!("{}: no existing komet serve config", path.display()))?;
+    let mut config: ServeConfig = serde_json::from_slice(&bytes)
+        .with_context(|| format!("{}: not a komet serve config", path.display()))?;
+    if config.auth_version >= PAIR_VERSION
+        && !config.server_token.is_empty()
+        && !config.admin_token.is_empty()
+    {
+        return Ok(None);
+    }
+    config.auth_version = PAIR_VERSION;
+    config.server_token = fresh_token();
+    config.admin_token = fresh_token();
+    write_private(&path, &config)?;
+    komet_sync_server::ClientAuth::open(data_dir)?;
+    Ok(Some(config))
+}
+
+pub fn load_saved_config(data_dir: &Path) -> anyhow::Result<ServeConfig> {
+    let path = data_dir.join(SERVE_FILE);
+    let bytes = std::fs::read(&path)
+        .with_context(|| format!("{}: no existing komet serve config", path.display()))?;
+    let config: ServeConfig = serde_json::from_slice(&bytes)
+        .with_context(|| format!("{}: not a komet serve config", path.display()))?;
+    if config.auth_version < PAIR_VERSION
+        || config.server_token.is_empty()
+        || config.admin_token.is_empty()
+    {
+        anyhow::bail!("shared bearer migration required; run `komet access migrate`");
+    }
+    Ok(config)
+}
+
 /// `komet://pair/…` for the desktop app. Rejected when no public URL is known,
-/// and validated through the same decoder the app runs, so a typo in
-/// `--public-url` fails here instead of at paste time.
-pub fn pair_link(config: &ServeConfig) -> Result<String, EnvError> {
+/// and validated through the same decoder the app runs.
+pub fn pair_link(config: &ServeConfig, invitation: &str) -> Result<String, EnvError> {
     let url = config.public_url.as_deref().ok_or(EnvError::InvalidLink)?;
     let link = encode_pair_link(&PairPayload {
         v: PAIR_VERSION,
         label: config.label.clone(),
         url: url.to_string(),
-        token: config.token.clone(),
+        invitation: invitation.to_string(),
     });
     decode_pair_link(&link)?;
     Ok(link)
 }
 
-/// Print the link, or — with no public URL — the token plus the reverse-proxy
-/// one-liner that would earn one. Never both: a link without TLS is a token in
-/// clear text on the wire.
-pub fn print_pairing(config: &ServeConfig) {
-    match pair_link(config) {
+/// Print a single-use invitation, or proxy setup steps when no public URL is set.
+/// Never print the reusable server/admin credentials.
+pub fn print_pairing(config: &ServeConfig, data_dir: &Path) -> anyhow::Result<()> {
+    print_pairing_for(config, data_dir, "New device")
+}
+
+pub fn print_pairing_for(
+    config: &ServeConfig,
+    data_dir: &Path,
+    client_name: &str,
+) -> anyhow::Result<()> {
+    let invitation = if config.public_url.is_some() {
+        Some(komet_sync_server::ClientAuth::open(data_dir)?.issue_invitation(client_name)?)
+    } else {
+        None
+    };
+    match invitation
+        .as_deref()
+        .ok_or(EnvError::InvalidLink)
+        .and_then(|invite| pair_link(config, invite))
+    {
         Ok(link) => {
             println!(
                 "\nPairing link (a secret — paste it in Komet → Settings → Sync → Add \
@@ -156,8 +228,8 @@ pub fn print_pairing(config: &ServeConfig) {
             if let Some(url) = config.public_url.as_deref() {
                 if komet_sync_server::sync_url_is_insecure(url) {
                     println!(
-                        "Warning: {url} is plain HTTP, so this link's token travels unencrypted \
-                         and anyone on that network can read it. Fine on a LAN you already \
+                        "Warning: {url} is plain HTTP, so this invitation travels unencrypted \
+                         and anyone on that network could redeem it first. Fine on a LAN you already \
                          trust, not on the internet — pasting this link in Komet asks you to \
                          confirm that first."
                     );
@@ -177,20 +249,48 @@ pub fn print_pairing(config: &ServeConfig) {
         }
         Err(_) => {
             println!("No --public-url yet, so there is no pairing link to print.");
-            println!("Token: {}", config.token);
             println!("Expose this server behind TLS, then run:");
             println!("  komet serve --public-url https://YOUR_HOST --print-link");
             println!("Caddy on the same machine:");
             println!("  YOUR_HOST {{ reverse_proxy 127.0.0.1:{} }}", config.port);
         }
     }
+    Ok(())
 }
 
-/// Announce a link only when there is a link to announce: the token plus the
-/// proxy steps come out when no URL is configured yet. A restart whose link is
-/// already on disk stays silent unless `--print-link` is passed — the link is a
-/// secret, and a supervisor that keeps stdout (`docker logs`) must not collect it
-/// on every boot.
+pub fn revoke_client(config: &ServeConfig, client_id: &str) -> anyhow::Result<()> {
+    uuid::Uuid::parse_str(client_id).context("invalid client id")?;
+    let endpoint = format!(
+        "http://127.0.0.1:{}/admin/clients/{client_id}/revoke",
+        config.port
+    );
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let response = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()?
+            .post(endpoint)
+            .bearer_auth(&config.admin_token)
+            .send()
+            .await
+            .context("could not reach the local Komet server")?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            anyhow::bail!("client not found or already revoked");
+        }
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            anyhow::bail!("local Komet server rejected the admin credential");
+        }
+        if !response.status().is_success() {
+            anyhow::bail!("local Komet server could not revoke the client");
+        }
+        Ok(())
+    })
+}
+
+/// Announce an invitation only when a URL/label is new. A restart stays silent
+/// unless `--print-link` is passed, so supervisors do not collect fresh invites.
 pub fn should_print_link(print_link_flag: bool, link_is_new: bool) -> bool {
     print_link_flag || link_is_new
 }
@@ -278,19 +378,20 @@ pub async fn run(
     tracing::info!(port = config.port, label = %config.label, "komet serve starting");
 
     let identity = config.identity();
-    let sync = tokio::spawn(komet_sync_server::serve_listener_with_identity(
+    let sync = tokio::spawn(komet_sync_server::serve_listener_with_identity_and_access(
         listener,
         data_dir.clone(),
-        config.token.clone(),
+        config.server_token.clone(),
+        Some(config.admin_token.clone()),
         identity,
     ));
     let engine = tokio::spawn(async move {
         komet_engine::Engine::new(komet_engine::EngineConfig {
             data_dir,
             edge_url: format!("http://127.0.0.1:{}", config.port),
-            // Dev auth: the bearer is the shared token, the identity the user id.
+            // The server-only credential is never included in a pairing link.
             edge_token: Some(config.user_id.clone()),
-            sync_token: Some(config.token.clone()),
+            sync_token: Some(config.server_token.clone()),
             ipc_port,
             default_harness: harness,
             org_id: Some(config.org_id.clone()),
@@ -383,14 +484,13 @@ fn is_lan_address(addr: &std::net::IpAddr) -> bool {
     }
 }
 
-/// 32 hex chars, same scheme as `komet sync-init`.
+/// 64 hex chars from two independently generated UUIDs.
 pub(crate) fn fresh_token() -> String {
-    use std::fmt::Write as _;
-    let mut token = String::new();
-    for byte in uuid::Uuid::new_v4().as_bytes() {
-        let _ = write!(token, "{byte:02x}");
-    }
-    token
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
 }
 
 fn default_label() -> String {
@@ -428,7 +528,9 @@ mod tests {
 
     fn config(public_url: Option<&str>) -> ServeConfig {
         ServeConfig {
-            token: "t0ken".into(),
+            auth_version: PAIR_VERSION,
+            server_token: "server-token".into(),
+            admin_token: "admin-token".into(),
             org_id: "org-1".into(),
             user_id: "user-1".into(),
             port: DEFAULT_PORT,
@@ -449,7 +551,8 @@ mod tests {
         )
         .unwrap();
         assert!(link_is_new);
-        assert_eq!(first.token.len(), 32);
+        assert_eq!(first.server_token.len(), 64);
+        assert_eq!(first.admin_token.len(), 64);
         assert_eq!(first.public_url.as_deref(), Some("https://sync.acme.dev"));
         assert_eq!(first.port, 9000);
 
@@ -459,7 +562,7 @@ mod tests {
             !link_is_new,
             "an existing file is a restart, not a first run"
         );
-        assert_eq!(reloaded, first, "token, org, user and port are stable");
+        assert!(reloaded == first, "token, org, user and port are stable");
 
         #[cfg(unix)]
         {
@@ -497,7 +600,7 @@ mod tests {
             Some("https://sync.acme.dev"),
             "a second --lan run must not re-detect away the saved URL"
         );
-        assert_eq!(stored.token, explicit.token, "the pairing stays valid");
+        assert_eq!(stored.server_token, explicit.server_token);
     }
 
     #[test]
@@ -528,17 +631,20 @@ mod tests {
 
     #[test]
     fn pair_link_requires_public_url() {
-        assert_eq!(pair_link(&config(None)), Err(EnvError::InvalidLink));
-        assert!(pair_link(&config(Some("ftp://nope"))).is_err());
+        assert_eq!(
+            pair_link(&config(None), "invite"),
+            Err(EnvError::InvalidLink)
+        );
+        assert!(pair_link(&config(Some("ftp://nope")), "invite").is_err());
     }
 
     #[test]
     fn pair_link_round_trips_through_decoder() {
-        let link = pair_link(&config(Some("https://sync.acme.dev"))).unwrap();
+        let link = pair_link(&config(Some("https://sync.acme.dev")), "single-use-invite").unwrap();
         let payload = decode_pair_link(&link).unwrap();
         assert_eq!(payload.label, "VPS ovh");
         assert_eq!(payload.url, "https://sync.acme.dev");
-        assert_eq!(payload.token, "t0ken");
+        assert_eq!(payload.invitation, "single-use-invite");
     }
 
     #[test]
@@ -551,8 +657,16 @@ mod tests {
             "https://box.test",
             "https://printer.localhost",
         ] {
-            let err = ServeConfig::load_or_create(dir.path(), Some(url.into()), None, None, false)
-                .unwrap_err();
+            let err = match ServeConfig::load_or_create(
+                dir.path(),
+                Some(url.into()),
+                None,
+                None,
+                false,
+            ) {
+                Err(err) => err,
+                Ok(_) => panic!("placeholder URL should be rejected: {url}"),
+            };
             assert!(
                 err.to_string().contains("documentation placeholder"),
                 "{url}: {err}"
@@ -652,6 +766,36 @@ mod tests {
             "the stored --lan address moves to the port this run binds"
         );
         assert!(link_is_new, "a moved port changes the printed link");
+    }
+
+    #[test]
+    fn shared_bearer_requires_explicit_migration_and_is_rotated() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = serde_json::json!({
+            "token": "shared-legacy-secret",
+            "orgId": "org-1",
+            "userId": "user-1",
+            "port": DEFAULT_PORT,
+            "publicUrl": "https://sync.acme.dev",
+            "label": "VPS ovh"
+        });
+        std::fs::write(
+            dir.path().join(SERVE_FILE),
+            serde_json::to_vec(&old).unwrap(),
+        )
+        .unwrap();
+
+        let err = match ServeConfig::load_or_create(dir.path(), None, None, None, false) {
+            Err(err) => err,
+            Ok(_) => panic!("legacy shared bearer must require explicit migration"),
+        };
+        assert!(err.to_string().contains("komet access migrate"));
+        let migrated = migrate_shared_bearer(dir.path()).unwrap().unwrap();
+        assert_ne!(migrated.server_token, "shared-legacy-secret");
+        assert!(!migrated.admin_token.is_empty());
+        let saved = std::fs::read_to_string(dir.path().join(SERVE_FILE)).unwrap();
+        assert!(!saved.contains("shared-legacy-secret"));
+        assert_eq!(migrated.auth_version, PAIR_VERSION);
     }
 
     #[test]

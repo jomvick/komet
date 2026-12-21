@@ -10,9 +10,31 @@ pub enum Decision {
 /// Secure summary for permission prompts: `Serveur: {s} Tool: {t} Arguments: {…}`
 /// Masks sensitive keys (token/password/secret/authorization/bearer, case-insensitive),
 /// truncates per-value to 200 chars, whole args to 500, final string to 800,
-/// and redacts any raw `Bearer` (case-insensitive) to `***`.
+/// and redacts any raw `Bearer` (case-insensitive) to `***`. The delegated-task
+/// approval is the exception: it displays the entire bounded task so the user
+/// can inspect the instructions before approving them.
 /// Public so `doc_host` and `server` share the same implementation.
 pub fn secure_summary(server: &str, tool: &str, args: &serde_json::Value) -> String {
+    if server == "komet" && tool == "delegate_task" {
+        let provider = args
+            .get("provider")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown");
+        let model = args
+            .get("model")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("provider default");
+        if let Some(task) = args.get("task").and_then(serde_json::Value::as_str) {
+            let task: String = task.chars().take(12_000).collect();
+            return replace_case_insensitive(
+                &format!(
+                    "Komet cross-provider delegation\nProvider: {provider}\nModel: {model}\nTask:\n{task}"
+                ),
+                "bearer",
+                "***",
+            );
+        }
+    }
     let mut s = format!("Serveur: {server} Tool: {tool} Arguments: ");
     let args_str = if args.is_null() || args.as_object().map(|o| o.is_empty()).unwrap_or(false) {
         "{}".to_string()
@@ -100,7 +122,7 @@ fn is_read_tool(tool: &str) -> bool {
 /// fresh human decision. Explicit durable rules still apply (Deny wins);
 /// only the per-session memo is bypassed.
 fn always_asks(server: &str, tool: &str) -> bool {
-    server == "komet" && matches!(tool, "memory.note" | "memory.claim")
+    server == "komet" && matches!(tool, "memory.note" | "memory.claim" | "delegate_task")
 }
 
 impl Default for McpPolicy {
@@ -192,5 +214,33 @@ mod tests {
         p.set_rule("komet", "write_file", Decision::Deny);
         p.memoize("komet", "write_file", Decision::Allow);
         assert_eq!(p.decide("komet", "write_file", false), Decision::Deny);
+    }
+
+    #[test]
+    fn delegated_tasks_always_require_a_fresh_default_policy_approval() {
+        let mut policy = McpPolicy::komet_default();
+        policy.memoize("komet", "delegate_task", Decision::Allow);
+        assert_eq!(
+            policy.decide("komet", "delegate_task", false),
+            Decision::Ask
+        );
+        policy.set_rule("komet", "delegate_task", Decision::Deny);
+        assert_eq!(
+            policy.decide("komet", "delegate_task", false),
+            Decision::Deny
+        );
+    }
+
+    #[test]
+    fn delegation_approval_shows_the_bounded_task_instead_of_a_generic_truncated_summary() {
+        let task = "review this".repeat(150);
+        let summary = super::secure_summary(
+            "komet",
+            "delegate_task",
+            &serde_json::json!({"provider": "codex", "task": task}),
+        );
+        assert!(summary.starts_with("Komet cross-provider delegation"));
+        assert!(summary.contains("Provider: codex"));
+        assert!(summary.contains(&"review this".repeat(150)));
     }
 }

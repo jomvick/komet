@@ -172,11 +172,13 @@ fn spawn_pooled_browser(
 }
 
 fn launch_browser(profile_key: &str, no_sandbox: bool) -> Result<(Child, String), String> {
-    let executable = find_browser_executable().ok_or_else(|| {
-        "No compatible browser executable found. Please install Chromium, Google Chrome, \
-         Brave, Microsoft Edge, or Obscura, or set CHROME_PATH."
-            .to_owned()
-    })?;
+    let executable = find_browser_executable()
+        .map(|path| resolve_browser_executable(path))
+        .ok_or_else(|| {
+            "No compatible browser executable found. Please install Chromium, Google Chrome, \
+             Brave, Microsoft Edge, or Obscura, or set CHROME_PATH."
+                .to_owned()
+        })?;
 
     let profile_dir = browser_profile_path(profile_key);
     let config_dir = profile_dir.join("config");
@@ -194,6 +196,10 @@ fn launch_browser(profile_key: &str, no_sandbox: bool) -> Result<(Child, String)
         .env("XDG_CACHE_HOME", &cache_dir)
         .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/dev/null")
         .env("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/dev/null")
+        // Certains paquets Chromium/Qt héritent des variables de l'application
+        // hôte. Le navigateur reste strictement headless : offscreen évite
+        // qu'un binaire Qt tente d'ouvrir Wayland/X11 à sa place.
+        .env("QT_QPA_PLATFORM", "offscreen")
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY");
 
@@ -441,6 +447,35 @@ pub fn find_browser_executable() -> Option<PathBuf> {
     }
 
     None
+}
+
+/// Résout les wrappers de distribution vers leur binaire Chromium réel.
+/// Fedora expose notamment `/usr/bin/chromium-browser -> ...sh`, tandis que
+/// le processus exécutable se trouve comme binaire voisin.
+fn resolve_browser_executable(executable: PathBuf) -> PathBuf {
+    let canonical = std::fs::canonicalize(&executable).unwrap_or(executable);
+
+    #[cfg(target_os = "linux")]
+    {
+        let Some(parent) = canonical.parent() else {
+            return canonical;
+        };
+
+        let stem = canonical
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".sh"))
+            .unwrap_or_else(|| canonical.file_name().and_then(|n| n.to_str()).unwrap_or(""));
+
+        if !stem.is_empty() {
+            let sibling = parent.join(stem);
+            if sibling.is_file() && sibling != canonical {
+                return sibling;
+            }
+        }
+    }
+
+    canonical
 }
 
 fn wait_for_cdp_endpoint(child: &mut Child, stderr: ChildStderr) -> Result<String, String> {

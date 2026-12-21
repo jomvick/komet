@@ -740,6 +740,15 @@ impl VoiceCapture {
         })
     }
 
+    pub fn input_level(&self) -> f32 {
+        let Ok(samples) = self.samples.lock() else {
+            return 0.0;
+        };
+        let window_samples = (self.sample_rate as usize * self.channels as usize / 10).max(1);
+        let recent = &samples[samples.len().saturating_sub(window_samples)..];
+        rms_level(recent)
+    }
+
     pub fn start_live_transcription(
         &self,
         model: VoiceModel,
@@ -828,6 +837,15 @@ impl VoiceCapture {
         }
         Ok(())
     }
+}
+
+fn rms_level(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    (samples.iter().map(|sample| sample * sample).sum::<f32>() / samples.len() as f32)
+        .sqrt()
+        .clamp(0.0, 1.0)
 }
 
 impl Drop for VoiceCapture {
@@ -1109,6 +1127,14 @@ mod tests {
             VoiceModel::ParakeetInt8.model_dir(Path::new("/tmp/komet")),
             Path::new("/tmp/komet/voice/parakeet-tdt-v3-int8")
         );
+    }
+
+    #[test]
+    fn microphone_meter_reports_rms_and_handles_silence() {
+        assert_eq!(rms_level(&[]), 0.0);
+        assert_eq!(rms_level(&[0.0, 0.0]), 0.0);
+        assert!((rms_level(&[0.5, -0.5]) - 0.5).abs() < f32::EPSILON);
+        assert_eq!(rms_level(&[2.0, -2.0]), 1.0);
     }
 
     #[test]

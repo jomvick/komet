@@ -58,6 +58,8 @@ pub struct TurnUsage {
     pub output_tokens: u64,
     #[serde(default)]
     pub reasoning_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
 }
 
 /// One provider rate-limit rejection observed on a run (`AgentEvent::Error`
@@ -230,6 +232,7 @@ impl UsageStore {
                             cached_input_tokens: field("cachedInputTokens"),
                             output_tokens: field("outputTokens"),
                             reasoning_tokens: field("reasoningTokens"),
+                            duration_ms: None,
                         };
                         if self.record_turn(&turn).is_ok() {
                             imported += 1;
@@ -306,6 +309,10 @@ impl UsageStore {
             entry.cached_input_tokens += turn.cached_input_tokens;
             entry.output_tokens += turn.output_tokens;
             entry.reasoning_tokens += turn.reasoning_tokens;
+            if let Some(duration_ms) = turn.duration_ms {
+                entry.duration_ms += duration_ms;
+                entry.timed_runs += 1;
+            }
 
             let detail = details.entry(turn.harness).or_default();
             accumulate(&mut detail.models, turn.model.clone(), turn);
@@ -564,6 +571,10 @@ fn accumulate_totals(entry: &mut UsageTotals, turn: &TurnUsage) {
     entry.cached_input_tokens += turn.cached_input_tokens;
     entry.output_tokens += turn.output_tokens;
     entry.reasoning_tokens += turn.reasoning_tokens;
+    if let Some(duration_ms) = turn.duration_ms {
+        entry.duration_ms += duration_ms;
+        entry.timed_runs += 1;
+    }
 }
 
 fn accumulate(
@@ -625,7 +636,34 @@ mod tests {
             cached_input_tokens: 10,
             output_tokens: 2,
             reasoning_tokens: 3,
+            duration_ms: None,
         }
+    }
+
+    #[test]
+    fn measured_run_duration_is_aggregated_and_legacy_rows_remain_untimed() {
+        let (store, root) = store();
+        let now = Utc::now();
+        let mut measured = turn(now.timestamp_millis(), HarnessId::ClaudeCode, 100);
+        measured.duration_ms = Some(90_000);
+        store.record_turn(&measured).unwrap();
+        store
+            .record_turn(&turn(
+                (now - Duration::minutes(1)).timestamp_millis(),
+                HarnessId::ClaudeCode,
+                50,
+            ))
+            .unwrap();
+
+        let totals = store.summarize(now - Duration::days(1), &HashMap::new());
+        let usage = totals
+            .totals
+            .get(&HarnessId::ClaudeCode)
+            .expect("recorded turns");
+        assert_eq!(usage.runs, 2);
+        assert_eq!(usage.duration_ms, 90_000);
+        assert_eq!(usage.timed_runs, 1);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

@@ -80,19 +80,20 @@ curl -fsSL https://raw.githubusercontent.com/jomvick/komet/main/install.sh \
 ```
 
 `--lan` sert en HTTP sur l'adresse locale de la machine ; le lien imprimé porte
-donc son bearer en clair, ce qui n'est correct que sur un réseau que vous contrôlez
-déjà. Sur Internet, passez par TLS et par `--serve
+une invitation à usage unique, valide 15 minutes, qu'il faut tout de même traiter
+comme un secret jusqu'à son échange. N'utilisez HTTP que sur un réseau que vous
+contrôlez déjà. Sur Internet, passez par TLS et par `--serve
 --public-url https://sync.your-domain.com` (section ci-dessus) — ou par l'URL
 https d'un tunnel si vous n'avez pas de domaine.
 
-Le lien `komet://pair/…` se colle dans **Komet → Settings → Sync → Add device**.
+Le lien `komet://pair/…` (version 2) se colle dans **Komet → Settings → Sync → Add device**.
 La machine apparaît ensuite dans le sélecteur **Devices** en haut de la sidebar :
 en la sélectionnant, on obtient un workspace vide dont les sessions tournent sur
 elle, et ses agents se règlent dans Settings → Providers.
 
 ## Variables
 - `KOMET_EDGE_URL` : URL du sync server (aucun défaut — non configuré = 100% local)
-- `KOMET_SYNC_TOKEN` : shared bearer token. Required: the server refuses to start when it is unset or blank.
+- `KOMET_SYNC_TOKEN` : shared bearer token for standalone `komet-sync-server`. Required: the server refuses to start when it is unset or blank. Remote environments configured with `komet serve` use separate per-client credentials instead.
 - `KOMET_SYNC_PORT` : port of the container image binary (default 8787).
 - `KOMET_SYNC_ALLOW_INSECURE_HTTP` : set to `1` to silence the plain-HTTP warning on a trusted LAN. Never set this for traffic over the internet. `komet daemon install` captures it into the service, so the opt-in survives the restart.
 

@@ -230,13 +230,14 @@ impl Shell {
             let browser = cx.new(|cx| {
                 crate::browser::BrowserSurface::new(initial_url, profile_key, data_dir, prefs, cx)
             });
+            let browser_key = key.clone();
             // Événements surface → shell : new tab, settings, indexation
             // d'élément dans le composer, panneau d'historique.
             self.browser_subs.insert(
                 key.clone(),
                 cx.subscribe(
                     &browser,
-                    |this, surface, event: &crate::browser::BrowserSurfaceEvent, cx| {
+                    move |this, surface, event: &crate::browser::BrowserSurfaceEvent, cx| {
                         use crate::browser::BrowserSurfaceEvent;
                         match event {
                             BrowserSurfaceEvent::NewTab => {
@@ -252,6 +253,16 @@ impl Shell {
                                 this.composer.update(cx, |composer, cx| {
                                     composer.add_element(context.as_ref().clone(), cx);
                                 });
+                            }
+                            BrowserSurfaceEvent::AddAnnotations(contexts) => {
+                                this.composer.update(cx, |composer, cx| {
+                                    for context in contexts {
+                                        composer.add_element(context.clone(), cx);
+                                    }
+                                });
+                            }
+                            BrowserSurfaceEvent::CloseConfirmed => {
+                                this.complete_browser_close(&browser_key, cx);
                             }
                             // Preset d'émulation choisi dans la barre device :
                             // persisté comme « preset par défaut » (nouvelles
@@ -682,6 +693,20 @@ impl Shell {
         cx.notify();
     }
 
+    fn complete_browser_close(&mut self, panel_key: &str, cx: &mut Context<Self>) {
+        if let Some(tabs) = self.right_tabs.get_mut(panel_key) {
+            tabs.retain(|surface| *surface != RightSurface::Browser);
+        }
+        self.browsers.remove(panel_key);
+        self.browser_subs.remove(panel_key);
+        self.panels.update(panel_key, |panel| {
+            if panel.right_active == RightSurface::Browser {
+                panel.right_active = RightSurface::Picker;
+            }
+        });
+        cx.notify();
+    }
+
     /// A surface tab's ✕. For Files/File surfaces, initiates a graceful
     /// close that waits for pending autosaves to flush.
     pub(super) fn close_right_surface(
@@ -691,6 +716,13 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let key = self.panel_key(cx);
+        if surface == RightSurface::Browser
+            && let Some(browser) = self.browsers.get(&key)
+            && browser.read(cx).has_annotation_drafts()
+        {
+            browser.update(cx, |browser, cx| browser.request_close_confirmation(cx));
+            return;
+        }
         let files = match surface {
             RightSurface::Files => self.files.get(&key).cloned(),
             RightSurface::File(id) => self.file_surfaces.get(&id).cloned(),

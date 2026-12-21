@@ -1,21 +1,29 @@
-//! Settings → General: Devices, Security and Files on a single scrolling page.
-//! The three sections keep their own pages and state — they render here in
-//! embedded mode (no page chrome, no nested scroller) under a shared header and
-//! a chip row that jumps to each section.
+//! Settings → General: device, security, files and accessibility controls on one
+//! scrolling page. Embedded pages keep their own state under a shared header
+//! and chip row.
 
-use gpui::{AnyElement, Context, Entity, ScrollHandle, Window, div, prelude::*, px};
+use gpui::{
+    AnyElement, Context, Entity, EventEmitter, ScrollHandle, SharedString, Window, div, prelude::*,
+    px,
+};
 
 use super::devices::DevicesPage;
 use super::files::FilesSettingsPage;
 use super::security::SecurityPage;
 use super::widgets;
+use crate::icons;
 use crate::shell::GeneralAnchor;
 use crate::theme::Theme;
+
+pub enum GeneralSettingsEvent {
+    ReduceMotionChanged(bool),
+}
 
 pub struct GeneralPage {
     devices: Entity<DevicesPage>,
     security: Entity<SecurityPage>,
     files: Entity<FilesSettingsPage>,
+    reduce_motion: bool,
     scroll: ScrollHandle,
     /// Anchor requested by a chip click or `Shell::open_general`, applied on
     /// the next frame once the scroll handle knows the children bounds.
@@ -24,17 +32,21 @@ pub struct GeneralPage {
     active_anchor: Option<GeneralAnchor>,
 }
 
+impl EventEmitter<GeneralSettingsEvent> for GeneralPage {}
+
 impl GeneralPage {
     pub fn new(
         devices: Entity<DevicesPage>,
         security: Entity<SecurityPage>,
         files: Entity<FilesSettingsPage>,
+        reduce_motion: bool,
         _cx: &mut Context<Self>,
     ) -> Self {
         Self {
             devices,
             security,
             files,
+            reduce_motion,
             scroll: ScrollHandle::new(),
             pending_anchor: None,
             active_anchor: None,
@@ -74,6 +86,7 @@ impl GeneralPage {
 impl gpui::Render for GeneralPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         let theme = Theme::of(cx).clone();
+        let reduce_motion = self.reduce_motion;
         if let Some(anchor) = self.pending_anchor.take() {
             // Child 0 is the header block; sections follow in GeneralAnchor::ALL
             // order — see `GeneralAnchor::scroll_index`.
@@ -99,14 +112,14 @@ impl gpui::Render for GeneralPage {
                 .overflow_y_scroll()
                 .track_scroll(&self.scroll)
                 // Child 0 of the scroll container: header + chips. The
-                // four section wrappers below are children 1-4.
+                // Four section wrappers below are children 1-4.
                 .child(
                     widgets::page_column()
                         .pb(px(24.0))
                         .child(widgets::page_header(&theme, "General", None))
                         .child(widgets::page_subtitle(
                             &theme,
-                            "Devices, security and files on this device.",
+                            "Devices, security, files and accessibility on this device.",
                         ))
                         .child(
                             div()
@@ -135,7 +148,50 @@ impl gpui::Render for GeneralPage {
                     GeneralAnchor::Files,
                     "Autosave, editor text and file browsing.",
                     self.files.clone().into_any_element(),
-                )),
+                ))
+                .child(
+                    self.section(
+                        &theme,
+                        GeneralAnchor::Accessibility,
+                        "Animation preferences for this device.",
+                        widgets::section_card(&theme)
+                            .child(
+                                widgets::card_row(&theme, true)
+                                    .child(widgets::row_tile(&theme, icons::SETTINGS_MINIMALISTIC))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .child(widgets::row_title(&theme, "Reduce motion"))
+                                            .child(widgets::meta_line(
+                                                &theme,
+                                                vec![div()
+                                                .child(SharedString::from(
+                                                    "Reduce interface animations. The operating \
+                                                     system's accessibility setting is always \
+                                                     respected.",
+                                                ))
+                                                .into_any_element()],
+                                            )),
+                                    )
+                                    .child(
+                                        widgets::toggle_switch(&theme, reduce_motion)
+                                            .id("general-reduce-motion")
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.reduce_motion = !this.reduce_motion;
+                                                cx.emit(GeneralSettingsEvent::ReduceMotionChanged(
+                                                    this.reduce_motion,
+                                                ));
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .into_any_element(),
+                    ),
+                ),
         )
     }
 }
@@ -152,6 +208,7 @@ mod tests {
                 GeneralAnchor::Devices,
                 GeneralAnchor::Security,
                 GeneralAnchor::Files,
+                GeneralAnchor::Accessibility,
             ]
         );
     }
@@ -161,5 +218,6 @@ mod tests {
         assert_eq!(GeneralAnchor::Devices.scroll_index(), 1);
         assert_eq!(GeneralAnchor::Security.scroll_index(), 2);
         assert_eq!(GeneralAnchor::Files.scroll_index(), 3);
+        assert_eq!(GeneralAnchor::Accessibility.scroll_index(), 4);
     }
 }

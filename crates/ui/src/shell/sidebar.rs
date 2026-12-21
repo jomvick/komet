@@ -16,6 +16,91 @@ pub struct SidebarSessionRow {
     pub branch: Option<String>,
 }
 
+pub(super) fn nest_session_rows<T>(
+    rows: Vec<T>,
+    identity: impl Fn(&T) -> (String, Option<String>),
+) -> Vec<T> {
+    use std::collections::{HashMap, HashSet};
+
+    let known: HashSet<String> = rows.iter().map(|row| identity(row).0).collect();
+    let mut roots = Vec::new();
+    let mut children: HashMap<String, Vec<T>> = HashMap::new();
+    for row in rows {
+        let (_, parent) = identity(&row);
+        if let Some(parent) = parent.filter(|parent| known.contains(parent)) {
+            children.entry(parent).or_default().push(row);
+        } else {
+            roots.push(row);
+        }
+    }
+
+    fn append<T>(
+        row: T,
+        children: &mut HashMap<String, Vec<T>>,
+        identity: &impl Fn(&T) -> (String, Option<String>),
+        output: &mut Vec<T>,
+    ) {
+        let (id, _) = identity(&row);
+        output.push(row);
+        if let Some(nested) = children.remove(&id) {
+            for child in nested {
+                append(child, children, identity, output);
+            }
+        }
+    }
+
+    let mut output = Vec::with_capacity(known.len());
+    for row in roots {
+        append(row, &mut children, &identity, &mut output);
+    }
+    // Malformed cycles are not expected from Komet-created chats; keep their
+    // rows visible rather than making the sidebar lose them.
+    for rows in children.into_values() {
+        output.extend(rows);
+    }
+    output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::nest_session_rows;
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Row {
+        id: &'static str,
+        parent: Option<&'static str>,
+    }
+
+    #[test]
+    fn child_rows_follow_their_parent_without_hiding_orphans() {
+        let rows = vec![
+            Row {
+                id: "child",
+                parent: Some("parent"),
+            },
+            Row {
+                id: "other",
+                parent: None,
+            },
+            Row {
+                id: "parent",
+                parent: None,
+            },
+            Row {
+                id: "orphan",
+                parent: Some("deleted"),
+            },
+        ];
+        let nested = nest_session_rows(rows, |row| {
+            (row.id.to_string(), row.parent.map(str::to_string))
+        });
+        assert_eq!(
+            nested.iter().map(|row| row.id).collect::<Vec<_>>(),
+            vec!["other", "parent", "child", "orphan"]
+        );
+    }
+}
+
 impl Shell {
     pub(super) fn render_sidebar(
         &mut self,

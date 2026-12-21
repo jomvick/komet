@@ -79,6 +79,8 @@ icon_assets![
     (TAG, "tag"),
     // Crosshair/target glyph for the browser's "Add element" picker.
     (TARGET, "target"),
+    // Cursor with click rays, matching the browser's annotation tool.
+    (ANNOTATE_CURSOR, "annotate-cursor"),
     // Loupe pour la ligne « Search … » des suggestions de la barre d'adresse.
     (SEARCH, "search"),
     // Réglages du navigateur : horloge (rétention), loupe + (zoom),

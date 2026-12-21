@@ -1767,6 +1767,7 @@ fn forwardable(method: &str) -> bool {
             | methods::LIST_CUSTOM_ACP_AGENTS
             | methods::SAVE_CUSTOM_ACP_AGENT
             | methods::REMOVE_CUSTOM_ACP_AGENT
+            | methods::CHECK_CUSTOM_ACP_AGENT
             | methods::LIST_HARNESS_EXTENSIONS
             | methods::SET_HARNESS_EXTENSION_ENABLED
             | methods::INSTALL_KOMET_SKILL
@@ -1792,6 +1793,10 @@ fn forwardable(method: &str) -> bool {
             | methods::LIST_BRANCHES
             | methods::LIST_REFS
             | methods::GET_GITHUB_STATUS
+            | methods::GET_GIT_WORKING_TREE
+            | methods::GIT_STAGE_PATHS
+            | methods::GIT_UNSTAGE_PATHS
+            | methods::GIT_COMMIT
             | methods::OPEN_PROJECT
             | methods::LIST_GIT_HISTORY
             | methods::FETCH_ALL
@@ -2459,6 +2464,13 @@ impl RpcService for EngineRpc {
                     .map_err(RpcError::Failed)?;
                 RpcReply::value(&agents)
             }
+            methods::CHECK_CUSTOM_ACP_AGENT => {
+                let agent: crate::custom_acp::CustomAcpAgent = parse_params(params)?;
+                let models = komet_harness::AcpHarness::check_custom_agent(&agent)
+                    .await
+                    .map_err(|error| RpcError::Failed(error.to_string()))?;
+                RpcReply::value(&models)
+            }
             methods::LIST_HARNESS_EXTENSIONS => {
                 let home = home_dir();
                 let items = tokio::task::spawn_blocking(move || komet_harness::ext::scan(&home))
@@ -2935,7 +2947,12 @@ impl RpcService for EngineRpc {
                 let link = self
                     .envs()?
                     .pair_link(&ask.id)
-                    .ok_or_else(|| RpcError::Failed("unknown_environment".to_string()))?;
+                    .ok_or_else(|| {
+                        RpcError::Failed(
+                            "pairing_invitation_required: create an invitation on the server with `komet access invite`"
+                                .to_string(),
+                        )
+                    })?;
                 RpcReply::value(&serde_json::json!({ "link": link }))
             }
             methods::GET_MEMORY_STATUS => {
@@ -3611,6 +3628,59 @@ impl RpcService for EngineRpc {
                     .await
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
                 RpcReply::value(&status)
+            }
+            methods::GET_GIT_WORKING_TREE => {
+                let p: RepoPathParams = parse_params(params)?;
+                let status = self
+                    .repos
+                    .git_working_tree_status(std::path::Path::new(&p.repo_path))
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&status)
+            }
+            methods::GIT_STAGE_PATHS | methods::GIT_UNSTAGE_PATHS => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct P {
+                    repo_path: String,
+                    paths: Vec<String>,
+                }
+                let p: P = parse_params(params)?;
+                let paths: Vec<&str> = p.paths.iter().map(String::as_str).collect();
+                if method == methods::GIT_STAGE_PATHS {
+                    self.repos
+                        .stage_paths(std::path::Path::new(&p.repo_path), &paths)
+                        .await
+                } else {
+                    self.repos
+                        .unstage_paths(std::path::Path::new(&p.repo_path), &paths)
+                        .await
+                }
+                .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&())
+            }
+            methods::GIT_COMMIT => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct P {
+                    repo_path: String,
+                    message: String,
+                    expected_paths: Vec<String>,
+                    expected_index_tree: String,
+                }
+                let p: P = parse_params(params)?;
+                let paths: Vec<&str> = p.expected_paths.iter().map(String::as_str).collect();
+                let commit = self
+                    .repos
+                    .commit_staged(
+                        std::path::Path::new(&p.repo_path),
+                        &p.message,
+                        &paths,
+                        &p.expected_index_tree,
+                    )
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&commit)
             }
             methods::OPEN_PROJECT => {
                 #[derive(Deserialize)]
@@ -4446,6 +4516,7 @@ mod tests {
             created_at: chrono::Utc::now(),
             harness_session_id: None,
             room_gen: None,
+            parent_chat_id: None,
             harness_session_cwd: None,
             space_id: None,
             last_seen_at: None,
@@ -4538,6 +4609,19 @@ mod tests {
     fn check_update_method_is_forwardable() {
         assert!(forwardable(methods::CHECK_UPDATE));
         assert!(!is_stream_method(methods::CHECK_UPDATE));
+    }
+
+    #[test]
+    fn custom_agent_management_methods_are_forwardable() {
+        for method in [
+            methods::LIST_CUSTOM_ACP_AGENTS,
+            methods::SAVE_CUSTOM_ACP_AGENT,
+            methods::REMOVE_CUSTOM_ACP_AGENT,
+            methods::CHECK_CUSTOM_ACP_AGENT,
+        ] {
+            assert!(forwardable(method), "{method} must reach the owning device");
+            assert!(!is_stream_method(method), "{method} is a unary reply");
+        }
     }
 
     /// The terminal read surface must reach the device that owns the PTY

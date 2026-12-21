@@ -551,6 +551,7 @@ fn chat(id: &str, created_min: i64, last_msg_min: Option<i64>) -> Chat {
         space_id: None,
         last_seen_at: None,
         room_gen: None,
+        parent_chat_id: None,
     }
 }
 

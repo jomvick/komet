@@ -11,8 +11,8 @@ use komet_harness::{
     AcpHarness, CancellationToken, Harness, HarnessError, RunControls, SteerMessage,
 };
 use komet_proto::{
-    AgentEvent, DoneStatus, HarnessId, RunRequest, SandboxLevel, SteeringMode, TodoItem, ToolCall,
-    UserInputAnswer,
+    AgentEvent, CustomAcpAgent, DoneStatus, HarnessId, RunRequest, SandboxLevel, SteeringMode,
+    TodoItem, ToolCall, UserInputAnswer,
 };
 
 fn fixture_path() -> PathBuf {
@@ -175,6 +175,28 @@ fn controls() -> (RunControls, mpsc::Sender<SteerMessage>, CancellationToken) {
         env: Vec::new(),
     };
     (controls, steer_tx, token)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn checks_an_unsaved_custom_agent_and_returns_its_models() {
+    let agent = CustomAcpAgent {
+        id: "fake-custom-agent".into(),
+        name: "Fake ACP".into(),
+        command: fixture_path().to_string_lossy().into_owned(),
+        args: Vec::new(),
+        env_names: Vec::new(),
+        enabled: true,
+    };
+
+    let models = AcpHarness::check_custom_agent(&agent)
+        .await
+        .expect("fake ACP agent should pass the live check");
+
+    assert!(
+        models.iter().any(|model| model.label == "Grok 4.5"),
+        "the check should return the model advertised by ACP: {models:?}"
+    );
 }
 
 async fn run_to_end(

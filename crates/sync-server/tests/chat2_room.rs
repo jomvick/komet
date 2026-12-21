@@ -16,7 +16,7 @@ use komet_sync::chat_frames::{self as wire, WireFrame, frame_type};
 use komet_sync_server::{AppState, ChatHub, DeviceRelay, ServerIdentity, router};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::RwLock;
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use tower::ServiceExt;
 
@@ -41,9 +41,12 @@ impl Drop for TestServer {
 async fn start_server(data_dir: &std::path::Path) -> TestServer {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let port = listener.local_addr().expect("addr").port();
+    let client_auth = komet_sync_server::ClientAuth::open(data_dir).expect("client auth");
     let state = AppState {
         data_dir: data_dir.to_path_buf(),
         token: TOKEN.to_string(),
+        admin_token: Some("test-admin".into()),
+        client_auth: Some(client_auth),
         rooms: Arc::new(RwLock::new(HashMap::new())),
         device: DeviceRelay::new(),
         chat: ChatHub::new(data_dir.to_path_buf()),
@@ -67,27 +70,22 @@ async fn start_server(data_dir: &std::path::Path) -> TestServer {
 impl TestServer {
     fn ws_url(&self, path: &str, extra_query: &str) -> String {
         format!(
-            "{}{}?token={TOKEN}{extra_query}",
+            "{}{}?{}",
             self.base.replace("http://", "ws://"),
-            path
+            path,
+            extra_query.trim_start_matches('&')
         )
     }
 }
 
 async fn dial(server: &TestServer, chat: &str, device: &str) -> Ws {
     let url = server.ws_url(&format!("/chat2/{chat}/ws"), &format!("&device={device}"));
-    tokio_tungstenite::connect_async(url)
-        .await
-        .expect("chat2 dial")
-        .0
+    connect_with_bearer(&url, TOKEN).await
 }
 
 async fn dial_device(server: &TestServer, device: &str, role: &str) -> Ws {
     let url = server.ws_url(&format!("/device/{device}/ws"), &format!("&role={role}"));
-    tokio_tungstenite::connect_async(url)
-        .await
-        .expect("device dial")
-        .0
+    connect_with_bearer(&url, TOKEN).await
 }
 
 async fn send_kind(ws: &mut Ws, kind: u8, header: serde_json::Value, payload: &[u8]) {
@@ -173,6 +171,61 @@ fn frontier_b64(bytes: &[u8]) -> String {
 
 fn assert_kind(frame: &WireFrame, kind: u8) {
     assert_eq!(frame.kind, kind, "unexpected frame: {:?}", frame.header);
+}
+
+#[tokio::test]
+async fn revoking_one_client_closes_its_live_socket_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_server(dir.path()).await;
+    let auth = server.state.client_auth.as_ref().unwrap();
+    let invitation_a = auth.issue_invitation("Laptop").unwrap();
+    let invitation_b = auth.issue_invitation("Tablet").unwrap();
+    let (client_a, token_a) = auth
+        .exchange_invitation(&invitation_a, "laptop-01")
+        .unwrap()
+        .unwrap();
+    let (_client_b, token_b) = auth
+        .exchange_invitation(&invitation_b, "tablet-01")
+        .unwrap()
+        .unwrap();
+
+    let url_a = format!(
+        "{}{}?device=laptop",
+        server.base.replace("http://", "ws://"),
+        "/chat2/chat-a/ws"
+    );
+    let url_b = format!(
+        "{}{}?device=tablet",
+        server.base.replace("http://", "ws://"),
+        "/chat2/chat-b/ws"
+    );
+    let mut socket_a = connect_with_bearer(&url_a, &token_a).await;
+    let mut socket_b = connect_with_bearer(&url_b, &token_b).await;
+
+    auth.revoke(&client_a.id).unwrap();
+    let closed = tokio::time::timeout(Duration::from_secs(2), socket_a.next())
+        .await
+        .expect("revoked socket closes promptly");
+    assert!(matches!(
+        closed,
+        None | Some(Ok(Message::Close(_))) | Some(Err(_))
+    ));
+
+    socket_b.send(Message::Text("ping".into())).await.unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(2), socket_b.next())
+        .await
+        .expect("remaining client stays connected")
+        .unwrap()
+        .unwrap();
+    assert!(matches!(response, Message::Text(text) if text == "pong"));
+}
+
+async fn connect_with_bearer(url: &str, token: &str) -> Ws {
+    let mut request = url.into_client_request().expect("valid WebSocket URL");
+    request
+        .headers_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    tokio_tungstenite::connect_async(request).await.unwrap().0
 }
 
 #[tokio::test]

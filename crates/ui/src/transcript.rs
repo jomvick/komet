@@ -6233,9 +6233,19 @@ impl Transcript {
                             theme,
                         )
                         .map(|badge| {
-                            badge
+                            div()
                                 .id(SharedString::from(format!("{key}-feed")))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
                                 .cursor_pointer()
+                                .child(
+                                    crate::icons::icon(crate::icons::GIT_BRANCH)
+                                        .size(px(11.0))
+                                        .text_color(theme.text_muted),
+                                )
+                                .child(badge)
                                 .on_click(cx.listener(move |_this, _, _, cx| {
                                     // The chip's own click expands its detail;
                                     // opening the tab is the badge's, and stops
@@ -6328,6 +6338,11 @@ impl Transcript {
                     .flex()
                     .flex_col()
                     .overflow_hidden()
+                    .when(tool.subagent_status.is_some(), |el| {
+                        el.pl(px(8.0))
+                            .border_l_1()
+                            .border_color(theme.accent.opacity(0.32))
+                    })
                     .child(
                         chip_header_row(tool, theme, action_is_open, header_badge)
                             .id(SharedString::from(format!("{key}-hdr")))

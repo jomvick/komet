@@ -225,6 +225,17 @@ pub fn restart() -> anyhow::Result<()> {
     }
 }
 
+pub fn restart_if_installed() -> anyhow::Result<bool> {
+    if cfg!(target_os = "macos") && launchd_plist_path()?.exists()
+        || cfg!(target_os = "linux") && systemd_unit_path()?.exists()
+    {
+        restart()?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
 pub fn status() -> anyhow::Result<()> {
     if cfg!(target_os = "macos") {
         let output = Command::new("launchctl")

@@ -51,7 +51,7 @@ use crate::settings::providers::ProvidersPage;
 use crate::settings::security::{SecurityDefaults, SecurityEvent, SecurityPage};
 use crate::settings::shortcuts::{ShortcutsEvent, ShortcutsPage};
 use crate::settings::sync::{SyncEvent, SyncPage};
-use crate::settings::usage::{UsageEvent, UsagePage};
+use crate::settings::usage::UsagePage;
 use crate::settings::voice::{VoiceSettingsEvent, VoiceSettingsPage};
 use crate::settings::wallpaper;
 use crate::settings::{
@@ -357,6 +357,7 @@ pub struct Shell {
     nav: NavHistory,
     /// Consolidated Devices/Security/Files page (Settings → General).
     general_page: Option<Entity<GeneralPage>>,
+    general_page_sub: Option<Subscription>,
     /// Section the next General render should scroll to (set by
     /// [`Shell::open_general`], consumed by `settings_outlet`).
     pending_general_anchor: Option<GeneralAnchor>,
@@ -389,7 +390,6 @@ pub struct Shell {
     files_settings_sub: Option<Subscription>,
     security_sub: Option<Subscription>,
     sync_sub: Option<Subscription>,
-    usage_sub: Option<Subscription>,
     /// Session-row context menu: (chat id, window position).
     chat_menu: popover::Popup<(String, Point<Pixels>)>,
     rename_dialog: Option<RenameChatDialog>,
@@ -445,11 +445,11 @@ pub struct Shell {
     user_menu: popover::Popup<()>,
     /// Inline sidebar error strip (mutation failures); click dismisses.
     sidebar_notice: Option<SharedString>,
-    /// Local lifecycle of an in-app update (macOS bundle swap) — the engine's
-    /// UpdateStatus stream says WHETHER one exists; this says how far the
-    /// download/stage of it has come in this process.
+    /// Local lifecycle of an in-app update — the engine's UpdateStatus stream
+    /// says whether one exists; this tracks download, staging and application.
     update_flow: UpdateFlow,
     update_task: Option<Task<()>>,
+    update_halo_epoch: u64,
     /// Version whose update strip the user dismissed (advisory installs only —
     /// a newer release shows the strip again).
     update_dismissed: Option<String>,
@@ -701,6 +701,10 @@ impl Shell {
                 Route::Settings(SettingsSection::General),
                 Some(GeneralAnchor::Files),
             ),
+            Some("settings/accessibility") => (
+                Route::Settings(SettingsSection::General),
+                Some(GeneralAnchor::Accessibility),
+            ),
             Some("settings/memory") => (Route::Settings(SettingsSection::Memory), None),
             Some("settings/providers") | Some("settings/agents") | Some("settings/harnesses") => {
                 (Route::Settings(SettingsSection::Providers), None)
@@ -821,6 +825,7 @@ impl Shell {
             route,
             nav,
             general_page: None,
+            general_page_sub: None,
             pending_general_anchor,
             devices_page: None,
             archived_page: None,
@@ -847,7 +852,6 @@ impl Shell {
             files_settings_sub: None,
             security_sub: None,
             sync_sub: None,
-            usage_sub: None,
             chat_menu: popover::Popup::default(),
             rename_dialog: None,
             delete_confirm: None,
@@ -881,6 +885,7 @@ impl Shell {
             sidebar_notice: None,
             update_flow: UpdateFlow::Idle,
             update_task: None,
+            update_halo_epoch: 0,
             update_dismissed: None,
             update_modal_version: None,
             update_observed: None,

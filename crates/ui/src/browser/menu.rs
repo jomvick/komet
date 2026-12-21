@@ -56,6 +56,7 @@ pub fn action_shipped(action: BrowserAction) -> bool {
             // PR 8 : dialogue Clear Storage (cookies/cache/site data/history).
             | BrowserAction::ClearStorage
             | BrowserAction::ClearHistory
+            | BrowserAction::ToggleConsole
     )
 }
 
@@ -120,11 +121,7 @@ fn shortcut_label(key: &str) -> SharedString {
     }
 }
 
-/// Les entrées de la capture, dans l'ordre des groupes. `favorite` ne change
-/// que le libellé (« Remove from Favorites »).
-/// Le menu « … » réduit à six entrées (capture utilisateur) : zoom, copier le
-/// lien, ouvrir dans le navigateur, effacer l'historique. Les autres actions
-/// restent disponibles par raccourci ou dans les réglages.
+/// Les entrées du menu « … », dans l'ordre des groupes.
 pub fn all_menu_items(states: &MenuStates, _favorite: bool) -> Vec<MenuItem> {
     vec![
         MenuItem {
@@ -167,6 +164,13 @@ pub fn all_menu_items(states: &MenuStates, _favorite: bool) -> Vec<MenuItem> {
             shortcut: None,
             action: BrowserAction::ClearHistory,
             enabled: states.clear_history,
+            separated: true,
+        },
+        MenuItem {
+            label: "Developer tools".into(),
+            shortcut: Some("F12".into()),
+            action: BrowserAction::ToggleConsole,
+            enabled: true,
             separated: true,
         },
     ]
@@ -270,7 +274,7 @@ mod tests {
     }
 
     #[test]
-    fn menu_items_couvrent_les_six_entrees_dans_l_ordre() {
+    fn menu_items_couvrent_les_sept_entrees_dans_l_ordre() {
         let states = menu_state(true, ZOOM_DEFAULT, false);
         let items = all_menu_items(&states, false);
         let labels: Vec<&str> = items.iter().map(|i| i.label.as_ref()).collect();
@@ -283,6 +287,7 @@ mod tests {
                 "Copy link",
                 "Open in browser",
                 "Clear history",
+                "Developer tools",
             ]
         );
         // Un séparateur ouvre chaque groupe à partir du second.
@@ -292,7 +297,7 @@ mod tests {
             .filter(|(_, i)| i.separated)
             .map(|(ix, _)| ix)
             .collect();
-        assert_eq!(separated, [3, 5]);
+        assert_eq!(separated, [3, 5, 6]);
     }
 
     #[test]

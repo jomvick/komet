@@ -1,3 +1,4 @@
+mod annotations;
 mod cdp;
 mod clear;
 mod downloads;
@@ -11,8 +12,9 @@ mod network;
 mod process;
 mod session;
 
+use annotations::{AnnotationDraft, AnnotationDraftStore, take_selected};
 pub use clear::ClearSelection;
-pub use element::{ElementContext, ElementHover};
+pub use element::{ElementContext, ElementHover, SourceLocation};
 pub use history::{BrowserHistory, clear_history_file, clear_storage_files};
 pub use import::{BrowserSource, ImportResult, ImportedCookie};
 pub use menu::{BrowserAction, MenuItem, MenuStates, action_shipped};
@@ -227,6 +229,8 @@ pub enum BrowserSurfaceEvent {
     NewTab,
     OpenSettings,
     AddElement(Box<ElementContext>),
+    AddAnnotations(Vec<ElementContext>),
+    CloseConfirmed,
     OpenHistoryPanel,
     /// Le preset d'émulation a changé dans la barre device — le shell le
     /// persiste dans `BrowserPrefs.emulation_preset` (`None` = off).
@@ -332,9 +336,17 @@ pub struct BrowserSurface {
     /// Dernière URL effectivement rapportée par Chrome (l'event Page) — la
     /// persistance d'onglets se base dessus, pas sur la cible de la barre.
     reported_url: String,
-    /// Annotations de l'utilisateur (Phase 4) : éléments pris en mode
-    /// sélection, en attente de lecture par l'agent (`browser_annotations`).
-    annotations: Vec<ElementContext>,
+    /// Persistent, per-URL annotation drafts.
+    annotation_store: Option<AnnotationDraftStore>,
+    annotation_drafts: Vec<AnnotationDraft>,
+    annotation_seq: u64,
+    annotation_input: Entity<ComposerInput>,
+    annotation_popup: Option<(ElementContext, Option<u64>)>,
+    annotation_list_open: bool,
+    close_confirmation_open: bool,
+    annotation_captures: HashMap<u64, ElementContext>,
+    annotation_capture_seq: u64,
+    data_dir: Option<PathBuf>,
     show_overlay: bool,
     /// Mode « Add element » : le clic ne part plus dans la page, le survol
     /// affiche contour + pastille, Échap quitte (touche N = badges numérotés).
@@ -437,6 +449,30 @@ impl BrowserSurface {
         });
 
         let console_input = cx.new(|cx| ComposerInput::new("Evaluate JavaScript...", cx));
+        let annotation_input = cx.new(|cx| ComposerInput::new("Describe the issue…", cx));
+        let (annotation_store, annotation_load_error) = match data_dir.as_deref() {
+            Some(data_dir) => match AnnotationDraftStore::load(data_dir) {
+                Ok(store) => (Some(store), None),
+                Err(error) => {
+                    tracing::warn!(%error, "failed to restore browser annotation drafts");
+                    (
+                        None,
+                        Some(format!("Could not restore annotation drafts: {error}")),
+                    )
+                }
+            },
+            None => (None, None),
+        };
+        let annotation_drafts = annotation_store
+            .as_ref()
+            .map(|store| store.drafts(&url))
+            .unwrap_or_default();
+        let annotation_seq = annotation_drafts
+            .iter()
+            .map(|draft| draft.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
 
         // « Find in Page » : contexte PaletteSearch → ↑↓/⏎/Échap non liés
         // dans l'input, ils remontent à la barre flottante (comme les
@@ -612,7 +648,16 @@ impl BrowserSurface {
             screenshot_seq: 0,
             last_screenshot_path: None,
             reported_url: String::new(),
-            annotations: Vec::new(),
+            annotation_store,
+            annotation_drafts,
+            annotation_seq,
+            annotation_input,
+            annotation_popup: None,
+            annotation_list_open: false,
+            close_confirmation_open: false,
+            annotation_captures: HashMap::new(),
+            annotation_capture_seq: 1,
+            data_dir: data_dir.clone(),
             show_overlay: false,
             select_mode: false,
             select_hover: None,
@@ -622,7 +667,7 @@ impl BrowserSurface {
             console_filter: ConsoleFilter::All,
             console_height: 220.0,
             console_drag_anchor: None,
-            status_toast: None,
+            status_toast: annotation_load_error,
             dots_open: false,
             last_viewport: Cell::new((0, 0)),
             visible: true,
@@ -630,8 +675,8 @@ impl BrowserSurface {
             resize_gen: Rc::new(Cell::new(0)),
             resize_fired: Rc::new(Cell::new(0)),
             resize_scheduled: Rc::new(Cell::new(false)),
-            history: data_dir.map(|dir| {
-                let mut store = BrowserHistory::load(&dir);
+            history: data_dir.as_ref().map(|dir| {
+                let mut store = BrowserHistory::load(dir);
                 store.set_retention_days(prefs.history_retention_days);
                 store
             }),
@@ -1083,7 +1128,14 @@ impl BrowserSurface {
     pub fn navigate_to(&mut self, value: String, cx: &mut Context<Self>) {
         match normalize_url_with(&value, &self.search_template()) {
             Ok(url) => {
+                if let Err(error) = self.persist_annotation_drafts() {
+                    self.flash_status(error, cx);
+                    return;
+                }
                 self.url = url.clone();
+                self.load_annotation_drafts(&url);
+                self.annotation_popup = None;
+                self.annotation_list_open = false;
                 self.is_loading = true;
                 self.error = None;
                 self.suggestions.clear();
@@ -1326,15 +1378,138 @@ impl BrowserSurface {
     }
 
     /// Journal console filtré (dernier 100, le plus récent en dernier).
-    /// Annotations en attente : vidées à la lecture (l'agent ne doit pas
-    /// re-recevoir les mêmes). La capture jointe est celle de la dernière
-    /// prise (`last_screenshot_path`), quand elle existe.
-    pub(crate) fn agent_drain_annotations(&mut self) -> Vec<(ElementContext, Option<PathBuf>)> {
-        let shot = self.last_screenshot_path.clone();
-        self.annotations
-            .drain(..)
-            .map(|ctx| (ctx, shot.clone()))
-            .collect()
+    /// Les brouillons non transférés sont disponibles au tool MCP explicite.
+    /// Les retirer ici empêche qu'ils soient livrés aussi par le composer.
+    pub(crate) fn agent_drain_annotations(
+        &mut self,
+    ) -> Result<Vec<(ElementContext, Option<PathBuf>)>, String> {
+        let drafts = std::mem::take(&mut self.annotation_drafts);
+        if let Err(error) = self.persist_annotation_drafts() {
+            self.annotation_drafts = drafts;
+            return Err(error);
+        }
+        Ok(drafts
+            .into_iter()
+            .map(|draft| {
+                let path = draft.context.screenshot_path.as_deref().map(PathBuf::from);
+                (draft.context, path)
+            })
+            .collect())
+    }
+
+    fn load_annotation_drafts(&mut self, page: &str) {
+        self.annotation_drafts = self
+            .annotation_store
+            .as_ref()
+            .map(|store| store.drafts(page))
+            .unwrap_or_default();
+        self.annotation_seq = self
+            .annotation_drafts
+            .iter()
+            .map(|draft| draft.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+    }
+
+    fn persist_annotation_drafts(&mut self) -> Result<(), String> {
+        let Some(store) = self.annotation_store.as_mut() else {
+            return if self.annotation_drafts.is_empty() {
+                Ok(())
+            } else {
+                Err("Annotation draft storage is unavailable".into())
+            };
+        };
+        store
+            .save_page(&self.url, &self.annotation_drafts)
+            .map_err(|error| {
+                tracing::warn!(%error, "failed to persist browser annotation drafts");
+                format!("Could not save annotation drafts: {error}")
+            })
+    }
+
+    fn open_annotation_editor(
+        &mut self,
+        context: ElementContext,
+        editing: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        let comment = if let Some(id) = editing {
+            self.annotation_drafts
+                .iter()
+                .find(|draft| draft.id == id)
+                .map(|draft| draft.context.comment.clone())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        self.annotation_input
+            .update(cx, |input, cx| input.set_text(comment, cx));
+        if editing.is_none() && annotation_capture_is_safe(&context) {
+            let token = self.annotation_capture_seq;
+            self.annotation_capture_seq = self.annotation_capture_seq.saturating_add(1);
+            self.annotation_captures.insert(token, context.clone());
+            self.commands
+                .send(BrowserCommand::CaptureAnnotationScreenshot { token });
+        }
+        self.annotation_popup = Some((context, editing));
+        cx.notify();
+    }
+
+    fn commit_annotation_draft(&mut self, cx: &mut Context<Self>) {
+        let Some((mut context, editing)) = self.annotation_popup.take() else {
+            return;
+        };
+        let previous_drafts = self.annotation_drafts.clone();
+        let comment = self.annotation_input.read(cx).text().trim().to_owned();
+        if comment.is_empty() {
+            self.annotation_popup = Some((context, editing));
+            self.flash_status("Add a comment before saving", cx);
+            return;
+        }
+        context.comment = comment;
+        if let Some(id) = editing {
+            if let Some(draft) = self
+                .annotation_drafts
+                .iter_mut()
+                .find(|draft| draft.id == id)
+            {
+                draft.context = context.clone();
+            }
+        } else {
+            let id = self.annotation_seq;
+            self.annotation_seq = self.annotation_seq.saturating_add(1);
+            self.annotation_drafts.push(AnnotationDraft {
+                id,
+                context: context.clone(),
+                selected: false,
+            });
+        }
+        if let Err(error) = self.persist_annotation_drafts() {
+            self.annotation_drafts = previous_drafts;
+            self.annotation_popup = Some((context, editing));
+            self.flash_status(error, cx);
+            return;
+        }
+        self.flash_status("Annotation draft saved", cx);
+        cx.notify();
+    }
+
+    fn transfer_selected_annotations(&mut self, cx: &mut Context<Self>) {
+        let previous_drafts = self.annotation_drafts.clone();
+        let selected = take_selected(&mut self.annotation_drafts);
+        if selected.is_empty() {
+            return;
+        }
+        let contexts = selected.into_iter().map(|draft| draft.context).collect();
+        if let Err(error) = self.persist_annotation_drafts() {
+            self.annotation_drafts = previous_drafts;
+            self.flash_status(error, cx);
+            return;
+        }
+        cx.emit(BrowserSurfaceEvent::AddAnnotations(contexts));
+        self.flash_status("Selected annotations added to chat", cx);
+        cx.notify();
     }
 
     pub(crate) fn agent_console(&self, level: Option<&str>) -> Vec<(String, String)> {
@@ -1785,6 +1960,13 @@ impl BrowserSurface {
                     self.is_loading = false;
                     let previous_url = self.url.clone();
                     let url_changed = previous_url != url;
+                    if url_changed {
+                        if let Err(error) = self.persist_annotation_drafts() {
+                            self.flash_status(error, cx);
+                        }
+                        self.load_annotation_drafts(&url);
+                        self.annotation_popup = None;
+                    }
                     self.url = url;
                     // Changement de document → les uids du snapshot ne
                     // désignent plus rien : liste invalidée (l'agent reprend
@@ -1880,17 +2062,7 @@ impl BrowserSurface {
                     }
                 }
                 Ok(BrowserEvent::ElementContext(context)) => {
-                    let tag = if context.tag.is_empty() {
-                        "element".to_string()
-                    } else {
-                        context.tag.clone()
-                    };
-                    self.flash_status(format!("Added <{tag}> to chat"), cx);
-                    // Phase 4 : l'annotation est aussi mise à disposition de
-                    // l'agent (outil `browser_annotations`), avec la capture
-                    // la plus récente comme contexte visuel.
-                    self.annotations.push(context.as_ref().clone());
-                    cx.emit(BrowserSurfaceEvent::AddElement(context));
+                    self.open_annotation_editor(*context, None, cx);
                     changed = true;
                 }
                 Ok(BrowserEvent::FindResult { count, index }) => {
@@ -1921,6 +2093,41 @@ impl BrowserSurface {
                         );
                     }
                     self.screenshot_seq += 1;
+                    changed = true;
+                }
+                Ok(BrowserEvent::AnnotationScreenshot { token, bytes }) => {
+                    if let Some(context) = self.annotation_captures.remove(&token) {
+                        let popup_matches = self
+                            .annotation_popup
+                            .as_ref()
+                            .is_some_and(|(popup, _)| same_annotation_target(popup, &context));
+                        let draft_matches = self
+                            .annotation_drafts
+                            .iter()
+                            .rposition(|draft| same_annotation_target(&draft.context, &context));
+                        if (popup_matches || draft_matches.is_some())
+                            && let Some(path) = persist_annotation_crop(
+                                &bytes,
+                                &context,
+                                self.emulation
+                                    .as_ref()
+                                    .map(|device| (device.width, device.height))
+                                    .unwrap_or_else(|| self.last_viewport.get()),
+                                self.data_dir.as_deref(),
+                            )
+                        {
+                            if popup_matches
+                                && let Some((popup, _)) = self.annotation_popup.as_mut()
+                            {
+                                popup.screenshot_path = Some(path);
+                            } else if let Some(index) = draft_matches {
+                                self.annotation_drafts[index].context.screenshot_path = Some(path);
+                                if let Err(error) = self.persist_annotation_drafts() {
+                                    self.flash_status(error, cx);
+                                }
+                            }
+                        }
+                    }
                     changed = true;
                 }
                 Ok(BrowserEvent::DownloadStart { id, filename, url }) => {
@@ -2205,6 +2412,20 @@ impl Drop for BrowserSurface {
 }
 
 impl BrowserSurface {
+    pub(crate) fn has_annotation_drafts(&self) -> bool {
+        !self.annotation_drafts.is_empty()
+    }
+
+    pub(crate) fn request_close_confirmation(&mut self, cx: &mut Context<Self>) {
+        self.close_confirmation_open = true;
+        cx.notify();
+    }
+
+    fn close_after_confirmation(&mut self, cx: &mut Context<Self>) {
+        self.close_confirmation_open = false;
+        cx.emit(BrowserSurfaceEvent::CloseConfirmed);
+    }
+
     /// Dropdown des suggestions sous la barre d'adresse : lignes de 28 px,
     /// titre + hôte, sélection clavier surlignée, clic = naviguer.
     fn render_suggestions(
@@ -3040,6 +3261,98 @@ impl BrowserSurface {
             )
     }
 
+    fn render_close_confirmation(
+        &self,
+        theme: &crate::theme::Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let drafts = self.annotation_drafts.len();
+        let close = cx.entity().clone();
+        div()
+            .id("browser-close-drafts-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::rgb(0x000000).opacity(0.35))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .w(px(340.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.surface)
+                    .p(px(14.0))
+                    .shadow_lg()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(theme.text)
+                            .child("Close browser with unsent annotations?"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(theme.text_muted)
+                            .child(format!(
+                                "{drafts} draft{} will stay saved and be restored when you reopen the browser.",
+                                if drafts == 1 { "" } else { "s" }
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(6.0))
+                            .pt(px(4.0))
+                            .child(
+                                div()
+                                    .id("browser-close-drafts-cancel")
+                                    .h(px(26.0))
+                                    .px(px(10.0))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text)
+                                    .hover(|style| style.bg(crate::theme::ink(0.06)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_confirmation_open = false;
+                                        cx.notify();
+                                    }))
+                                    .child("Keep browsing"),
+                            )
+                            .child(
+                                div()
+                                    .id("browser-close-drafts-confirm")
+                                    .h(px(26.0))
+                                    .px(px(12.0))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.on_accent)
+                                    .bg(theme.accent)
+                                    .hover(|style| style.opacity(0.9))
+                                    .on_click(move |_, _, cx| {
+                                        close.update(cx, |this, cx| {
+                                            this.close_after_confirmation(cx);
+                                        });
+                                    })
+                                    .child("Close browser"),
+                            ),
+                    ),
+            )
+    }
+
     /// Dialogue modal « Clear Storage » : 4 cases (cookies + cache cochées
     /// par défaut), Cancel / Clear. « Global » = tous les sites du profil.
     fn render_clear_dialog(
@@ -3619,6 +3932,328 @@ impl Render for BrowserSurface {
             gpui::Empty.into_any_element()
         };
 
+        let annotation_popup = if let Some((context, editing)) = self.annotation_popup.clone() {
+            let left = (context.x * view.div).clamp(0.0, (view.fw - 316.0).max(0.0));
+            let top = (context.y * view.div + context.height * view.div + 8.0)
+                .clamp(0.0, (view.fh - 210.0).max(0.0));
+            let add = cx.entity().clone();
+            let cancel = cx.entity().clone();
+            let target = if context.text.is_empty() {
+                format!("<{}>", context.tag)
+            } else {
+                format!("<{}> {}", context.tag, context.text)
+            };
+            div()
+                .id("browser-annotation-editor")
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .w(px(300.0))
+                .p(px(10.0))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(theme.border_strong)
+                .bg(theme.surface)
+                .shadow_lg()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .when_some(context.screenshot_path.clone(), |el, path| {
+                    el.child(
+                        gpui::img(PathBuf::from(path))
+                            .w(px(278.0))
+                            .h(px(96.0))
+                            .object_fit(ObjectFit::Cover)
+                            .rounded(px(6.0)),
+                    )
+                })
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme.text_muted)
+                        .line_clamp(2)
+                        .child(target),
+                )
+                .when_some(context.source_location.clone(), |el, location| {
+                    let line = location
+                        .line
+                        .map(|line| format!(":{line}"))
+                        .unwrap_or_default();
+                    let column = location
+                        .column
+                        .map(|column| format!(":{column}"))
+                        .unwrap_or_default();
+                    el.child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(theme.text_muted)
+                            .truncate()
+                            .child(format!("{}{}{}", location.file, line, column)),
+                    )
+                })
+                .child(
+                    div()
+                        .min_h(px(48.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(theme.border)
+                        .px(px(6.0))
+                        .py(px(4.0))
+                        .child(self.annotation_input.clone()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .id("browser-annotation-cancel")
+                                .px(px(9.0))
+                                .py(px(5.0))
+                                .rounded(px(6.0))
+                                .cursor_pointer()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_muted)
+                                .hover(|style| style.bg(crate::theme::ink(0.06)))
+                                .on_click(move |_, _, cx| {
+                                    cancel.update(cx, |this, cx| {
+                                        this.annotation_popup = None;
+                                        cx.notify();
+                                    });
+                                })
+                                .child("Cancel"),
+                        )
+                        .child(
+                            div()
+                                .id("browser-annotation-add")
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(px(6.0))
+                                .cursor_pointer()
+                                .bg(theme.accent)
+                                .text_size(px(11.0))
+                                .text_color(theme.on_accent)
+                                .on_click(move |_, _, cx| {
+                                    add.update(cx, |this, cx| this.commit_annotation_draft(cx));
+                                })
+                                .child(if editing.is_some() { "Save" } else { "Add" }),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            gpui::Empty.into_any_element()
+        };
+
+        let annotation_draft_list = if self.annotation_list_open {
+            let surface = cx.entity().clone();
+            let drafts = self.annotation_drafts.clone();
+            let mut rows = div().flex().flex_col().gap(px(4.0));
+            for draft in drafts {
+                let id = draft.id;
+                let surface_toggle = surface.clone();
+                let surface_edit = surface.clone();
+                let surface_delete = surface.clone();
+                let context = draft.context.clone();
+                let mut title = if draft.context.text.is_empty() {
+                    format!("<{}>", draft.context.tag)
+                } else {
+                    format!("<{}> {}", draft.context.tag, draft.context.text)
+                };
+                if let Some(location) = &draft.context.source_location {
+                    title.push_str(&format!(
+                        " · {}{}{}",
+                        location.file,
+                        location
+                            .line
+                            .map(|line| format!(":{line}"))
+                            .unwrap_or_default(),
+                        location
+                            .column
+                            .map(|column| format!(":{column}"))
+                            .unwrap_or_default(),
+                    ));
+                }
+                rows = rows.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .py(px(3.0))
+                        .child(
+                            div()
+                                .id(("annotation-select", id as usize))
+                                .size(px(16.0))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(4.0))
+                                .border_1()
+                                .border_color(if draft.selected {
+                                    theme.accent
+                                } else {
+                                    theme.border
+                                })
+                                .bg(if draft.selected {
+                                    theme.accent
+                                } else {
+                                    theme.surface
+                                })
+                                .cursor_pointer()
+                                .on_click(move |_, _, cx| {
+                                    surface_toggle.update(cx, |this, cx| {
+                                        let previous_drafts = this.annotation_drafts.clone();
+                                        if let Some(item) = this
+                                            .annotation_drafts
+                                            .iter_mut()
+                                            .find(|item| item.id == id)
+                                        {
+                                            item.selected = !item.selected;
+                                        }
+                                        if let Err(error) = this.persist_annotation_drafts() {
+                                            this.annotation_drafts = previous_drafts;
+                                            this.flash_status(error, cx);
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .when(draft.selected, |el| {
+                                    el.child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(theme.on_accent)
+                                            .child("✓"),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .overflow_hidden()
+                                .text_size(px(10.5))
+                                .text_color(theme.text)
+                                .truncate()
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .id(("annotation-edit", id as usize))
+                                .px(px(5.0))
+                                .py(px(3.0))
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .text_size(px(10.0))
+                                .text_color(theme.text_muted)
+                                .hover(|style| style.bg(crate::theme::ink(0.06)))
+                                .on_click(move |_, _, cx| {
+                                    surface_edit.update(cx, |this, cx| {
+                                        this.open_annotation_editor(context.clone(), Some(id), cx);
+                                    });
+                                })
+                                .child("Edit"),
+                        )
+                        .child(
+                            div()
+                                .id(("annotation-delete", id as usize))
+                                .px(px(5.0))
+                                .py(px(3.0))
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .text_size(px(10.0))
+                                .text_color(theme.danger)
+                                .hover(|style| style.bg(crate::theme::ink(0.06)))
+                                .on_click(move |_, _, cx| {
+                                    surface_delete.update(cx, |this, cx| {
+                                        let previous_drafts = this.annotation_drafts.clone();
+                                        this.annotation_drafts.retain(|item| item.id != id);
+                                        if let Err(error) = this.persist_annotation_drafts() {
+                                            this.annotation_drafts = previous_drafts;
+                                            this.flash_status(error, cx);
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .child("Delete"),
+                        ),
+                );
+            }
+            let transfer = cx.entity().clone();
+            let selected_count = self
+                .annotation_drafts
+                .iter()
+                .filter(|draft| draft.selected)
+                .count();
+            div()
+                .id("browser-annotation-drafts")
+                .absolute()
+                .top(px(8.0))
+                .right(px(8.0))
+                .w(px(300.0))
+                .max_h(px(360.0))
+                .p(px(10.0))
+                .flex()
+                .flex_col()
+                .gap(px(7.0))
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(theme.border_strong)
+                .bg(theme.surface)
+                .shadow_lg()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .text_size(px(12.0))
+                        .text_color(theme.text)
+                        .child(format!(
+                            "Annotation drafts ({})",
+                            self.annotation_drafts.len()
+                        ))
+                        .child(
+                            div()
+                                .id("browser-annotation-drafts-close")
+                                .cursor_pointer()
+                                .text_color(theme.text_muted)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.annotation_list_open = false;
+                                    cx.notify();
+                                }))
+                                .child("×"),
+                        ),
+                )
+                .child(rows)
+                .child(
+                    div()
+                        .id("browser-annotation-transfer")
+                        .flex()
+                        .justify_center()
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .bg(if selected_count > 0 {
+                            theme.accent
+                        } else {
+                            theme.surface_raised
+                        })
+                        .text_size(px(11.0))
+                        .text_color(if selected_count > 0 {
+                            theme.on_accent
+                        } else {
+                            theme.text_muted
+                        })
+                        .on_click(move |_, _, cx| {
+                            transfer.update(cx, |this, cx| this.transfer_selected_annotations(cx));
+                        })
+                        .child(format!("Add selected to chat ({selected_count})")),
+                )
+                .into_any_element()
+        } else {
+            gpui::Empty.into_any_element()
+        };
+
         let page = BrowserViewport {
             child: div()
                 .id("komet-browser-page")
@@ -3751,7 +4386,9 @@ impl Render for BrowserSurface {
                         .child(page_view)
                         .child(overlay_elements)
                         .child(hover_badge)
-                        .child(find_bar);
+                        .child(find_bar)
+                        .child(annotation_popup)
+                        .child(annotation_draft_list);
                     if self.emulation.is_some() {
                         div()
                             .absolute()
@@ -3820,7 +4457,6 @@ impl Render for BrowserSurface {
 
         let entity_select = cx.entity().clone();
         let entity_find = cx.entity().clone();
-        let entity_devtools = cx.entity().clone();
         let entity_clear = cx.entity().clone();
         let entity_dots = cx.entity().clone();
         let entity_fav = cx.entity().clone();
@@ -4225,33 +4861,45 @@ impl Render for BrowserSurface {
                                 });
                             })
                             .child(
-                                crate::icons::icon(icons::TARGET)
-                                    .size(px(13.0))
+                                crate::icons::icon(icons::ANNOTATE_CURSOR)
+                                    .size(px(15.0))
                                     .text_color(if active { theme.accent } else { theme.text_muted }),
                             )
-                            .child("Annoter")
+                            .child("Annotate")
                     })
-                    // « DevTools » : tiroir console (Capture / filtres / resize).
-                    .child(browser_button_toggle(
-                        icons::TERMINAL,
-                        self.show_console,
-                        theme.text_muted,
-                        move |_event, _window, cx| {
-                            entity_devtools.update(cx, |this, cx| {
-                                this.show_console = !this.show_console;
-                                cx.notify();
-                            });
-                        },
-                        hint(
-                            if self.show_console {
-                                "Close developer tools"
+                    .child({
+                        let entity = cx.entity().clone();
+                        let count = self.annotation_drafts.len();
+                        div()
+                            .id("browser-annotation-drafts-toggle")
+                            .h(px(28.0))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .px(px(8.0))
+                            .rounded(px(14.0))
+                            .cursor_pointer()
+                            .bg(if self.annotation_list_open {
+                                crate::theme::wash(0.14)
                             } else {
-                                "Developer tools"
-                            },
-                            None,
-                            None,
-                        ),
-                    ))
+                                crate::theme::ink(0.045)
+                            })
+                            .text_size(px(10.5))
+                            .text_color(if self.annotation_drafts.is_empty() {
+                                theme.text_muted
+                            } else {
+                                theme.accent
+                            })
+                            .hover(|style| style.bg(crate::theme::wash(0.1)))
+                            .on_click(move |_, _, cx| {
+                                entity.update(cx, |this, cx| {
+                                    this.annotation_list_open = !this.annotation_list_open;
+                                    cx.notify();
+                                });
+                            })
+                            .child(format!("Drafts {count}"))
+                    })
                     // "…" overflow menu — same recipe as the header's `+` menu.
                     .child({
                         let mut dots = div()
@@ -4645,6 +5293,9 @@ impl Render for BrowserSurface {
             .when(self.clear_open, |el| {
                 el.child(self.render_clear_dialog(&theme, cx))
             })
+            .when(self.close_confirmation_open, |el| {
+                el.child(self.render_close_confirmation(&theme, cx))
+            })
     }
 }
 
@@ -4708,6 +5359,96 @@ impl Element for BrowserViewport {
     ) {
         self.child.paint(window, cx);
     }
+}
+
+fn annotation_capture_is_safe(context: &ElementContext) -> bool {
+    !context.contains_sensitive
+        && !context.has_visible_form_controls
+        && !matches!(
+            context.tag.to_ascii_lowercase().as_str(),
+            "input" | "textarea" | "select"
+        )
+        && !context.role.eq_ignore_ascii_case("textbox")
+        && !context
+            .attributes
+            .get("type")
+            .is_some_and(|kind| matches!(kind.to_ascii_lowercase().as_str(), "password"))
+}
+
+fn same_annotation_target(left: &ElementContext, right: &ElementContext) -> bool {
+    left.url == right.url
+        && left.selector == right.selector
+        && left.tag == right.tag
+        && (left.x - right.x).abs() < 1.0
+        && (left.y - right.y).abs() < 1.0
+}
+
+fn annotation_crop_bounds(
+    image_width: u32,
+    image_height: u32,
+    viewport: (u32, u32),
+    context: &ElementContext,
+) -> (u32, u32, u32, u32) {
+    let sx = if viewport.0 > 0 {
+        image_width as f32 / viewport.0 as f32
+    } else {
+        1.0
+    };
+    let sy = if viewport.1 > 0 {
+        image_height as f32 / viewport.1 as f32
+    } else {
+        1.0
+    };
+    let element_x = context.x * sx;
+    let element_y = context.y * sy;
+    let element_w = context.width.max(1.0) * sx;
+    let element_h = context.height.max(1.0) * sy;
+    let crop_w = (element_w + 48.0)
+        .clamp(120.0, 640.0)
+        .min(image_width as f32);
+    let crop_h = (element_h + 48.0)
+        .clamp(96.0, 400.0)
+        .min(image_height as f32);
+    let x = (element_x + element_w / 2.0 - crop_w / 2.0)
+        .clamp(0.0, (image_width as f32 - crop_w).max(0.0));
+    let y = (element_y + element_h / 2.0 - crop_h / 2.0)
+        .clamp(0.0, (image_height as f32 - crop_h).max(0.0));
+    let crop_w = (crop_w.round() as u32).clamp(1, image_width.max(1));
+    let crop_h = (crop_h.round() as u32).clamp(1, image_height.max(1));
+    let x = (x.round() as u32).min(image_width.saturating_sub(crop_w));
+    let y = (y.round() as u32).min(image_height.saturating_sub(crop_h));
+    (x, y, crop_w, crop_h)
+}
+
+fn persist_annotation_crop(
+    bytes: &[u8],
+    context: &ElementContext,
+    viewport: (u32, u32),
+    data_dir: Option<&Path>,
+) -> Option<String> {
+    if !annotation_capture_is_safe(context) {
+        return None;
+    }
+    let data_dir = data_dir?;
+    let image = image::load_from_memory(bytes).ok()?;
+    if image.width() == 0 || image.height() == 0 {
+        return None;
+    }
+    let (x, y, width, height) =
+        annotation_crop_bounds(image.width(), image.height(), viewport, context);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let cropped = image::imageops::crop_imm(&image, x, y, width, height).to_image();
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(cropped)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .ok()?;
+    let directory = data_dir.join("browser").join("annotation-crops");
+    std::fs::create_dir_all(&directory).ok()?;
+    let path = directory.join(format!("annotation-{}.png", uuid::Uuid::new_v4()));
+    std::fs::write(&path, png.into_inner()).ok()?;
+    Some(path.to_string_lossy().into_owned())
 }
 
 /// Localise une position souris dans la zone → (x, y) en pixels CSS de la
@@ -5087,6 +5828,58 @@ mod tests {
     use serde_json::json;
 
     use session::{UrlTracker, navigate_error_message};
+
+    #[test]
+    fn annotation_crop_is_bounded_and_sensitive_targets_are_not_captured() {
+        let context = ElementContext {
+            x: 40.0,
+            y: 20.0,
+            width: 20.0,
+            height: 10.0,
+            tag: "button".into(),
+            ..ElementContext::default()
+        };
+        let (x, y, width, height) = annotation_crop_bounds(200, 160, (100, 80), &context);
+        assert!(x + width <= 200 && y + height <= 160);
+        assert!(width <= 640 && height <= 400);
+
+        let sensitive = ElementContext {
+            tag: "input".into(),
+            ..context
+        };
+        assert!(!annotation_capture_is_safe(&sensitive));
+        assert!(!annotation_capture_is_safe(&ElementContext {
+            has_visible_form_controls: true,
+            ..ElementContext::default()
+        }));
+    }
+
+    #[test]
+    fn annotation_crop_saves_a_small_png_preview() {
+        let root = std::env::current_dir()
+            .expect("project directory")
+            .join("target")
+            .join(format!("annotation-crop-{}", uuid::Uuid::new_v4()));
+        let image = image::RgbaImage::from_pixel(800, 600, image::Rgba([1, 2, 3, 255]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        let context = ElementContext {
+            x: 200.0,
+            y: 150.0,
+            width: 60.0,
+            height: 24.0,
+            tag: "button".into(),
+            ..ElementContext::default()
+        };
+        let path = persist_annotation_crop(bytes.get_ref(), &context, (800, 600), Some(&root))
+            .expect("crop should be written");
+        let crop = image::open(&path).unwrap();
+        assert!(crop.width() <= 640);
+        assert!(crop.height() <= 400);
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn normalizes_addresses_and_searches() {

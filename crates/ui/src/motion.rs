@@ -36,6 +36,29 @@ use gpui::{
 
 pub use gpui::AnimationExt;
 
+struct ReducedMotionState {
+    system: bool,
+}
+
+impl Global for ReducedMotionState {}
+
+/// Initialize the persisted preference without overriding the OS accessibility
+/// setting that gpui read when the app started.
+pub fn init_reduced_motion(cx: &mut App, user: bool) {
+    let system = cx.reduce_motion();
+    cx.set_global(ReducedMotionState { system });
+    cx.set_reduce_motion(system || user);
+}
+
+/// Update the persisted preference while always preserving the OS setting.
+pub fn set_reduced_motion(cx: &mut App, user: bool) {
+    let system = cx
+        .try_global::<ReducedMotionState>()
+        .map_or_else(|| cx.reduce_motion(), |state| state.system);
+    cx.set_global(ReducedMotionState { system });
+    cx.set_reduce_motion(system || user);
+}
+
 // ---------------------------------------------------------------------------
 // Pulse clock — frame-synchronized drive for the repeating loaders
 // ---------------------------------------------------------------------------
@@ -693,12 +716,6 @@ pub fn speed_scale() -> f32 {
             .map(|s| s.clamp(0.01, 100.0))
             .unwrap_or(1.0)
     })
-}
-
-/// Global reduced-motion flag. gpui snaps every `with_animation` element when
-/// set (end state for oneshots, rest state for loops) and schedules no frames.
-pub fn set_reduced_motion(cx: &mut App, reduced: bool) {
-    cx.set_reduce_motion(reduced);
 }
 
 /// Read the global reduced-motion flag.

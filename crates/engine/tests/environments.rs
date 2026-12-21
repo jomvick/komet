@@ -5,12 +5,20 @@
 //! token and identity — the same shape `komet serve` produces on a VPS.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use komet_engine::{EngineCore, EnvAddError, EnvHosts, HarnessRegistry, Namespace};
-use komet_proto::{Environment, HarnessId, PairPayload, decode_pair_link, encode_pair_link};
+use komet_proto::{Environment, HarnessId, PAIR_VERSION, PairPayload, encode_pair_link};
 use komet_rpc::{memory_client, methods};
+
+fn auth_stores() -> &'static Mutex<std::collections::HashMap<String, komet_sync_server::ClientAuth>>
+{
+    static STORES: OnceLock<
+        Mutex<std::collections::HashMap<String, komet_sync_server::ClientAuth>>,
+    > = OnceLock::new();
+    STORES.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
 
 fn assemble(dir: &Path, device_id: &str) -> EngineCore {
     std::fs::create_dir_all(dir).expect("create data dir");
@@ -31,22 +39,43 @@ async fn start_server(root: &Path, org_id: &str, user_id: &str, label: &str) -> 
         .await
         .expect("bind sync server");
     let port = listener.local_addr().expect("addr").port();
-    tokio::spawn(komet_sync_server::serve_listener(
+    let identity = komet_sync_server::ServerIdentity {
+        org_id: org_id.into(),
+        user_id: user_id.into(),
+        label: label.into(),
+    };
+    let auth = komet_sync_server::ClientAuth::open(root).expect("client auth");
+    let url = format!("http://127.0.0.1:{port}");
+    auth_stores().lock().unwrap().insert(url.clone(), auth);
+    tokio::spawn(komet_sync_server::serve_listener_with_identity_and_access(
         listener,
         root.to_path_buf(),
         TOKEN.to_string(),
+        Some("test-admin".into()),
+        identity,
     ));
-    format!("http://127.0.0.1:{port}")
+    url
 }
 
 const TOKEN: &str = "env-token";
 
 fn link(url: &str, token: &str, label: &str) -> String {
+    let invitation = if token == TOKEN {
+        auth_stores()
+            .lock()
+            .unwrap()
+            .get(url)
+            .expect("server auth store")
+            .issue_invitation(label)
+            .expect("issue invitation")
+    } else {
+        token.to_string()
+    };
     encode_pair_link(&PairPayload {
-        v: 1,
+        v: PAIR_VERSION,
         label: label.into(),
         url: url.into(),
-        token: token.into(),
+        invitation,
     })
 }
 
@@ -67,11 +96,8 @@ async fn environment_rows_never_reach_the_local_workspace() {
     let url_b = start_server(&dirs.path().join("server-b"), "org-b", "user-b", "VPS B").await;
     let core = assemble(&dirs.path().join("a"), "device-a");
 
-    let env = core
-        .envs
-        .add(&link(&url_b, TOKEN, "VPS B"))
-        .await
-        .expect("add environment");
+    let pairing_link = link(&url_b, TOKEN, "VPS B");
+    let env = core.envs.add(&pairing_link).await.expect("add environment");
     assert_eq!(env.label, "VPS B");
     assert!(env.token.is_empty(), "RPC replies never carry the bearer");
     assert_eq!(env.namespace.as_ref().expect("namespace").org_id, "org-b");
@@ -156,12 +182,8 @@ async fn environment_rows_never_reach_the_local_workspace() {
     assert!(core.env_service(Some("nope")).is_err());
 
     // Pairing twice is the same environment, not a second copy of the host.
-    let again = core
-        .envs
-        .add(&link(&url_b, TOKEN, "VPS B"))
-        .await
-        .expect("second pairing");
-    assert_eq!(again.id, env.id);
+    let replay = core.envs.add(&pairing_link).await;
+    assert!(matches!(replay, Err(EnvAddError::Unauthorized)));
     assert_eq!(core.envs.list().len(), 2, "local + one environment");
 
     // Removing stops serving it; the local workspace is not an environment.
@@ -215,21 +237,28 @@ async fn add_refuses_a_bad_token_and_the_server_already_synced_to() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn two_adds_of_the_same_link_keep_one_runtime() {
+async fn concurrent_redeems_of_one_invitation_have_one_winner() {
     let dirs = tempfile::tempdir().expect("tempdir");
     let url = start_server(&dirs.path().join("server-b"), "org-b", "user-b", "VPS B").await;
     let core = assemble(&dirs.path().join("a"), "device-a");
     let link = link(&url, TOKEN, "VPS B");
 
     let (first, second) = tokio::join!(core.envs.add(&link), core.envs.add(&link));
-    let first = first.expect("first add");
-    let second = second.expect("second add");
-    assert_eq!(first.id, second.id, "the same link pairs once");
+    let successes = usize::from(first.is_ok()) + usize::from(second.is_ok());
+    let failures = [first, second]
+        .into_iter()
+        .filter(|result| matches!(result, Err(EnvAddError::Unauthorized)))
+        .count();
+    assert_eq!(successes, 1, "the single-use invitation has one winner");
+    assert_eq!(failures, 1, "the replay is refused");
     assert_eq!(core.envs.list().len(), 2, "local + one environment");
-    assert!(
-        core.envs.runtime(&first.id).is_some(),
-        "the surviving environment still has its runtime"
-    );
+    let environment = core
+        .envs
+        .list()
+        .into_iter()
+        .find(|env| env.id != "local")
+        .unwrap();
+    assert!(core.envs.runtime(&environment.id).is_some());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -282,10 +311,9 @@ fn frame_text_has_token(envs: &[Environment]) -> bool {
     envs.iter().any(|env| env.token == TOKEN)
 }
 
-/// "Copy link" is re-encoded by the engine: every other reply is redacted, so a
-/// link the UI built from its own rows would silently carry no bearer.
+/// A paired client cannot create a reusable link from its own credential.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn environment_link_re_encodes_a_working_link_for_the_local_connection() {
+async fn environment_link_does_not_re_share_a_client_credential() {
     let dirs = tempfile::tempdir().expect("tempdir");
     let url_b = start_server(&dirs.path().join("server-b"), "org-b", "user-b", "VPS B").await;
     let core = assemble(&dirs.path().join("a"), "device-a");
@@ -296,21 +324,17 @@ async fn environment_link_re_encodes_a_working_link_for_the_local_connection() {
         .expect("add environment");
 
     let local = memory_client(core.rpc_service());
-    let answer = local
+    let error = local
         .call(
             methods::ENVIRONMENT_LINK,
             serde_json::json!({ "id": env.id }),
         )
         .await
-        .expect("a paired environment has a link");
-    let raw = answer
-        .get("link")
-        .and_then(|v| v.as_str())
-        .expect("link field");
-    let payload = decode_pair_link(raw).expect("the copied link decodes");
-    assert_eq!(payload.token, TOKEN, "the copy pastes as a working link");
-    assert_eq!(payload.url, url_b);
-    assert_eq!(payload.label, "VPS B");
+        .expect_err("a client credential must not be re-shared as an invitation");
+    assert!(
+        error.to_string().contains("pairing_invitation_required"),
+        "{error}"
+    );
 
     // The rows the page renders from stay redacted — this method is the one
     // deliberate carry of the secret.
@@ -323,14 +347,16 @@ async fn environment_link_re_encodes_a_working_link_for_the_local_connection() {
         "a listing reply must never carry the bearer"
     );
 
-    // No link for a host we don't have, and none for this computer: the local
-    // row is a switcher entry, not an environment store record.
+    // Neither an unknown host nor this computer yields a pairing invitation.
     for id in ["nope", komet_engine::environments::LOCAL_ENV_ID] {
         let err = local
             .call(methods::ENVIRONMENT_LINK, serde_json::json!({ "id": id }))
             .await
             .expect_err("neither id is a pairable environment");
-        assert!(err.to_string().contains("unknown_environment"), "{err}");
+        assert!(
+            err.to_string().contains("pairing_invitation_required"),
+            "{err}"
+        );
     }
 
     let inside = memory_client(core.env_service(Some(&env.id)).expect("env service"));

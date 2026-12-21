@@ -494,17 +494,96 @@ const DESCRIBE_TEMPLATE: &str = r#"
     if (!el || el === document.body || el === document.documentElement) return null;
     const tag = el.tagName.toLowerCase();
     const attrs = {};
+    const autocomplete = (el.getAttribute('autocomplete') || '').toLowerCase();
+    const sensitive = el.matches('input[type="password"], input[autocomplete*="password"], input[autocomplete="one-time-code"], input[autocomplete^="cc-"]')
+        || autocomplete.includes('current-password')
+        || autocomplete.includes('new-password')
+        || autocomplete.includes('one-time-code')
+        || autocomplete.startsWith('cc-');
+    const sensitive_selector = 'input[type="password"],input[autocomplete*="password"],input[autocomplete="one-time-code"],input[autocomplete^="cc-"]';
+    const page_has_visible_sensitive_field = Array.from(document.querySelectorAll(sensitive_selector)).some(node => {
+        const bounds = node.getBoundingClientRect();
+        return bounds.width > 0 && bounds.height > 0;
+    });
+    const has_visible_form_controls = Array.from(document.querySelectorAll('input,textarea,select,[contenteditable="true"]')).some(node => {
+        const bounds = node.getBoundingClientRect();
+        return bounds.width > 0 && bounds.height > 0 && getComputedStyle(node).visibility !== 'hidden';
+    });
+    const contains_sensitive = sensitive || !!el.querySelector(sensitive_selector) || page_has_visible_sensitive_field;
     for (const name of ['id', 'class', 'name', 'href', 'aria-label', 'data-testid', 'placeholder', 'type']) {
         const v = el.getAttribute(name);
-        if (v != null && v !== '') attrs[name] = String(v).slice(0, 200);
+        if (v != null && v !== '' && !(sensitive && name === 'placeholder')) attrs[name] = String(v).slice(0, 200);
     }
     const rect = el.getBoundingClientRect();
     const clone = el.cloneNode(true);
     clone.querySelectorAll('script,style,noscript').forEach(n => n.remove());
+    const controls = [clone, ...clone.querySelectorAll('input,textarea,select,option')];
+    controls.forEach(n => {
+        n.removeAttribute('value');
+        n.removeAttribute('selected');
+        if (n.tagName === 'TEXTAREA') n.textContent = '';
+    });
     let html = clone.outerHTML || '';
     if (html.length > 1500) html = html.slice(0, 1500);
-    const text = (el.innerText || el.value || el.getAttribute('aria-label') || el.title || el.getAttribute('placeholder') || '')
+    const isEditable = el.matches('input,textarea,select,[contenteditable="true"]') || el.isContentEditable;
+    const text = (isEditable ? '' : (el.innerText || el.getAttribute('aria-label') || el.title || el.getAttribute('placeholder') || ''))
         .replace(/\s+/g, ' ').trim().slice(0, 200);
+    const style = getComputedStyle(el);
+    const computed_styles = {};
+    for (const name of ['display', 'visibility', 'color', 'backgroundColor', 'fontFamily', 'fontSize', 'fontWeight', 'lineHeight', 'borderRadius']) {
+        const value = style[name];
+        if (value) computed_styles[name] = String(value).slice(0, 120);
+    }
+    const source_location = (() => {
+        const safeFile = value => String(value)
+            .replace(/[\u0000-\u001f\u007f]/g, '')
+            .slice(0, 512);
+        const safePosition = (value, allowZero) => {
+            const number = Number(value);
+            return Number.isSafeInteger(number)
+                && number >= (allowZero ? 0 : 1)
+                && number <= 10000000
+                ? number
+                : null;
+        };
+        const fromInspector = node => {
+            const value = node.getAttribute('data-v-inspector');
+            if (!value) return null;
+            const match = value.match(/^(.*):(\d+)(?::(\d+))?$/);
+            if (!match || !match[1]) return null;
+            const line = safePosition(match[2], false);
+            if (line === null) return null;
+            return {
+                file: safeFile(match[1]),
+                line,
+                column: match[3] ? safePosition(match[3], true) : null
+            };
+        };
+        const fromReactFiber = node => {
+            const keys = Object.getOwnPropertyNames(node);
+            const key = keys.find(name => name.startsWith('__reactFiber$'))
+                || keys.find(name => name.startsWith('__reactInternalInstance$'));
+            if (!key) return null;
+            let fiber = node[key];
+            for (let depth = 0; fiber && depth < 40; depth++, fiber = fiber.return) {
+                const source = fiber._debugSource || fiber._debugOwner?._debugSource;
+                const line = source && safePosition(source.lineNumber, false);
+                if (source && typeof source.fileName === 'string' && line !== null) {
+                    return {
+                        file: safeFile(source.fileName),
+                        line,
+                        column: safePosition(source.columnNumber, true)
+                    };
+                }
+            }
+            return null;
+        };
+        for (let node = el, depth = 0; node && depth < 12; node = node.parentElement, depth++) {
+            const location = fromInspector(node) || fromReactFiber(node);
+            if (location) return location;
+        }
+        return null;
+    })();
     return {
         url: location.href,
         title: document.title || '',
@@ -513,6 +592,10 @@ const DESCRIBE_TEMPLATE: &str = r#"
         text: text,
         selector: __selectorOf(el),
         attributes: attrs,
+        computed_styles: computed_styles,
+        source_location: source_location,
+        contains_sensitive: contains_sensitive,
+        has_visible_form_controls: has_visible_form_controls,
         x: rect.x,
         y: rect.y,
         width: rect.width,
@@ -908,6 +991,7 @@ mod tests {
             "text:",
             "selector:",
             "attributes:",
+            "source_location:",
             "outer_html:",
         ] {
             assert!(script.contains(key), "missing key {key}");
@@ -918,6 +1002,18 @@ mod tests {
         assert!(script.contains("querySelectorAll(sel).length === 1"));
         // Scripts/styles retirés du outerHTML.
         assert!(script.contains("script,style,noscript"));
+        assert!(script.contains("removeAttribute('value')"));
+        assert!(script.contains("input[type=\"password\"]"));
+        assert!(script.contains("page_has_visible_sensitive_field"));
+        assert!(script.contains("contains_sensitive:"));
+        assert!(script.contains("has_visible_form_controls:"));
+        assert!(!script.contains("el.value"));
+        assert!(script.contains("computed_styles:"));
+        assert!(script.contains("source_location: source_location"));
+        assert!(script.contains("data-v-inspector"));
+        assert!(script.contains("__reactFiber$"));
+        assert!(script.contains("_debugSource"));
+        assert!(script.contains("safePosition(source.lineNumber, false)"));
     }
 
     #[test]

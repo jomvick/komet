@@ -1,19 +1,21 @@
 use crate::mcp::catalog::{McpHost, SessionSummary, SpaceSummary, TerminalAngle, TerminalRead};
 use crate::terminals::Terminals;
 use crate::{SessionsEngine, WorkspaceHost};
-use komet_proto::TerminalInfo;
+use komet_proto::{TerminalInfo, automation::Automation};
 
 #[derive(Clone)]
 pub struct EngineMcpHost {
     sessions: SessionsEngine,
     workspace: WorkspaceHost,
+    parent_chat_id: String,
 }
 
 impl EngineMcpHost {
-    pub fn new(sessions: SessionsEngine, workspace: WorkspaceHost) -> Self {
+    pub fn new(sessions: SessionsEngine, workspace: WorkspaceHost, parent_chat_id: String) -> Self {
         Self {
             sessions,
             workspace,
+            parent_chat_id,
         }
     }
 
@@ -42,6 +44,24 @@ impl EngineMcpHost {
 
 #[async_trait::async_trait]
 impl McpHost for EngineMcpHost {
+    async fn delegate_task(
+        &self,
+        provider: komet_proto::HarnessId,
+        model: Option<&str>,
+        task: &str,
+    ) -> Result<serde_json::Value, String> {
+        self.sessions
+            .delegate_task(&self.parent_chat_id, provider, model, task)
+            .await
+            .and_then(|status| serde_json::to_value(status).map_err(|error| error.to_string()))
+    }
+
+    fn delegated_task_status(&self, task_id: &str) -> Result<serde_json::Value, String> {
+        self.sessions
+            .delegated_task_status(&self.parent_chat_id, task_id)
+            .and_then(|status| serde_json::to_value(status).map_err(|error| error.to_string()))
+    }
+
     fn add_komet_connector(
         &self,
         config: crate::mcp::McpServerConfig,
@@ -58,6 +78,47 @@ impl McpHost for EngineMcpHost {
     ) -> Result<(), String> {
         self.sessions
             .install_komet_skill(id, name, description, content)
+    }
+
+    fn list_automations(&self) -> Result<Vec<Automation>, String> {
+        self.sessions
+            .automation_service()
+            .ok_or_else(|| "Komet automations are not wired on this engine".to_owned())
+            .map(|service| service.automations())
+    }
+
+    fn create_automation(&self, automation: Automation) -> Result<Automation, String> {
+        automation.validate().map_err(|error| error.to_string())?;
+        if automation.owner_environment_id != crate::environments::LOCAL_ENV_ID {
+            return Err(
+                "Komet Pilot can only create automations owned by this local engine".into(),
+            );
+        }
+        let spaces = self
+            .workspace
+            .read_spaces()
+            .map_err(|error| error.to_string())?;
+        for target in &automation.targets {
+            if target.environment_id != crate::environments::LOCAL_ENV_ID {
+                return Err(format!(
+                    "Komet Pilot cannot route automation target {} outside this local engine",
+                    target.space_id
+                ));
+            }
+            if !spaces.iter().any(|space| {
+                space.id == target.space_id && space.device_id == self.workspace.device_id()
+            }) {
+                return Err(format!(
+                    "automation target project {} is not hosted by this local engine",
+                    target.space_id
+                ));
+            }
+        }
+        self.sessions
+            .automation_service()
+            .ok_or_else(|| "Komet automations are not wired on this engine".to_owned())?
+            .upsert(automation)
+            .map_err(|error| error.to_string())
     }
 
     fn save_custom_acp_agent(

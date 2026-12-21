@@ -11,7 +11,7 @@
 //! in free functions with unit tests; RPC results land in [`Loadable`] slots
 //! rendered as skeletons / inline errors with Retry.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use gpui::{
@@ -361,11 +361,9 @@ pub enum PickerKind {
 /// How a model load is allowed to start (see [`Pickers::ensure_models`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ModelsLoad {
-    /// Render-loop prefetch: fill an absent / Idle slot only.
+    /// Startup/provider prefetch and picker navigation: fill an absent slot
+    /// from the engine's cache-first model catalog.
     Fill,
-    /// Opening the model picker or switching agents asks the engine to probe
-    /// the CLI live, keeping current rows visible until the fresh list returns.
-    LiveRefresh,
     /// Rescan / Retry: drop the slot and probe the CLI live.
     Force,
 }
@@ -393,9 +391,6 @@ pub struct Pickers {
     viewed_harness: Option<HarnessId>,
     harnesses: Loadable<Vec<HarnessDescriptor>>,
     models: HashMap<HarnessId, Loadable<Vec<Model>>>,
-    /// A live refresh requested while the initial cached load was still in
-    /// flight; run it as soon as that load completes.
-    pending_live_refresh: HashSet<HarnessId>,
     refs: Loadable<Vec<RepoRef>>,
     /// Space id the `refs` slot belongs to (invalidated on space change).
     refs_space: Option<String>,
@@ -515,7 +510,6 @@ impl Pickers {
                 // a space switch may land on another device, so refetch.
                 this.harnesses = Loadable::Idle;
                 this.models.clear();
-                this.pending_live_refresh.clear();
             }
             cx.notify();
         });
@@ -581,7 +575,6 @@ impl Pickers {
             viewed_harness: None,
             harnesses: Loadable::Idle,
             models: HashMap::new(),
-            pending_live_refresh: HashSet::new(),
             refs: Loadable::Idle,
             refs_space: None,
             worktrees_only: false,
@@ -968,16 +961,12 @@ impl Pickers {
             // revalidates, keeping stale rows visible until fresh ones land.
             PickerKind::Branch | PickerKind::Checkout => self.ensure_refs(true, cx),
             PickerKind::HarnessModel => {
-                // Force: the enabled set moves under us (Settings → Providers,
-                // possibly from another viewer) — every open revalidates,
-                // keeping current rows visible until the fresh catalog lands.
+                // Force: the enabled set may have changed in Settings →
+                // Providers, so every open revalidates the agent list.
                 self.ensure_harnesses(true, cx);
-                // Force a live catalog for the effective harness while
-                // retaining the current rows until a fresh answer returns.
-                // Prefetch all other offered harnesses in the background.
-                if let Some(effective) = self.effective_harness(cx) {
-                    self.ensure_models(effective, ModelsLoad::LiveRefresh, cx);
-                }
+                // Model catalogs are prefetched with the harness list and
+                // served cache-first; opening the selector must not start a
+                // second live probe or replace ready rows with a loader.
                 self.prefetch_models(cx);
             }
             // Projects, devices, context, and traits are already loaded state.
@@ -1066,43 +1055,31 @@ impl Pickers {
     }
 
     /// Loads `harness`'s model list according to `load` (see [`ModelsLoad`]).
-    /// The RPC goes out with `force: false` unless this is an explicit
-    /// live refresh or Rescan/Retry. Normal prefetch is cache-first; opening
-    /// the model picker forces a live CLI refresh without dropping visible
-    /// cached rows.
+    /// Normal prefetch and picker navigation use the engine's cache-first
+    /// catalog; only an explicit Rescan / Retry bypasses it.
     fn ensure_models(&mut self, harness: HarnessId, load: ModelsLoad, cx: &mut Context<Self>) {
         if load == ModelsLoad::Force {
             // Reset to Idle so the guard below always triggers a fresh probe —
             // Rescan / Retry.
             self.models.insert(harness, Loadable::Idle);
-        } else if load == ModelsLoad::LiveRefresh
-            && matches!(self.models.get(&harness), Some(Loadable::Loading))
-        {
-            self.pending_live_refresh.insert(harness);
-            return;
         } else if self.models.contains_key(&harness) {
-            let reload = match load {
-                // Render-loop prefetch: absent/Idle only — an Error must wait
-                // for an explicit reopen (same render-loop hazard as
-                // `ensure_harnesses`).
-                ModelsLoad::Fill => false,
-                ModelsLoad::LiveRefresh => true,
-                ModelsLoad::Force => false,
-            };
-            if !reload {
-                return;
-            }
+            // Prefetch/navigation only fills an absent slot. An Error waits
+            // for the explicit Retry instead of starting a render loop of RPCs.
+            return;
+        }
+        let force = load == ModelsLoad::Force;
+        if force || !matches!(self.models.get(&harness), Some(Loadable::Ready(_))) {
+            self.models.insert(harness, Loadable::Loading);
         }
         let Some(engine) = self.engine(cx) else {
+            if force {
+                self.models
+                    .insert(harness, Loadable::Error("Engine not connected".to_owned()));
+                cx.notify();
+            }
             return;
         };
         let target = self.space_target(cx);
-        let force = matches!(load, ModelsLoad::LiveRefresh | ModelsLoad::Force);
-        // Stale-while-revalidate: an already-loaded list stays on screen while
-        // the reload runs, so a revalidate never flashes a skeleton.
-        if !matches!(self.models.get(&harness), Some(Loadable::Ready(_))) {
-            self.models.insert(harness, Loadable::Loading);
-        }
         cx.spawn(async move |this, cx| {
             let mut params = serde_json::json!({ "harness": harness, "force": force });
             if let (Some(target), Some(object)) = (&target, params.as_object_mut()) {
@@ -1131,26 +1108,7 @@ impl Pickers {
                         pickers.save_defaults();
                     }
                 }
-                // Stale-while-revalidate: a failed RELOAD never blanks a list
-                // that is already on screen — the known rows stay, and the
-                // timestamp is left alone so the next open retries. A Rescan /
-                // Retry resets the slot to Idle first, so nothing is kept and
-                // the error still surfaces for the reader who asked for it.
-                let keep_previous = matches!(loaded, Loadable::Error(_))
-                    && pickers.models.get(&harness).is_some_and(
-                        |slot| matches!(slot, Loadable::Ready(rows) if !rows.is_empty()),
-                    );
-                if keep_previous {
-                    if let Loadable::Error(err) = &loaded {
-                        tracing::warn!(
-                            ?harness,
-                            error = %err,
-                            "model reload failed, keeping the list on screen"
-                        );
-                    }
-                } else {
-                    pickers.models.insert(harness, loaded);
-                }
+                pickers.models.insert(harness, loaded);
                 // A list that landed while its popover is open re-anchors the
                 // keyboard highlight onto the selected row (it sat at 0 while
                 // loading).
@@ -1158,9 +1116,6 @@ impl Pickers {
                     && pickers.effective_harness(cx) == Some(harness)
                 {
                     pickers.active = pickers.selected_model_index(cx);
-                }
-                if pickers.pending_live_refresh.remove(&harness) {
-                    pickers.ensure_models(harness, ModelsLoad::LiveRefresh, cx);
                 }
                 cx.notify();
             })
@@ -1409,7 +1364,7 @@ impl Pickers {
         self.defaults.harness = Some(harness);
         self.save_defaults();
         self.model_scroll.set_offset(gpui::Point::default());
-        self.ensure_models(harness, ModelsLoad::LiveRefresh, cx);
+        self.ensure_models(harness, ModelsLoad::Fill, cx);
         // Re-anchor the keyboard highlight onto the new harness's selected row.
         self.active = self.selected_model_index(cx);
         cx.notify();
@@ -1421,7 +1376,7 @@ impl Pickers {
         self.hovered_model = None;
         self.traits_preview_hovered = false;
         self.model_scroll.set_offset(gpui::Point::default());
-        self.ensure_models(harness, ModelsLoad::LiveRefresh, cx);
+        self.ensure_models(harness, ModelsLoad::Fill, cx);
         self.active = self.selected_model_index(cx);
         self.model_scroll.scroll_to_item(self.active);
         cx.notify();

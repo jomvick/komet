@@ -290,6 +290,9 @@ pub struct UiSettings {
     /// Session notification chimes (done / awaiting-input). `KOMET_DISABLE_SOUND`
     /// overrides.
     pub sound_enabled: bool,
+    /// Reduce interface animations; the operating system's accessibility
+    /// preference is also respected.
+    pub reduce_motion: bool,
     /// Desktop banner notifications on the same transitions.
     /// `KOMET_DISABLE_NOTIFICATIONS` overrides.
     pub notifications_enabled: bool,
@@ -464,6 +467,7 @@ impl Default for UiSettings {
             project_tree_expanded: true,
             threads_expanded: true,
             sound_enabled: true,
+            reduce_motion: false,
             notifications_enabled: true,
             notifications_background_only: true,
             voice_model: crate::voice::VoiceModel::default(),
@@ -857,6 +861,7 @@ mod tests {
             project_tree_expanded: false,
             threads_expanded: false,
             sound_enabled: false,
+            reduce_motion: true,
             notifications_enabled: false,
             notifications_background_only: false,
             right_pane_width: 700.0,
@@ -929,6 +934,7 @@ mod tests {
         let loaded = UiSettings::load(dir.path());
         assert_eq!(loaded.wallpaper_path, None);
         assert_eq!(loaded.sidebar_width, 300.0);
+        assert!(!loaded.reduce_motion);
         assert!(loaded.threads_expanded);
     }
 

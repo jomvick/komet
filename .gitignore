@@ -24,3 +24,4 @@ crates/harness/tests/fixtures/fake-acp-*.sh
 .superpowers/
 .hoplite/
 .freebuff/
+.aider*

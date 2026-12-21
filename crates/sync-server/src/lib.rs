@@ -14,11 +14,13 @@ use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use tokio::sync::{RwLock, broadcast};
 use tracing::info;
 
+mod auth;
 mod chat_log;
 mod chat_room;
 mod device_relay;
 mod registry;
 
+pub use auth::{ClientAccess, ClientAuth};
 pub use chat_room::ChatHub;
 pub use device_relay::DeviceRelay;
 pub use registry::RegistryRoom;
@@ -28,6 +30,8 @@ pub struct AppState {
     pub data_dir: PathBuf,
     /// Shared bearer token; never empty (see [`require_token`]).
     pub token: String,
+    pub admin_token: Option<String>,
+    pub client_auth: Option<ClientAuth>,
     pub rooms: Arc<RwLock<HashMap<String, Room>>>,
     /// Live device rooms (`/device/{deviceId}/ws`) — routed socket to socket, never
     /// stored in [`Self::rooms`], which is the byte-relay log for document rooms.
@@ -345,12 +349,47 @@ pub fn warn_if_insecure_sync_url(url: &str) {
 }
 
 fn check_auth(state: &AppState, headers: &HeaderMap) -> bool {
-    let got = headers
+    auth_header(headers).is_some_and(|token| authenticate(state, token).is_some())
+}
+
+fn auth_header(headers: &HeaderMap) -> Option<&str> {
+    headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .or_else(|| headers.get("x-komet-token").and_then(|v| v.to_str().ok()));
-    got.is_some_and(|got| constant_time_eq(got.as_bytes(), state.token.as_bytes()))
+        .or_else(|| headers.get("x-komet-token").and_then(|v| v.to_str().ok()))
+}
+
+fn authenticate(state: &AppState, token: &str) -> Option<auth::AuthSession> {
+    if constant_time_eq(token.as_bytes(), state.token.as_bytes()) {
+        return Some(auth::AuthSession {
+            client_id: None,
+            revoked: None,
+        });
+    }
+    state.client_auth.as_ref()?.authorize(token)
+}
+
+fn websocket_auth(
+    state: &AppState,
+    headers: &HeaderMap,
+    query: Option<&str>,
+) -> Option<auth::AuthSession> {
+    auth_header(headers)
+        .and_then(|token| authenticate(state, token))
+        .or_else(|| {
+            if state.admin_token.is_some() {
+                return None;
+            }
+            let token = query.and_then(query_token)?;
+            authenticate(state, token)
+        })
+}
+
+fn query_token(query: &str) -> Option<&str> {
+    query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("token="))
 }
 
 /// Compare two byte strings without stopping at the first difference, so the
@@ -379,6 +418,107 @@ async fn require_bearer(
 
 async fn health() -> impl IntoResponse {
     Json(serde_json::json!({"ok":true}))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PairExchangeRequest {
+    invitation: String,
+    client_name: String,
+}
+
+async fn pair_exchange(
+    State(state): State<AppState>,
+    Json(request): Json<PairExchangeRequest>,
+) -> Response {
+    let Some(auth) = state.client_auth.as_ref() else {
+        return (StatusCode::NOT_FOUND, "pairing unavailable").into_response();
+    };
+    match auth.exchange_invitation(&request.invitation, &request.client_name) {
+        Ok(Some((client, token))) => Json(serde_json::json!({
+            "token": token,
+            "clientId": client.id,
+            "name": client.name,
+        }))
+        .into_response(),
+        Ok(None) => (StatusCode::UNAUTHORIZED, "invalid or expired invitation").into_response(),
+        Err(_) => (StatusCode::BAD_REQUEST, "invalid pairing request").into_response(),
+    }
+}
+
+fn check_admin_auth(state: &AppState, headers: &HeaderMap) -> bool {
+    let got = auth_header(headers);
+    got.zip(state.admin_token.as_deref())
+        .is_some_and(|(got, expected)| constant_time_eq(got.as_bytes(), expected.as_bytes()))
+}
+
+#[derive(serde::Deserialize)]
+struct CreateInvitationRequest {
+    name: String,
+}
+
+async fn create_invitation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<CreateInvitationRequest>,
+) -> Response {
+    if !check_admin_auth(&state, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    let Some(auth) = state.client_auth.as_ref() else {
+        return (
+            StatusCode::NOT_FOUND,
+            "client access management unavailable",
+        )
+            .into_response();
+    };
+    match auth.issue_invitation(&request.name) {
+        Ok(invitation) => Json(serde_json::json!({"invitation": invitation})).into_response(),
+        Err(_) => (StatusCode::BAD_REQUEST, "invalid client name").into_response(),
+    }
+}
+
+async fn list_clients(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !check_admin_auth(&state, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    let Some(auth) = state.client_auth.as_ref() else {
+        return (
+            StatusCode::NOT_FOUND,
+            "client access management unavailable",
+        )
+            .into_response();
+    };
+    match auth.list_clients() {
+        Ok(clients) => Json(clients).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "client list unavailable").into_response(),
+    }
+}
+
+async fn revoke_client(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(client_id): Path<String>,
+) -> Response {
+    if !check_admin_auth(&state, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    let Some(auth) = state.client_auth.as_ref() else {
+        return (
+            StatusCode::NOT_FOUND,
+            "client access management unavailable",
+        )
+            .into_response();
+    };
+    match auth.revoke(&client_id) {
+        Ok(true) => Json(serde_json::json!({"revoked": true})).into_response(),
+        Ok(false) => (StatusCode::NOT_FOUND, "client not found").into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "client revocation failed",
+        )
+            .into_response(),
+    }
 }
 
 /// The environment descriptor: enough for a client to build the room namespace
@@ -410,13 +550,12 @@ async fn ws_handler(
     Path(room): Path<String>,
     query: axum::extract::RawQuery,
 ) -> impl IntoResponse {
-    // Room clients carry the bearer as `?token=` (the protocol the engine's
-    // `RoomClient`/`RegistryClient` speak, and what the registry room
-    // accepted); HTTP routes use the header. Either one authorizes the socket.
-    if !check_auth(&state, &headers) && !check_query_token(&state, query.0.as_deref()) {
+    // Legacy standalone sync servers accept `?token=`. `komet serve` requires
+    // credentials in the Authorization header so proxy access logs stay clean.
+    let Some(session) = websocket_auth(&state, &headers, query.0.as_deref()) else {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized"));
-    }
-    Ok(ws.on_upgrade(move |socket| handle_socket(state, room, socket)))
+    };
+    Ok(ws.on_upgrade(move |socket| handle_socket(state, room, socket, session)))
 }
 
 async fn registry_ws_handler(
@@ -426,10 +565,10 @@ async fn registry_ws_handler(
     Path(room): Path<String>,
     query: axum::extract::RawQuery,
 ) -> impl IntoResponse {
-    if !check_auth(&state, &headers) && !check_query_token(&state, query.0.as_deref()) {
+    let Some(session) = websocket_auth(&state, &headers, query.0.as_deref()) else {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized"));
-    }
-    Ok(ws.on_upgrade(move |socket| handle_registry_socket(state, room, socket)))
+    };
+    Ok(ws.on_upgrade(move |socket| handle_registry_socket(state, room, socket, session)))
 }
 
 /// A device-room socket (`/device/{deviceId}/ws`): a routed transport, not a document
@@ -441,25 +580,34 @@ async fn device_ws_handler(
     Path(room): Path<String>,
     query: axum::extract::RawQuery,
 ) -> impl IntoResponse {
-    if !check_auth(&state, &headers) && !check_query_token(&state, query.0.as_deref()) {
+    let Some(session) = websocket_auth(&state, &headers, query.0.as_deref()) else {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized"));
-    }
+    };
     let relay = state.device.clone();
-    Ok(ws.on_upgrade(move |socket| relay.serve(room, socket, query.0.map(|raw| raw.to_string()))))
+    Ok(ws.on_upgrade(move |socket| {
+        relay.serve(
+            room,
+            socket,
+            query.0.map(|raw| raw.to_string()),
+            session.revoked(),
+        )
+    }))
 }
 
-/// `?token=…` on a WebSocket upgrade. Note for operators: a URL token lands in
-/// reverse-proxy access logs, so keep the proxy's log level off for `/`.
+/// Legacy `?token=…` authentication on standalone sync-server WebSocket upgrades.
+#[cfg(test)]
 fn check_query_token(state: &AppState, query: Option<&str>) -> bool {
-    query.is_some_and(|query| {
-        query
-            .split('&')
-            .find_map(|pair| pair.strip_prefix("token="))
-            .is_some_and(|got| constant_time_eq(got.as_bytes(), state.token.as_bytes()))
-    })
+    query
+        .and_then(query_token)
+        .is_some_and(|token| authenticate(state, token).is_some())
 }
 
-async fn handle_socket(state: AppState, room: String, socket: WebSocket) {
+async fn handle_socket(
+    state: AppState,
+    room: String,
+    socket: WebSocket,
+    session: auth::AuthSession,
+) {
     let (tx, db_path, _lease) = {
         let mut rooms = state.rooms.write().await;
         prune_rooms(&mut rooms);
@@ -539,7 +687,12 @@ async fn handle_socket(state: AppState, room: String, socket: WebSocket) {
         }
     });
 
+    let mut revoked = session.revoked();
     tokio::select! {
+        _ = auth::wait_for_revocation(&mut revoked) => {
+            recv_task.abort();
+            send_task.abort();
+        }
         _ = &mut recv_task => send_task.abort(),
         _ = &mut send_task => recv_task.abort(),
     }
@@ -550,7 +703,12 @@ async fn handle_socket(state: AppState, room: String, socket: WebSocket) {
 /// The `hello` → `state` handshake (with the `seq` cursor) is what lets a client
 /// resync after a lag or a reconnect; `push` merges ops under the server's LWW and
 /// answers with `ack`, broadcasting the winning rows to every client in the room.
-async fn handle_registry_socket(state: AppState, room: String, socket: WebSocket) {
+async fn handle_registry_socket(
+    state: AppState,
+    room: String,
+    socket: WebSocket,
+    session: auth::AuthSession,
+) {
     let (registry, registry_tx, _lease) = {
         let mut rooms = state.rooms.write().await;
         prune_rooms(&mut rooms);
@@ -584,14 +742,17 @@ async fn handle_registry_socket(state: AppState, room: String, socket: WebSocket
     let (direct_tx, mut direct_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let mut device = String::new();
     let mut ready = false;
+    let mut revoked = session.revoked();
 
     loop {
         tokio::select! {
             biased;
+            _ = auth::wait_for_revocation(&mut revoked) => break,
             Some(text) = direct_rx.recv() => {
                 if sender.send(Message::Text(text)).await.is_err() {
                     break;
                 }
+
             }
             frame = rx.recv() => match frame {
                 Ok(text) => {
@@ -822,6 +983,10 @@ pub fn router(state: AppState) -> Router {
     let upload_auth = middleware::from_fn_with_state(state.clone(), require_bearer);
     Router::new()
         .route("/health", get(health))
+        .route("/pair/exchange", post(pair_exchange))
+        .route("/admin/invitations", post(create_invitation))
+        .route("/admin/clients", get(list_clients))
+        .route("/admin/clients/:client_id/revoke", post(revoke_client))
         .route("/env", get(env_descriptor))
         .route("/session/:room/ws", get(ws_handler))
         // chat2 is a sequenced opaque-update log, not the byte relay above:
@@ -886,12 +1051,25 @@ pub async fn serve_listener_with_identity(
     token: String,
     identity: ServerIdentity,
 ) -> anyhow::Result<()> {
+    serve_listener_with_identity_and_access(listener, data_dir, token, None, identity).await
+}
+
+pub async fn serve_listener_with_identity_and_access(
+    listener: tokio::net::TcpListener,
+    data_dir: PathBuf,
+    token: String,
+    admin_token: Option<String>,
+    identity: ServerIdentity,
+) -> anyhow::Result<()> {
     let token = require_token(Some(token))?;
     tokio::fs::create_dir_all(data_dir.join("rooms")).await.ok();
     tokio::fs::create_dir_all(data_dir.join("blobs")).await.ok();
+    let client_auth = ClientAuth::open(&data_dir)?;
     let state = AppState {
         data_dir: data_dir.clone(),
         token,
+        admin_token,
+        client_auth: Some(client_auth),
         rooms: Arc::new(RwLock::new(HashMap::new())),
         device: DeviceRelay::new(),
         chat: ChatHub::new(data_dir),
@@ -926,6 +1104,8 @@ mod tests {
         AppState {
             data_dir: data_dir.to_path_buf(),
             token: TOKEN.to_string(),
+            admin_token: None,
+            client_auth: None,
             rooms: Arc::new(RwLock::new(HashMap::new())),
             device: DeviceRelay::new(),
             chat: ChatHub::new(data_dir.to_path_buf()),
@@ -1147,9 +1327,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn room_upgrade_accepts_the_query_token_the_engine_sends() {
+    async fn standalone_room_upgrade_accepts_legacy_query_tokens() {
         // axum's WebSocketUpgrade extractor needs a real hyper upgrade to run, so the
-        // auth gate is tested directly: the engine's room clients send only `?token=`.
+        // auth gate is tested directly. Standalone sync-server retains this legacy
+        // path; `komet serve` requires a header instead.
         let root = tempfile::tempdir().unwrap();
         let state = test_state(root.path());
         assert!(check_query_token(
@@ -1171,6 +1352,43 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn client_tokens_are_accepted_only_in_websocket_headers() {
+        let root = tempfile::tempdir().unwrap();
+        let auth = ClientAuth::open(root.path()).unwrap();
+        let invitation = auth.issue_invitation("Laptop").unwrap();
+        let (_, client_token) = auth
+            .exchange_invitation(&invitation, "laptop-01")
+            .unwrap()
+            .unwrap();
+        let mut state = test_state(root.path());
+        state.admin_token = Some("admin".into());
+        state.client_auth = Some(auth);
+
+        assert!(
+            websocket_auth(&state, &HeaderMap::new(), Some(&format!("token={TOKEN}"))).is_none(),
+            "per-client servers reject every credential in a logged query string"
+        );
+        assert!(
+            websocket_auth(
+                &state,
+                &HeaderMap::new(),
+                Some(&format!("token={client_token}"))
+            )
+            .is_none(),
+            "a client credential must not be sent in a logged query string"
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            format!("Bearer {client_token}").parse().unwrap(),
+        );
+        assert!(
+            websocket_auth(&state, &headers, None).is_some(),
+            "the same credential is accepted in the Authorization header"
+        );
     }
 
     #[tokio::test]
@@ -1213,6 +1431,102 @@ mod tests {
         assert_eq!(body["orgId"], "org-1");
         assert_eq!(body["userId"], "user-1");
         assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
+    }
+
+    #[tokio::test]
+    async fn pairing_redeems_once_and_revocation_rejects_reconnects() {
+        let root = tempfile::tempdir().unwrap();
+        let auth = ClientAuth::open(root.path()).unwrap();
+        let invitation = auth.issue_invitation("New device").unwrap();
+        let mut state = test_state(root.path());
+        state.admin_token = Some("local-admin-secret".into());
+        state.client_auth = Some(auth);
+        let app = router(state);
+
+        let invalid_secret = "this-invitation-must-not-be-echoed";
+        let invalid = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/pair/exchange")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "invitation": invalid_secret,
+                            "clientName": "laptop-01",
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let invalid_body = invalid.into_body().collect().await.unwrap().to_bytes();
+        assert!(!String::from_utf8_lossy(&invalid_body).contains(invalid_secret));
+
+        let exchange = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/pair/exchange")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "invitation": invitation,
+                            "clientName": "laptop-01",
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exchange.status(), StatusCode::OK);
+        let body = exchange.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let token = body["token"].as_str().unwrap();
+        let client_id = body["clientId"].as_str().unwrap();
+
+        let env = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/env")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(env.status(), StatusCode::OK);
+
+        let revoke = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/admin/clients/{client_id}/revoke"))
+                    .header("authorization", "Bearer local-admin-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(revoke.status(), StatusCode::OK);
+
+        let reconnect = app
+            .oneshot(
+                Request::builder()
+                    .uri("/env")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reconnect.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[test]

@@ -6,7 +6,10 @@ use serde::Serialize;
 
 use crate::composio::{ComposioSession, ComposioTool, is_read_action_slug};
 use komet_memory::{FactKind, FactScope, FactSource, MemoryService, NewMemoryFact};
-use komet_proto::{TerminalCommand, TerminalDelta, TerminalInfo, TerminalScreen, TerminalTail};
+use komet_proto::{
+    TerminalCommand, TerminalDelta, TerminalInfo, TerminalScreen, TerminalTail,
+    automation::{Automation, AutomationMode, AutomationTarget, AutomationTrigger},
+};
 
 const MAX_MEMORY_CLAIMS: usize = 100;
 /// One run cannot fill the shared blackboard: without a per-run cap a single
@@ -156,6 +159,19 @@ pub enum TerminalRead {
 
 #[async_trait::async_trait]
 pub trait McpHost: Send + Sync {
+    /// Start a user-approved task on another enabled provider. The returned
+    /// child id is used by `get_delegated_task` to collect progress/results.
+    async fn delegate_task(
+        &self,
+        _provider: komet_proto::HarnessId,
+        _model: Option<&str>,
+        _task: &str,
+    ) -> Result<serde_json::Value, String> {
+        Err("cross-provider task delegation is not wired on this engine".into())
+    }
+    fn delegated_task_status(&self, _task_id: &str) -> Result<serde_json::Value, String> {
+        Err("delegated task status is not wired on this engine".into())
+    }
     fn list_sessions(&self) -> Vec<SessionSummary>;
     fn session_status(&self, id: &str) -> Option<SessionSummary>;
     fn list_spaces(&self) -> Vec<SpaceSummary>;
@@ -192,6 +208,12 @@ pub trait McpHost: Send + Sync {
         _content: &str,
     ) -> Result<(), String> {
         Err("Komet skills are not wired on this engine".into())
+    }
+    fn list_automations(&self) -> Result<Vec<Automation>, String> {
+        Err("Komet automations are not wired on this engine".into())
+    }
+    fn create_automation(&self, _automation: Automation) -> Result<Automation, String> {
+        Err("Komet automations are not wired on this engine".into())
     }
     /// Run one `browser_*` tool through the visible-Browser bridge
     /// (spec 2026-11-24). `Err(message)` reaches the agent verbatim —
@@ -246,6 +268,31 @@ pub struct McpCatalog {
 impl McpCatalog {
     pub fn komet_default(host: Arc<dyn McpHost>) -> Self {
         let defs = vec![
+            ToolDef {
+                name: "delegate_task".into(),
+                title: "Delegate a task to another provider".into(),
+                description: "Only use this when the user explicitly asked you to delegate work. Starts a separate child session with the selected enabled provider in a new isolated git worktree; the worktree starts from the current branch commit and does not include uncommitted changes. Komet asks the user to approve every delegation. Task instructions are limited to 12,000 characters; collect progress and the bounded final output with get_delegated_task.".into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "provider": {"type": "string", "description": "Enabled provider id, e.g. codex or claude-code."},
+                        "model": {"type": "string", "description": "Optional model id supported by that provider."},
+                        "task": {"type": "string", "description": "The bounded, self-contained task to assign."}
+                    },
+                    "required": ["provider", "task"],
+                    "additionalProperties": false
+                }),
+                readonly: false,
+                composio_slug: None,
+            },
+            ToolDef {
+                name: "get_delegated_task".into(),
+                title: "Get delegated task status".into(),
+                description: "Return status and bounded output for a delegated child of the current session. A child from another parent session is not accessible.".into(),
+                input_schema: obj_schema(&[("taskId", "string")], &["taskId"]),
+                readonly: true,
+                composio_slug: None,
+            },
             ToolDef {
                 name: "list_sessions".into(),
                 title: "List sessions".into(),
@@ -318,6 +365,35 @@ impl McpCatalog {
                         "description": {"type": "string"}, "content": {"type": "string"}
                     },
                     "required": ["id", "content"], "additionalProperties": false
+                }),
+                readonly: false,
+                composio_slug: None,
+            },
+            ToolDef {
+                name: "komet.list_automations".into(),
+                title: "List Komet automations".into(),
+                description: "List local Komet automations by id, name, enabled state, agent, model, trigger and target project IDs. Instructions are omitted. Read-only.".into(),
+                input_schema: obj_schema(&[], &[]),
+                readonly: true,
+                composio_slug: None,
+            },
+            ToolDef {
+                name: "komet.create_automation".into(),
+                title: "Create a Komet automation".into(),
+                description: "Create a local Komet automation for existing local project spaces. This can schedule unattended agent work; Komet always asks the user to approve this action. Trigger values use Komet's tagged shapes: {\"type\":\"manual\"}, {\"type\":\"once\",\"at\":\"RFC3339 timestamp\"}, {\"type\":\"recurring\",\"cadence\":{\"unit\":\"daily\",\"value\":{\"hour\":9,\"minute\":0}},\"timezone\":\"Europe/Paris\"}, or {\"type\":\"event\",\"kind\":\"sessionCompleted\"|\"projectFilesChanged\"}. Recurring schedules use an IANA timezone.".into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "instructions": {"type": "string"},
+                        "harness": {"type": "string", "description": "Harness id exposed by Komet, such as opencode or codex."},
+                        "model": {"type": "string"},
+                        "targetSpaceIds": {"type": "array", "items": {"type": "string"}, "description": "Existing local project-space IDs from list_spaces."},
+                        "trigger": {"type": "object", "description": "Optional trigger; defaults to manual. See the supported tagged forms in the description."},
+                        "mode": {"type": "string", "enum": ["readOnly", "edit"], "description": "Defaults to readOnly; edit runs in Komet's isolated automation worktree."}
+                    },
+                    "required": ["name", "instructions", "harness", "targetSpaceIds"],
+                    "additionalProperties": false
                 }),
                 readonly: false,
                 composio_slug: None,
@@ -548,6 +624,31 @@ impl McpCatalog {
                     .ok_or_else(|| CatalogError::Unknown(name.into()))?;
                 execute_memory_tool(context, tool.name.as_str(), input)
             }
+            "delegate_task" => {
+                let provider = input
+                    .get("provider")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| CatalogError::MissingArg("provider".into()))?;
+                let provider: komet_proto::HarnessId =
+                    serde_json::from_value(serde_json::Value::String(provider.to_owned()))
+                        .map_err(|_| {
+                            CatalogError::ExecutionFailed(format!(
+                                "unknown provider id: {provider}"
+                            ))
+                        })?;
+                let task = string_arg(&input, "task")?;
+                let model = input.get("model").and_then(serde_json::Value::as_str);
+                self.host
+                    .delegate_task(provider, model, task)
+                    .await
+                    .map_err(CatalogError::ExecutionFailed)
+            }
+            "get_delegated_task" => {
+                let task_id = string_arg(&input, "taskId")?;
+                self.host
+                    .delegated_task_status(task_id)
+                    .map_err(CatalogError::ExecutionFailed)
+            }
             "list_sessions" => Ok(serde_json::json!({"sessions": self.host.list_sessions()})),
             "get_session_status" => {
                 let id = input
@@ -681,6 +782,109 @@ impl McpCatalog {
                     .install_komet_skill(id, name, description, content)
                     .map_err(CatalogError::ExecutionFailed)?;
                 Ok(serde_json::json!({"installed": true, "id": id, "scope": "komet"}))
+            }
+            "komet.list_automations" => {
+                let automations = self
+                    .host
+                    .list_automations()
+                    .map_err(CatalogError::ExecutionFailed)?;
+                let summaries = automations
+                    .into_iter()
+                    .map(|automation| {
+                        serde_json::json!({
+                            "id": automation.id,
+                            "name": automation.name,
+                            "enabled": automation.enabled,
+                            "harness": automation.harness,
+                            "model": automation.model,
+                            "trigger": automation.trigger,
+                            "mode": automation.mode,
+                            "targetSpaceIds": automation.targets.into_iter()
+                                .map(|target| target.space_id)
+                                .collect::<Vec<_>>(),
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                Ok(serde_json::json!({"automations": summaries}))
+            }
+            "komet.create_automation" => {
+                let targets = input
+                    .get("targetSpaceIds")
+                    .and_then(serde_json::Value::as_array)
+                    .ok_or_else(|| CatalogError::MissingArg("targetSpaceIds".into()))?
+                    .iter()
+                    .map(|value| {
+                        value
+                            .as_str()
+                            .map(|space_id| AutomationTarget {
+                                environment_id: crate::environments::LOCAL_ENV_ID.to_owned(),
+                                space_id: space_id.to_owned(),
+                            })
+                            .ok_or_else(|| {
+                                CatalogError::ExecutionFailed(
+                                    "targetSpaceIds must contain only strings".into(),
+                                )
+                            })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let trigger = input
+                    .get("trigger")
+                    .cloned()
+                    .map(serde_json::from_value::<AutomationTrigger>)
+                    .transpose()
+                    .map_err(|error| {
+                        CatalogError::ExecutionFailed(format!(
+                            "invalid automation trigger: {error}"
+                        ))
+                    })?
+                    .unwrap_or(AutomationTrigger::Manual);
+                let mode = input
+                    .get("mode")
+                    .cloned()
+                    .map(serde_json::from_value::<AutomationMode>)
+                    .transpose()
+                    .map_err(|error| {
+                        CatalogError::ExecutionFailed(format!("invalid automation mode: {error}"))
+                    })?
+                    .unwrap_or_default();
+                let harness = input
+                    .get("harness")
+                    .cloned()
+                    .ok_or_else(|| CatalogError::MissingArg("harness".into()))
+                    .and_then(|value| {
+                        serde_json::from_value(value).map_err(|error| {
+                            CatalogError::ExecutionFailed(format!(
+                                "invalid automation harness: {error}"
+                            ))
+                        })
+                    })?;
+                let automation = Automation {
+                    id: crate::new_id(),
+                    version: 1,
+                    name: string_arg(&input, "name")?.trim().to_owned(),
+                    instructions: string_arg(&input, "instructions")?.to_owned(),
+                    owner_environment_id: crate::environments::LOCAL_ENV_ID.to_owned(),
+                    harness,
+                    model: input
+                        .get("model")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned),
+                    targets,
+                    trigger,
+                    enabled: true,
+                    mode,
+                    schedule_start_at: None,
+                };
+                let saved = self
+                    .host
+                    .create_automation(automation)
+                    .map_err(CatalogError::ExecutionFailed)?;
+                Ok(serde_json::json!({
+                    "created": true,
+                    "id": saved.id,
+                    "name": saved.name,
+                    "enabled": saved.enabled
+                }))
             }
             "terminal_list" => Ok(serde_json::json!({
                 "terminals": self.host.list_terminals_for_agents()
@@ -1314,12 +1518,16 @@ mod tests {
         assert_eq!(
             names,
             vec![
+                "delegate_task".to_string(),
+                "get_delegated_task".to_string(),
                 "list_sessions".to_string(),
                 "get_session_status".to_string(),
                 "list_spaces".to_string(),
                 "add_custom_acp_agent".to_string(),
                 "komet.add_connector".to_string(),
                 "komet.install_skill".to_string(),
+                "komet.list_automations".to_string(),
+                "komet.create_automation".to_string(),
                 "terminal_list".to_string(),
                 "terminal_read".to_string(),
                 // Browser visible (spec 2026-11-24) — écritures demandées par
@@ -1349,6 +1557,108 @@ mod tests {
                 .await
                 .is_err()
         );
+        assert!(!catalog.is_readonly(
+            "delegate_task",
+            &serde_json::json!({
+                "provider": "codex",
+                "task": "Review this change"
+            })
+        ));
+        assert!(catalog.is_readonly(
+            "get_delegated_task",
+            &serde_json::json!({
+                "taskId": "child"
+            })
+        ));
+    }
+
+    #[derive(Default)]
+    struct AutomationHost {
+        saved: Mutex<Vec<Automation>>,
+    }
+
+    #[async_trait::async_trait]
+    impl McpHost for AutomationHost {
+        fn list_sessions(&self) -> Vec<SessionSummary> {
+            vec![]
+        }
+
+        fn session_status(&self, _id: &str) -> Option<SessionSummary> {
+            None
+        }
+
+        fn list_spaces(&self) -> Vec<SpaceSummary> {
+            vec![]
+        }
+
+        fn list_terminals_for_agents(&self) -> Vec<TerminalInfo> {
+            vec![]
+        }
+
+        fn read_terminal_for_agents(
+            &self,
+            _terminal_id: &str,
+            _angle: &TerminalAngle,
+        ) -> Result<TerminalRead, String> {
+            Err("not available".into())
+        }
+
+        fn list_automations(&self) -> Result<Vec<Automation>, String> {
+            Ok(self.saved.lock().unwrap().clone())
+        }
+
+        fn create_automation(&self, automation: Automation) -> Result<Automation, String> {
+            self.saved.lock().unwrap().push(automation.clone());
+            Ok(automation)
+        }
+    }
+
+    #[tokio::test]
+    async fn pilot_creates_and_lists_automations_while_gating_creation() {
+        let host = Arc::new(AutomationHost::default());
+        let catalog = McpCatalog::komet_default(host.clone());
+        assert!(catalog.is_readonly("komet.list_automations", &serde_json::json!({})));
+        assert!(!catalog.is_readonly("komet.create_automation", &serde_json::json!({})));
+
+        let result = catalog
+            .execute(
+                "komet.create_automation",
+                serde_json::json!({
+                    "name": "Daily review",
+                    "instructions": "Review new issues",
+                    "harness": "opencode",
+                    "targetSpaceIds": ["space-1"],
+                    "trigger": {"type": "manual"},
+                    "mode": "edit"
+                }),
+            )
+            .await
+            .expect("create automation");
+        let id = result["id"].as_str().expect("automation id");
+        let saved = host.saved.lock().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].id, id);
+        assert_eq!(
+            saved[0].owner_environment_id,
+            crate::environments::LOCAL_ENV_ID
+        );
+        assert_eq!(
+            saved[0].targets[0].environment_id,
+            crate::environments::LOCAL_ENV_ID
+        );
+        assert_eq!(saved[0].mode, AutomationMode::Edit);
+        drop(saved);
+
+        let listed = catalog
+            .execute("komet.list_automations", serde_json::json!({}))
+            .await
+            .expect("list automations");
+        assert_eq!(listed["automations"][0]["id"], id);
+        assert_eq!(
+            listed["automations"][0]["targetSpaceIds"],
+            serde_json::json!(["space-1"])
+        );
+        assert!(listed["automations"][0].get("instructions").is_none());
     }
 
     /// Agents read terminals but never write: every terminal tool is read-only

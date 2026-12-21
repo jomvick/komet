@@ -197,14 +197,19 @@ sudo apt install libxcb1 libxkbcommon0 libxkbcommon-x11-0 libdbus-1-3
 sudo dnf install libxcb libxkbcommon libxkbcommon-x11 dbus-libs
 ```
 
-Paste the link in **Komet → Settings → Sync → Add device**, then pick the
-machine from the **Devices** menu at the top of the sidebar to chat on it and
-manage its agents. `--lan` serves plain HTTP, so the dialog asks you to confirm
-you are on a network you control; behind TLS, use
+Paste the temporary, single-use invitation in **Komet → Settings → Sync → Add
+device**, then pick the machine from the **Devices** menu at the top of the
+sidebar to chat on it and manage its agents. Invitations expire after 15 minutes;
+use `komet access invite "Laptop"` to pair another controller. `--lan` serves
+plain HTTP, so the dialog asks you to confirm you are on a network you control;
+behind TLS, use
 `komet serve --public-url https://sync.your-domain.com --install-service`
 instead (or the `https://` URL a tunnel like `instabox port publish` prints).
-The token and namespace are generated once and saved in `~/.komet/serve.json`
-(0600); the link is a secret — it grants the bearer a shell on that machine.
+Separate server/admin credentials and the namespace are generated once and saved
+in `~/.komet/serve.json` (0600); paired controllers receive individually
+revocable credentials. Use `komet access list` and `komet access revoke <id>`
+to manage them. Existing installations must run `komet access migrate` once,
+then pair all controllers again.
 On a VPS, also run `loginctl enable-linger $USER` so the user service keeps
 running after you log out.
 

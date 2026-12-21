@@ -24,6 +24,9 @@ impl Shell {
                 .filter(|(_, chat)| chat.space_id.is_none())
                 .map(|(status, chat)| (status, chat.clone()))
                 .collect::<Vec<_>>();
+            let threads = super::nest_session_rows(threads, |(_, chat)| {
+                (chat.id.clone(), chat.parent_chat_id.clone())
+            });
             (threads, state.selected_chat.clone())
         };
         let total = threads.len();
@@ -138,13 +141,16 @@ impl Shell {
             let time_ago: SharedString =
                 format_time_ago(chat.last_message_at.unwrap_or(chat.created_at), now).into();
             let harness = chat.config.as_ref().map(|config| config.harness);
+            let title = chat.title.clone().unwrap_or_else(|| "New session".into());
+            let title = if chat.parent_chat_id.is_some() {
+                format!("↳ {title}")
+            } else {
+                title
+            };
             rows = rows.child(
                 self.render_chat_row(
                     chat.id.clone(),
-                    transcript::single_line(
-                        &chat.title.clone().unwrap_or_else(|| "New session".into()),
-                    )
-                    .into(),
+                    transcript::single_line(&title).into(),
                     time_ago,
                     "Thread".into(),
                     chat.branch
@@ -512,7 +518,7 @@ impl Shell {
                     } else {
                         theme.text.opacity(0.8)
                     })
-                    .child("Extensions"),
+                    .child("Customize"),
             );
 
         let new_session_active =
@@ -1067,6 +1073,9 @@ impl Shell {
                 rows
             }
         };
+        let rows = super::nest_session_rows(rows, |row| {
+            (row.chat.id.clone(), row.chat.parent_chat_id.clone())
+        });
         let selected = self.state.read(cx).selected_chat.clone();
         let total = rows.len();
         let flat_key = filter.unwrap_or_else(|| "__flat__".to_string());
@@ -1088,12 +1097,20 @@ impl Shell {
                 let harness = row.chat.config.as_ref().map(|c| c.harness);
                 let element = self.render_chat_row(
                     row.chat.id.clone(),
-                    transcript::single_line(
-                        &row.chat
+                    transcript::single_line(&if row.chat.parent_chat_id.is_some() {
+                        format!(
+                            "↳ {}",
+                            row.chat
+                                .title
+                                .clone()
+                                .unwrap_or_else(|| "New session".into())
+                        )
+                    } else {
+                        row.chat
                             .title
                             .clone()
-                            .unwrap_or_else(|| "New session".into()),
-                    )
+                            .unwrap_or_else(|| "New session".into())
+                    })
                     .into(),
                     time_ago,
                     row.folder.into(),
@@ -1316,10 +1333,15 @@ impl Shell {
         let time_ago: SharedString =
             format_time_ago(chat.last_message_at.unwrap_or(chat.created_at), now).into();
         let harness = chat.config.as_ref().map(|config| config.harness);
+        let title = chat.title.clone().unwrap_or_else(|| "New session".into());
+        let title = if chat.parent_chat_id.is_some() {
+            format!("↳ {title}")
+        } else {
+            title
+        };
         self.render_chat_row(
             chat.id.clone(),
-            transcript::single_line(&chat.title.clone().unwrap_or_else(|| "New session".into()))
-                .into(),
+            transcript::single_line(&title).into(),
             time_ago,
             folder.into(),
             branch.map(SharedString::from),
@@ -1399,6 +1421,9 @@ impl Shell {
                             (status, chat, folder, branch)
                         })
                         .collect();
+                    let sessions = super::nest_session_rows(sessions, |(_, chat, _, _)| {
+                        (chat.id.clone(), chat.parent_chat_id.clone())
+                    });
                     SpaceGroup {
                         id: space.id.clone(),
                         name: space.display_name().to_string(),

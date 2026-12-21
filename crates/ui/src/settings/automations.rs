@@ -1,7 +1,8 @@
 //! Local-engine Automations: create manual automations and dispatch runs to local projects.
 
 use gpui::{
-    Context, Entity, EventEmitter, Render, SharedString, Task, Window, div, prelude::*, px,
+    Context, Entity, EventEmitter, Focusable, Render, SharedString, Subscription, Task, Window,
+    div, prelude::*, px,
 };
 use komet_proto::automation::{
     Automation, AutomationMode, AutomationRun, AutomationRunStatus, AutomationTarget,
@@ -10,7 +11,7 @@ use komet_proto::automation::{
 use komet_proto::{HarnessId, Model, Space};
 use komet_rpc::methods;
 
-use crate::composer::ComposerInput;
+use crate::composer::{ComposerInput, ComposerInputEvent};
 use crate::popover;
 use crate::state::AppState;
 use crate::theme::Theme;
@@ -47,6 +48,14 @@ pub const AUTOMATION_TEMPLATES: [AutomationTemplate; 3] = [
         instructions: "Inspect the codebase for concrete, reproducible bugs. Report each finding with its location, why it is a bug, and a minimal reproduction or verification step. Do not modify files.",
     },
 ];
+
+fn template_icon(id: &str) -> &'static str {
+    match id {
+        "issue-triage" => crate::icons::CHECKLIST,
+        "bug-sweep" => crate::icons::DANGER_TRIANGLE,
+        _ => crate::icons::DOCUMENT,
+    }
+}
 
 fn automation_dropdown_height(item_count: usize) -> f32 {
     (item_count.max(1) as f32 * 34.0).min(238.0)
@@ -258,6 +267,8 @@ pub struct AutomationsPage {
     once_input: Entity<ComposerInput>,
     timezone_input: Entity<ComposerInput>,
     debounce_input: Entity<ComposerInput>,
+    prompt_input: Entity<ComposerInput>,
+    _prompt_events: Subscription,
     projects: Vec<Space>,
     selected_targets: Vec<String>,
     project_menu_open: bool,
@@ -285,6 +296,19 @@ impl AutomationsPage {
         let once_input = cx.new(|cx| ComposerInput::new("YYYY-MM-DD HH:MM (UTC)", cx));
         let timezone_input = cx.new(|cx| ComposerInput::new("IANA timezone", cx));
         let debounce_input = cx.new(|cx| ComposerInput::new("Seconds", cx));
+        let prompt_input = cx.new(|cx| {
+            let mut input = ComposerInput::new("Or type what you want your automation to do", cx);
+            input.set_single_line(true, cx);
+            input
+        });
+        let prompt_events = cx.subscribe(
+            &prompt_input,
+            |this: &mut Self, _, event: &ComposerInputEvent, cx| {
+                if matches!(event, ComposerInputEvent::Submitted) {
+                    this.submit_prompt(cx);
+                }
+            },
+        );
         Self {
             state,
             automations: Vec::new(),
@@ -297,6 +321,8 @@ impl AutomationsPage {
             once_input,
             timezone_input,
             debounce_input,
+            prompt_input,
+            _prompt_events: prompt_events,
             projects: Vec::new(),
             selected_targets: Vec::new(),
             project_menu_open: false,
@@ -423,6 +449,32 @@ impl AutomationsPage {
             .update(cx, |input, cx| input.set_text("5", cx));
         self.form_open = true;
         self.error = None;
+        cx.notify();
+    }
+
+    /// Bottom composer: the typed description becomes the automation
+    /// instructions and the create form opens for the remaining choices.
+    fn submit_prompt(&mut self, cx: &mut Context<Self>) {
+        let text = self.prompt_input.read(cx).text().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        self.open_create(cx);
+        let name = text
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .chars()
+            .take(48)
+            .collect::<String>();
+        self.name_input.update(cx, |input, cx| {
+            input.set_text(if name.is_empty() { "Automation" } else { &name }, cx)
+        });
+        self.instructions_input
+            .update(cx, |input, cx| input.set_text(text, cx));
+        self.prompt_input
+            .update(cx, |input, cx| input.set_text("", cx));
         cx.notify();
     }
 
@@ -1365,14 +1417,62 @@ impl Render for AutomationsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx).clone();
         let viewport = window.bounds().size;
-        let mut root = div().id("automations-page").size_full().overflow_y_scroll().child(
-            div().w_full().max_w(px(920.0)).mx_auto().px(px(28.0)).pt(px(18.0)).pb(px(48.0)).flex().flex_col().gap(px(18.0))
-                .child(div().flex().items_start().gap(px(10.0)).child(div().flex_1().child(div().text_size(px(19.0)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(theme.text).child("Automations")).child(div().mt(px(4.0)).text_size(px(12.0)).text_color(theme.text_muted).child("Create agent sessions manually for projects on this device.")))
-                    .child(div().flex().items_center().gap(px(8.0))
-                        .child(div().id("automation-refresh").cursor_pointer().rounded(px(7.0)).border_1().border_color(theme.border).px(px(10.0)).py(px(6.0)).text_size(px(12.0)).text_color(theme.text_muted).on_click(cx.listener(|this, _, _, cx| this.load(cx))).child("Refresh"))
-                        .child(div().id("automation-create-top").cursor_pointer().rounded(px(7.0)).bg(theme.accent).px(px(10.0)).py(px(6.0)).text_size(px(12.0)).text_color(theme.text).on_click(cx.listener(|this, _, _, cx| this.open_create(cx))).child("Create automation"))))
-                .child(div().h(px(1.0)).bg(theme.border.opacity(0.55)))
-        );
+        let mut root = div()
+            .id("automations-page")
+            .size_full()
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(920.0))
+                    .mx_auto()
+                    .px(px(28.0))
+                    .pt(px(20.0))
+                    .pb(px(48.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(18.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .child(
+                                div().flex_1().child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(9.0))
+                                        .child(
+                                            crate::icons::icon(crate::icons::AUTOMATION)
+                                                .size(px(16.0))
+                                                .text_color(theme.text_muted),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(17.0))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(theme.text)
+                                                .child("Automations"),
+                                        ),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .id("automation-refresh")
+                                    .cursor_pointer()
+                                    .rounded(px(7.0))
+                                    .p(px(6.0))
+                                    .hover(|style| style.bg(theme.element_hover))
+                                    .child(
+                                        crate::icons::icon(crate::icons::REFRESH)
+                                            .size(px(14.0))
+                                            .text_color(theme.text_muted),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| this.load(cx))),
+                            ),
+                    )
+                    .child(div().h(px(1.0)).bg(theme.border.opacity(0.55))),
+            );
 
         if let Some(error) = &self.error {
             root = root.child(
@@ -1399,46 +1499,28 @@ impl Render for AutomationsPage {
             root = root.child(
                 div()
                     .w_full()
-                    .max_w(px(860.0))
+                    .max_w(px(720.0))
                     .mx_auto()
                     .px(px(28.0))
-                    .pt(px(48.0))
+                    .pt(px(120.0))
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(10.0))
                     .child(
                         div()
                             .text_size(px(14.0))
                             .text_color(theme.text)
                             .child("Loading automations…"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(theme.text_muted)
-                            .child("Create a new automation while your existing ones load."),
-                    )
-                    .child(
-                        div()
-                            .id("automation-create-loading")
-                            .mt(px(4.0))
-                            .cursor_pointer()
-                            .rounded(px(7.0))
-                            .bg(theme.accent)
-                            .px(px(22.0))
-                            .py(px(8.0))
-                            .text_size(px(12.0))
-                            .text_color(theme.text)
-                            .on_click(cx.listener(|this, _, _, cx| this.open_create(cx)))
-                            .child("Create Automation"),
                     ),
             );
         } else if self.automations.is_empty() {
-            root = root.child(div().w_full().max_w(px(860.0)).mx_auto().px(px(28.0)).pt(px(48.0)).flex().flex_col().items_center().gap(px(10.0))
-                .child(div().text_size(px(16.0)).font_weight(gpui::FontWeight::MEDIUM).text_color(theme.text).child("No automations yet"))
-                .child(div().text_size(px(12.0)).text_color(theme.text_muted).child("Create an automation to start an agent session in a local project."))
-                .child(div().id("automation-create-empty").mt(px(4.0)).cursor_pointer().rounded(px(7.0)).bg(theme.accent).px(px(22.0)).py(px(8.0)).text_size(px(12.0)).text_color(theme.text).on_click(cx.listener(|this, _, _, cx| this.open_create(cx))).child("Create Automation")));
+            root = root.child(div().w_full().max_w(px(720.0)).mx_auto().px(px(28.0)).pt(px(120.0)).flex().flex_col().items_center()
+                .child(div().text_size(px(26.0)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(theme.text).child("Automate anything with Komet"))
+                .child(div().mt(px(10.0)).max_w(px(520.0)).text_center().text_size(px(13.0)).line_height(px(19.0)).text_color(theme.text_muted).child("Run workflows on a schedule or when specific conditions are met, and get results delivered automatically."))
+                .child(div().id("automation-create-hero").mt(px(24.0)).cursor_pointer().flex().items_center().gap(px(7.0)).rounded_full().bg(theme.solid).px(px(18.0)).py(px(8.0)).text_size(px(13.0)).font_weight(gpui::FontWeight::MEDIUM).text_color(theme.on_solid).hover(|style| style.opacity(0.88))
+                    .on_click(cx.listener(|this, _, _, cx| this.open_create(cx)))
+                    .child(crate::icons::icon(crate::icons::PLUS).size(px(13.0)).text_color(theme.on_solid))
+                    .child("Create")));
         } else {
             root = root.child(
                 div()
@@ -1715,17 +1797,174 @@ impl Render for AutomationsPage {
             }
         }
 
-        root = root.child(div().w_full().max_w(px(860.0)).mx_auto().px(px(28.0)).pt(px(42.0)).flex().flex_col().gap(px(10.0))
-            .child(div().flex().items_center().gap(px(8.0)).child(crate::icons::icon(crate::icons::ALT_ARROW_RIGHT).size(px(12.0)).text_color(theme.text_muted)).child(div().text_size(px(13.0)).font_weight(gpui::FontWeight::MEDIUM).text_color(theme.text).child("Built-in templates")).child(div().text_size(px(11.0)).text_color(theme.text_faint).child("3")))
-            .child(div().text_size(px(12.0)).text_color(theme.text_muted).child("Choose a starting point, then review the instructions before creating."))
-            .child(div().flex().gap(px(10.0)).children(AUTOMATION_TEMPLATES.iter().map(|template| {
-                let id = template.id;
-                div().id(SharedString::from(format!("automation-template-{id}"))).flex_1().min_w_0().cursor_pointer().rounded(px(8.0)).border_1().border_color(theme.border).p(px(13.0)).hover(|style| style.bg(theme.surface))
-                    .on_click(cx.listener(move |this, _, _, cx| this.use_template(id, cx)))
-                    .child(div().flex().justify_between().gap(px(8.0)).child(div().text_size(px(12.0)).font_weight(gpui::FontWeight::MEDIUM).text_color(theme.text).child(template.name)).child(div().text_size(px(10.0)).text_color(theme.text_faint).child("Template")))
-                    .child(div().mt(px(7.0)).text_size(px(11.0)).line_height(px(16.0)).text_color(theme.text_muted).child(template.description))
-                    .child(div().mt(px(10.0)).text_size(px(10.0)).text_color(theme.text_faint).child("Manual · Local project"))
-            }))));
+        root = root.child(
+            div()
+                .w_full()
+                .max_w(px(720.0))
+                .mx_auto()
+                .px(px(28.0))
+                .flex()
+                .flex_col()
+                .gap(px(14.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text)
+                        .child("Suggested for you"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(10.0))
+                        .children(AUTOMATION_TEMPLATES.iter().map(|template| {
+                            let id = template.id;
+                            div()
+                                .id(SharedString::from(format!("automation-template-{id}")))
+                                .flex_1()
+                                .min_w_0()
+                                .cursor_pointer()
+                                .rounded(px(12.0))
+                                .p(px(10.0))
+                                .flex()
+                                .flex_col()
+                                .hover(|style| style.bg(theme.surface))
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| this.use_template(id, cx)),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            crate::icons::icon(template_icon(id))
+                                                .size(px(14.0))
+                                                .text_color(theme.text_muted),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(13.0))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme.text)
+                                                .child(template.name),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .mt(px(6.0))
+                                        .text_size(px(12.0))
+                                        .line_height(px(17.0))
+                                        .text_color(theme.text_muted)
+                                        .child(template.description),
+                                )
+                        })),
+                ),
+        );
+
+        let prompt_has_text = !self.prompt_input.read(cx).text().trim().is_empty();
+        let detail_chip = |id: &'static str, icon: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .rounded(px(6.0))
+                .px(px(8.0))
+                .py(px(4.0))
+                .text_size(px(11.0))
+                .text_color(theme.text_muted)
+                .hover(|style| style.bg(theme.element_hover).text_color(theme.text))
+                .child(crate::icons::icon(icon).size(px(12.0)))
+                .child(label)
+                .on_click(cx.listener(|this, _, _, cx| this.open_create(cx)))
+        };
+        root = root.child(
+            div()
+                .w_full()
+                .max_w(px(720.0))
+                .mx_auto()
+                .px(px(28.0))
+                .child(
+                    div()
+                        .rounded(px(16.0))
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.surface_card)
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                let handle = this.prompt_input.read(cx).focus_handle(cx);
+                                window.focus(&handle, cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .px(px(14.0))
+                                .pt(px(12.0))
+                                .pb(px(10.0))
+                                .child(self.prompt_input.clone().into_any_element()),
+                        )
+                        .child(div().mx(px(10.0)).h(px(1.0)).bg(theme.border.opacity(0.6)))
+                        .child(
+                            div()
+                                .bg(theme.bg)
+                                .px(px(10.0))
+                                .py(px(8.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(detail_chip(
+                                    "automation-chip-project",
+                                    crate::icons::FOLDER,
+                                    "Project",
+                                ))
+                                .child(detail_chip(
+                                    "automation-chip-agent",
+                                    crate::icons::WIDGET,
+                                    "Agent",
+                                ))
+                                .child(detail_chip(
+                                    "automation-chip-schedule",
+                                    crate::icons::CLOCK,
+                                    "Schedule",
+                                ))
+                                .child(div().flex_1())
+                                .child(
+                                    div()
+                                        .id("automation-prompt-send")
+                                        .size(px(26.0))
+                                        .rounded_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .bg(if prompt_has_text {
+                                            theme.accent_strong
+                                        } else {
+                                            theme.element_hover
+                                        })
+                                        .when(!prompt_has_text, |el| el.opacity(0.6))
+                                        .child(
+                                            crate::icons::icon(crate::icons::ARROW_UP)
+                                                .size(px(13.0))
+                                                .text_color(if prompt_has_text {
+                                                    theme.on_accent
+                                                } else {
+                                                    theme.text_faint
+                                                }),
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.submit_prompt(cx)),
+                                        ),
+                                ),
+                        ),
+                ),
+        );
 
         if let Some(modal) = self.render_form(viewport, cx) {
             root = root.child(modal);

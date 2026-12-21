@@ -162,6 +162,7 @@ pub fn run_app(config: UiConfig) {
         // palette while settings load.
         let data_dir = config.boot().data_dir.clone();
         let ui_settings = settings::UiSettings::load(&data_dir);
+        motion::init_reduced_motion(cx, ui_settings.reduce_motion);
         settings::wallpaper::init(
             ui_settings.wallpaper_path.clone(),
             ui_settings.background_effect,

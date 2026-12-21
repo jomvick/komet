@@ -133,6 +133,10 @@ pub struct Chat {
     /// dials the room the registry names. Per-chat and instantly revertible.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub room_gen: Option<u32>,
+    /// Parent chat for a Komet-managed delegated task. This forms a
+    /// session-tree edge; `None` is an ordinary top-level chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_chat_id: Option<String>,
 }
 
 impl Chat {
@@ -648,6 +652,39 @@ pub enum GitCheckoutState {
     Error { cwd: String, message: String },
 }
 
+/// One path in the worktree's porcelain-v1 status. `index_status` and
+/// `worktree_status` are the original one-character Git status columns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitFileChange {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    pub index_status: String,
+    pub worktree_status: String,
+    pub staged: bool,
+    pub unstaged: bool,
+}
+
+/// Source Control state captured from the host checkout. `index_tree` binds
+/// commit confirmation to the exact staged index shown to the user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitWorkingTreeStatus {
+    pub branch: String,
+    pub files: Vec<GitFileChange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_tree: Option<String>,
+}
+
+/// Result of a successful native Source Control commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCommitResult {
+    pub sha: String,
+    pub summary: String,
+}
+
 /// Provider-neutral lifecycle state for a code change request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -887,6 +924,13 @@ pub struct UsageTotals {
     pub cached_input_tokens: u64,
     pub output_tokens: u64,
     pub reasoning_tokens: u64,
+    /// Wall-clock span from starting an agent turn to its final usage event.
+    /// Older rows and local logs may not carry a measurable duration.
+    #[serde(default)]
+    pub duration_ms: u64,
+    /// Number of runs that contributed to `duration_ms`.
+    #[serde(default)]
+    pub timed_runs: u64,
 }
 
 impl UsageTotals {
@@ -896,6 +940,8 @@ impl UsageTotals {
         self.cached_input_tokens += other.cached_input_tokens;
         self.output_tokens += other.output_tokens;
         self.reasoning_tokens += other.reasoning_tokens;
+        self.duration_ms += other.duration_ms;
+        self.timed_runs += other.timed_runs;
     }
 }
 
@@ -1545,10 +1591,39 @@ pub struct GitHubPullRequest {
     pub base_ref: String,
     #[serde(default)]
     pub checks: GitHubChecks,
+    /// Failed checks with a link to their details when the CLI exposes one.
+    #[serde(default)]
+    pub failing_checks: Vec<GitHubCheck>,
+    /// Review comments that can be handed to an agent with file/line context.
+    #[serde(default)]
+    pub review_comments: Vec<GitHubReviewComment>,
     /// GitHub's review status: `APPROVED`, `CHANGES_REQUESTED`,
     /// `REVIEW_REQUIRED`, or absent when there is no review decision.
     #[serde(default)]
     pub review_decision: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHubCheck {
+    pub name: String,
+    pub conclusion: String,
+    #[serde(default)]
+    pub details_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHubReviewComment {
+    pub id: u64,
+    pub author: String,
+    pub body: String,
+    pub path: String,
+    #[serde(default)]
+    pub line: Option<u32>,
+    #[serde(default)]
+    pub diff_hunk: String,
+    pub url: String,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

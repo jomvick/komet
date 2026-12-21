@@ -453,6 +453,14 @@ pub fn send_button_mode(run_live: bool, has_text: bool, can_steer: bool) -> Send
     }
 }
 
+fn append_action_prompt(current: &str, prompt: String) -> String {
+    if current.trim().is_empty() {
+        prompt
+    } else {
+        format!("{}\n\n{prompt}", current.trim_end())
+    }
+}
+
 /// Start a state reason with a capital: the block reasons are lowercase status
 /// vocabulary (`reconnecting (2, 2.5s)`), the notice that quotes one is prose.
 fn capitalized(reason: &str) -> String {
@@ -4740,6 +4748,13 @@ impl Composer {
         // The text was handed in, not typed: a draft in the input is not its
         // owner, so the send must leave the input and its files alone.
         self.send(text, false, false, false, cx);
+    }
+
+    pub fn stage_action_prompt(&mut self, prompt: impl Into<String>, cx: &mut Context<Self>) {
+        let prompt = prompt.into();
+        self.input.update(cx, |input, cx| {
+            input.set_text(append_action_prompt(input.text(), prompt), cx);
+        });
     }
 
     /// Resubmit the last full-turn prompt verbatim (the error chip's
@@ -9046,6 +9061,18 @@ impl Render for Composer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn action_prompt_preserves_and_separates_an_existing_draft() {
+        assert_eq!(
+            append_action_prompt("My note \n", "Commit these changes.".into()),
+            "My note\n\nCommit these changes."
+        );
+        assert_eq!(
+            append_action_prompt("  \n", "Commit these changes.".into()),
+            "Commit these changes."
+        );
+    }
 
     #[test]
     fn dictation_is_inserted_at_cursor_without_losing_existing_draft() {

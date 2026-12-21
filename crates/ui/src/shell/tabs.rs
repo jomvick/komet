@@ -459,7 +459,8 @@ impl Shell {
             .children(left_of_pane_actions)
             .children(trailing)
             .children(trailing_overview)
-            .children(trailing_panel_toggle);
+            .children(trailing_panel_toggle)
+            .children(self.render_overview_menu_layer(&theme, cx));
 
         // The unified window titlebar: full-width on the glass shell, ABOVE
         // the inset card. No bottom border — the card's own hairline is the

@@ -11,20 +11,54 @@ use komet_proto::HarnessId;
 use komet_rpc::methods;
 
 use super::*;
-use crate::motion;
+use crate::motion::{self, AnimationExt};
 use crate::popover;
-use crate::state::{ConnectionStatus, EngineHandle};
+use crate::state::{ConnectionStatus, EngineHandle, EngineMode};
 use crate::theme::Theme;
 
-/// In-app update lifecycle (macOS bundle installs; see `render_update_strip`).
+/// In-app update lifecycle for managed Linux and macOS bundle installs.
 pub enum UpdateFlow {
     Idle,
-    Downloading,
+    Downloading {
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+    },
+    Applying,
     /// Staged bundle ready to swap in — one click restarts into it.
     Ready(PathBuf),
     Failed(SharedString),
 }
 
+enum UpdateDownloadEvent {
+    Progress {
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+    },
+    Finished(Result<PathBuf, String>),
+}
+
+fn download_label(version: &str, downloaded: u64, total: Option<u64>) -> SharedString {
+    let downloaded_mb = downloaded as f64 / (1024.0 * 1024.0);
+    match total.filter(|total| *total > 0) {
+        Some(total) => {
+            let total_mb = total as f64 / (1024.0 * 1024.0);
+            let percent = downloaded as f64 / total as f64 * 100.0;
+            format!("Downloading v{version} · {downloaded_mb:.1}/{total_mb:.1} MB ({percent:.0}%)")
+                .into()
+        }
+        None => format!("Downloading v{version} · {downloaded_mb:.1} MB").into(),
+    }
+}
+
+fn restart_halo(color: gpui::Hsla, progress: f32) -> Vec<gpui::BoxShadow> {
+    vec![gpui::BoxShadow {
+        color: color.opacity(0.55 * (1.0 - progress)),
+        offset: gpui::point(px(0.0), px(0.0)),
+        blur_radius: px(10.0 + 26.0 * progress),
+        spread_radius: px(5.0 * progress),
+        inset: false,
+    }]
+}
 pub fn newly_detected_update(
     observed_version: Option<&str>,
     status: &komet_update::UpdateStatus,
@@ -821,10 +855,8 @@ impl Shell {
     }
 
     /// Update strip: shown above the user menu whenever the engine's
-    /// UpdateStatus stream reports a newer release. On a macOS bundle install
-    /// it drives the whole flow — click to download, then click to restart into
-    /// the staged bundle. Elsewhere (managed/source installs) it is advisory
-    /// (`komet update`); click dismisses it for that version.
+    /// UpdateStatus stream reports a newer release. Managed Linux and macOS
+    /// bundle installs can download in-app and apply on explicit restart.
     pub(super) fn render_update_strip(
         &mut self,
         theme: &Theme,
@@ -839,11 +871,20 @@ impl Shell {
             return None;
         }
         let mac_app = matches!(self.install, komet_update::InstallKind::MacApp { .. });
+        let managed_linux = cfg!(target_os = "linux")
+            && matches!(self.install, komet_update::InstallKind::Managed { .. });
 
-        let (label, clickable): (SharedString, bool) = if mac_app {
+        let (label, clickable): (SharedString, bool) = if mac_app || managed_linux {
             match &self.update_flow {
                 UpdateFlow::Idle => (format!("Update available — v{latest}").into(), true),
-                UpdateFlow::Downloading => (format!("Downloading v{latest}…").into(), false),
+                UpdateFlow::Downloading {
+                    downloaded_bytes,
+                    total_bytes,
+                } => (
+                    download_label(&latest, *downloaded_bytes, *total_bytes),
+                    false,
+                ),
+                UpdateFlow::Applying => ("Restarting into update…".into(), false),
                 UpdateFlow::Ready(_) => ("Update ready — restart to apply".into(), true),
                 UpdateFlow::Failed(message) => (format!("Update failed: {message}").into(), true),
             }
@@ -896,7 +937,22 @@ impl Shell {
                 .hover(move |s| s.bg(chip_bg_hover))
                 .on_click(cx.listener(move |this, _, _, cx| this.on_update_strip_click(cx)));
         }
-        Some(strip.into_any_element())
+        if matches!(self.update_flow, UpdateFlow::Applying) && !motion::reduced_motion(cx) {
+            let epoch = self.update_halo_epoch;
+            let color = theme.accent;
+            Some(
+                div()
+                    .child(strip)
+                    .with_animation(
+                        ("update-strip-restart-halo", epoch),
+                        gpui::Animation::new(Duration::from_millis(650)),
+                        move |el, progress| el.shadow(restart_halo(color, progress)),
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            Some(strip.into_any_element())
+        }
     }
 
     /// Reconnect banner (transparency plan Task 10): a thin in-flow strip above
@@ -993,6 +1049,7 @@ impl Shell {
             )));
         let install_hint = match &self.install {
             komet_update::InstallKind::MacApp { .. } => None,
+            komet_update::InstallKind::Managed { .. } if cfg!(target_os = "linux") => None,
             komet_update::InstallKind::Managed { .. } => {
                 Some("This install is managed; run `komet update` to update it.")
             }
@@ -1020,23 +1077,17 @@ impl Shell {
         }
         let action = match kind {
             komet_update::InstallKind::MacApp { .. } if !asset_missing => {
-                let label = match self.update_flow {
-                    UpdateFlow::Downloading => "Downloading…",
-                    UpdateFlow::Ready(_) => "Restart to apply",
-                    _ => "Download and restart",
-                };
-                let enabled = !matches!(self.update_flow, UpdateFlow::Downloading);
-                let mut button = popover::btn_primary(theme, label).id("update-modal-action");
-                if enabled {
-                    button = button.on_click(cx.listener(|this, _, _, cx| {
-                        this.on_update_strip_click(cx);
-                    }));
-                }
-                button
+                self.update_action(theme, cx)
+            }
+            komet_update::InstallKind::Managed { .. }
+                if cfg!(target_os = "linux") && !asset_missing =>
+            {
+                self.update_action(theme, cx)
             }
             _ => popover::btn_primary(theme, "View release notes")
                 .id("update-modal-release")
-                .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&release_url))),
+                .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&release_url)))
+                .into_any_element(),
         };
         card = card.child(
             div()
@@ -1062,10 +1113,47 @@ impl Shell {
         ))
     }
 
-    /// Idle → download; Ready → swap + relaunch; Failed → retry; advisory
-    /// installs → dismiss for this version.
+    fn update_action(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let label = match &self.update_flow {
+            UpdateFlow::Downloading { .. } => "Downloading…",
+            UpdateFlow::Applying => "Restarting…",
+            UpdateFlow::Ready(_) => "Restart to apply",
+            _ => "Download update",
+        };
+        let enabled = !matches!(
+            self.update_flow,
+            UpdateFlow::Downloading { .. } | UpdateFlow::Applying
+        );
+        let mut button = popover::btn_primary(theme, label).id("update-modal-action");
+        if enabled {
+            button = button.on_click(cx.listener(|this, _, _, cx| {
+                this.on_update_strip_click(cx);
+            }));
+        }
+        let applying = matches!(self.update_flow, UpdateFlow::Applying);
+        if applying && !motion::reduced_motion(cx) {
+            let epoch = self.update_halo_epoch;
+            let color = theme.accent;
+            div()
+                .child(button)
+                .with_animation(
+                    ("update-restart-halo", epoch),
+                    gpui::Animation::new(Duration::from_millis(650)),
+                    move |el, progress| el.shadow(restart_halo(color, progress)),
+                )
+                .into_any_element()
+        } else {
+            button.into_any_element()
+        }
+    }
+
+    /// Idle → download; Ready → apply; Failed → retry; advisory installs →
+    /// dismiss for this version.
     pub(super) fn on_update_strip_click(&mut self, cx: &mut Context<Self>) {
-        if !matches!(self.install, komet_update::InstallKind::MacApp { .. }) {
+        let in_app_update = matches!(self.install, komet_update::InstallKind::MacApp { .. })
+            || (cfg!(target_os = "linux")
+                && matches!(self.install, komet_update::InstallKind::Managed { .. }));
+        if !in_app_update {
             self.update_dismissed = self
                 .state
                 .read(cx)
@@ -1077,8 +1165,14 @@ impl Shell {
         }
         match std::mem::replace(&mut self.update_flow, UpdateFlow::Idle) {
             UpdateFlow::Idle | UpdateFlow::Failed(_) => self.begin_update_download(cx),
-            UpdateFlow::Downloading => self.update_flow = UpdateFlow::Downloading,
-            UpdateFlow::Ready(staged) => self.apply_staged_update(staged, cx),
+            downloading @ UpdateFlow::Downloading { .. } => self.update_flow = downloading,
+            applying @ UpdateFlow::Applying => self.update_flow = applying,
+            UpdateFlow::Ready(staged) => match &self.install {
+                komet_update::InstallKind::Managed { .. } if cfg!(target_os = "linux") => {
+                    self.begin_managed_update_apply(staged, cx)
+                }
+                _ => self.apply_staged_update(staged, cx),
+            },
         }
     }
 
@@ -1086,16 +1180,69 @@ impl Shell {
     /// (tokio — reqwest); the strip flips to "restart to apply" when done.
     pub(super) fn begin_update_download(&mut self, cx: &mut Context<Self>) {
         let data_dir = self.data_dir.clone();
-        self.update_flow = UpdateFlow::Downloading;
+        let install = self.install.clone();
+        self.update_flow = UpdateFlow::Downloading {
+            downloaded_bytes: 0,
+            total_bytes: None,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let download = Tokio::spawn(cx, async move {
-            let manifest = komet_update::fetch_latest().await?;
-            komet_update::stage_mac_app(&manifest, &data_dir).await
+            let progress_tx = tx.clone();
+            let result = async {
+                let manifest = komet_update::fetch_latest().await?;
+                match install {
+                    komet_update::InstallKind::Managed { app_root }
+                        if cfg!(target_os = "linux") =>
+                    {
+                        komet_update::stage_headless_with_progress(
+                            &manifest,
+                            &app_root,
+                            move |downloaded_bytes, total_bytes| {
+                                let _ = progress_tx.send(UpdateDownloadEvent::Progress {
+                                    downloaded_bytes,
+                                    total_bytes,
+                                });
+                            },
+                        )
+                        .await
+                    }
+                    komet_update::InstallKind::MacApp { .. } => {
+                        komet_update::stage_mac_app(&manifest, &data_dir).await
+                    }
+                    _ => anyhow::bail!("this installation cannot be updated in the app"),
+                }
+            }
+            .await
+            .map_err(|err: anyhow::Error| format!("{err:#}"));
+            let _ = tx.send(UpdateDownloadEvent::Finished(result));
         });
         self.update_task = Some(cx.spawn(async move |this, cx| {
-            let outcome = match download.await {
-                Ok(Ok(staged)) => Ok(staged),
-                Ok(Err(err)) => Err(format!("{err:#}")),
-                Err(join_err) => Err(join_err.to_string()),
+            let mut outcome = None;
+            while let Some(event) = rx.recv().await {
+                match event {
+                    UpdateDownloadEvent::Progress {
+                        downloaded_bytes,
+                        total_bytes,
+                    } => {
+                        this.update(cx, |shell, cx| {
+                            shell.update_flow = UpdateFlow::Downloading {
+                                downloaded_bytes,
+                                total_bytes,
+                            };
+                            cx.notify();
+                        })
+                        .ok();
+                    }
+                    UpdateDownloadEvent::Finished(result) => {
+                        outcome = Some(result);
+                        break;
+                    }
+                }
+            }
+            let outcome = match (outcome, download.await) {
+                (Some(result), Ok(())) => result,
+                (_, Err(err)) => Err(err.to_string()),
+                (None, Ok(())) => Err("update download ended without a result".into()),
             };
             this.update(cx, |shell, cx| {
                 shell.update_flow = match outcome {
@@ -1106,6 +1253,94 @@ impl Shell {
                     }
                 };
                 cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    fn begin_managed_update_apply(&mut self, staged: PathBuf, cx: &mut Context<Self>) {
+        let staged_version = staged
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        let latest_version = self
+            .state
+            .read(cx)
+            .update
+            .as_ref()
+            .and_then(|status| status.latest_version.as_deref())
+            .unwrap_or("");
+        if staged_version != latest_version {
+            self.begin_update_download(cx);
+            return;
+        }
+        let Some(engine) = self.state.read(cx).local_engine().cloned() else {
+            self.update_flow = UpdateFlow::Failed("The local engine is unavailable.".into());
+            cx.notify();
+            return;
+        };
+        let relaunch_executable = match &self.install {
+            komet_update::InstallKind::Managed { app_root } => {
+                Some(app_root.join("current").join("komet"))
+            }
+            _ => None,
+        };
+        let mode = engine.mode();
+        let delay = if motion::reduced_motion(cx) {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(650)
+        };
+        self.update_halo_epoch = self.update_halo_epoch.wrapping_add(1);
+        self.update_flow = UpdateFlow::Applying;
+        self.update_task = Some(cx.spawn(async move |this, cx| {
+            if !delay.is_zero() {
+                cx.background_executor().timer(delay).await;
+            }
+            let apply = Tokio::spawn(cx, async move {
+                let service_installed =
+                    tokio::task::spawn_blocking(komet_update::user_service_installed)
+                        .await
+                        .map_err(|err| err.to_string())?
+                        .map_err(|err| format!("{err:#}"))?;
+                engine
+                    .client()
+                    .call(methods::APPLY_UPDATE, serde_json::json!({}))
+                    .await
+                    .map_err(|err| err.to_string())?;
+                if matches!(mode, EngineMode::Remote { .. }) && !service_installed {
+                    engine
+                        .client()
+                        .call(methods::STOP_ENGINE, serde_json::json!({}))
+                        .await
+                        .map_err(|err| {
+                            format!("update applied, but the local engine could not stop: {err}")
+                        })?;
+                }
+                Ok::<(), String>(())
+            });
+            let outcome = match apply.await {
+                Ok(result) => result,
+                Err(err) => Err(err.to_string()),
+            };
+            this.update(cx, |shell, cx| match outcome {
+                Ok(()) => {
+                    if let Some(executable) = relaunch_executable {
+                        komet_update::relaunch_executable_after_exit(&executable);
+                        cx.quit();
+                    } else {
+                        shell.update_flow = UpdateFlow::Failed(
+                            "Could not locate the running Komet executable.".into(),
+                        );
+                        cx.notify();
+                    }
+                }
+                Err(message) => {
+                    tracing::warn!(%message, "managed update apply failed");
+                    shell.update_flow = UpdateFlow::Failed(message.into());
+                    cx.notify();
+                }
             })
             .ok();
         }));

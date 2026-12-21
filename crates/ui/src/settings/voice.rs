@@ -1,6 +1,7 @@
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
-use gpui::{Context, EventEmitter, SharedString, Window, div, prelude::*, px};
+use gpui::{Context, EventEmitter, SharedString, Window, div, prelude::*, px, relative};
 
 use crate::icons;
 use crate::settings::widgets;
@@ -23,6 +24,9 @@ pub struct VoiceSettingsPage {
     removing: Option<VoiceModel>,
     progress: Option<VoiceInstallProgress>,
     error: Option<String>,
+    test_capture: Option<crate::voice::VoiceCapture>,
+    test_started_at: Option<Instant>,
+    input_level: f32,
 }
 
 impl EventEmitter<VoiceSettingsEvent> for VoiceSettingsPage {}
@@ -37,6 +41,9 @@ impl VoiceSettingsPage {
             removing: None,
             progress: None,
             error: None,
+            test_capture: None,
+            test_started_at: None,
+            input_level: 0.0,
         }
     }
 
@@ -106,6 +113,62 @@ impl VoiceSettingsPage {
         cx.notify();
     }
 
+    fn toggle_mic_test(&mut self, cx: &mut Context<Self>) {
+        if self.test_capture.is_some() {
+            self.stop_mic_test(cx);
+            return;
+        }
+
+        match crate::voice::VoiceCapture::start() {
+            Ok(capture) => {
+                self.test_capture = Some(capture);
+                self.test_started_at = Some(Instant::now());
+                self.input_level = 0.0;
+                self.error = None;
+                cx.notify();
+                cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(100))
+                            .await;
+                        let keep_running = this
+                            .update(cx, |this, cx| {
+                                let Some(capture) = this.test_capture.as_ref() else {
+                                    return false;
+                                };
+                                this.input_level = capture.input_level();
+                                let timed_out = this.test_started_at.is_some_and(|started| {
+                                    started.elapsed() >= Duration::from_secs(10)
+                                });
+                                if timed_out {
+                                    this.stop_mic_test(cx);
+                                } else {
+                                    cx.notify();
+                                }
+                                !timed_out
+                            })
+                            .unwrap_or(false);
+                        if !keep_running {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            }
+            Err(error) => {
+                self.error = Some(error.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    fn stop_mic_test(&mut self, cx: &mut Context<Self>) {
+        self.test_capture = None;
+        self.test_started_at = None;
+        self.input_level = 0.0;
+        cx.notify();
+    }
+
     fn format_bytes(bytes: u64) -> String {
         if bytes >= 1_000_000_000 {
             format!("{:.1} GB", bytes as f64 / 1_000_000_000.0)
@@ -125,6 +188,9 @@ impl Render for VoiceSettingsPage {
         let busy = installing.is_some() || removing.is_some();
         let progress = self.progress;
         let error = self.error.clone();
+        let test_active = self.test_capture.is_some();
+        let input_level = self.input_level;
+        let toggle_mic_test = cx.listener(|this, _, _, cx| this.toggle_mic_test(cx));
 
         let profiles =
             div()
@@ -136,7 +202,7 @@ impl Render for VoiceSettingsPage {
                     let installed = model.is_installed(&self.data_dir);
                     let downloading = installing == Some(model);
                     let is_removing = removing == Some(model);
-                    let progress_text = if downloading {
+                    let model_status = if downloading {
                         match progress {
                             Some(VoiceInstallProgress::Downloading {
                                 downloaded_bytes,
@@ -161,24 +227,40 @@ impl Render for VoiceSettingsPage {
                             }
                             None => "Preparing download…".to_owned(),
                         }
-                    } else if installed {
-                        "Installed on this device".to_owned()
                     } else {
-                        match model {
-                            VoiceModel::ParakeetInt8 => "Recommended · about 465 MB".to_owned(),
-                            VoiceModel::ParakeetFp32 => "Optional · about 2.55 GB".to_owned(),
-                        }
+                        let size = match model {
+                            VoiceModel::ParakeetInt8 => "~465 MB",
+                            VoiceModel::ParakeetFp32 => "~2.55 GB",
+                        };
+                        format!(
+                            "{} · {size}",
+                            if installed {
+                                "Installed"
+                            } else {
+                                "Not installed"
+                            }
+                        )
                     };
-                    let select_model = cx.listener(move |this, _, _, cx| this.select(model, cx));
+                    let select_model = cx.listener(move |this, _, _, cx| {
+                        this.select(model, cx);
+                    });
                     let install_model = cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
                         this.start_install(model, cx);
                     });
-                    let cancel_install = cx.listener(|this, _, _, cx| this.cancel_install(cx));
+                    let cancel_install = cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.cancel_install(cx);
+                    });
                     let remove_model = cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
                         this.request_remove(model, cx);
                     });
                     widgets::section_card(&theme).child(
                         widgets::card_row(&theme, false)
+                            .id(SharedString::from(format!("voice-model-{}", model.slug())))
+                            .cursor_pointer()
+                            .on_click(select_model)
                             .child(widgets::row_tile(
                                 &theme,
                                 if installed {
@@ -198,7 +280,11 @@ impl Render for VoiceSettingsPage {
                                         &theme,
                                         vec![
                                             div()
-                                                .child(SharedString::from(progress_text))
+                                                .child(if active {
+                                                    SharedString::from("Selected")
+                                                } else {
+                                                    SharedString::from("Click to use for dictation")
+                                                })
                                                 .into_any_element(),
                                         ],
                                     )),
@@ -206,62 +292,110 @@ impl Render for VoiceSettingsPage {
                             .child(
                                 div()
                                     .id(SharedString::from(format!(
-                                        "voice-select-{}",
-                                        model.slug()
-                                    )))
-                                    .px(px(10.0))
-                                    .py(px(6.0))
-                                    .rounded(px(7.0))
-                                    .text_size(px(11.0))
-                                    .text_color(if active {
-                                        theme.on_accent
-                                    } else {
-                                        theme.text_muted
-                                    })
-                                    .when(active, |el| el.bg(theme.accent))
-                                    .when(!active, |el| el.bg(theme.surface_raised))
-                                    .cursor_pointer()
-                                    .on_click(select_model)
-                                    .child(if active { "Selected" } else { "Select" }),
-                            )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!(
                                         "voice-install-{}",
                                         model.slug()
                                     )))
-                                    .min_w(px(112.0))
-                                    .px(px(10.0))
-                                    .py(px(6.0))
-                                    .rounded(px(7.0))
-                                    .text_size(px(11.0))
-                                    .text_color(theme.text)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_muted)
+                                            .child(SharedString::from(model_status)),
+                                    )
+                                    .when(installed && !is_removing, |el| {
+                                        el.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "voice-remove-{}",
+                                                    model.slug()
+                                                )))
+                                                .size(px(30.0))
+                                                .rounded(px(7.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_color(theme.text_muted)
+                                                .when(!busy, |el| {
+                                                    el.cursor_pointer()
+                                                        .bg(theme.surface_raised)
+                                                        .hover(|s| widgets::ghost_hover(&theme, s))
+                                                        .on_click(remove_model)
+                                                })
+                                                .when(busy, |el| el.opacity(0.55))
+                                                .child(
+                                                    crate::icons::icon(
+                                                        icons::TRASH_BIN_MINIMALISTIC,
+                                                    )
+                                                    .size(px(15.0)),
+                                                ),
+                                        )
+                                    })
+                                    .when(is_removing, |el| {
+                                        el.child(
+                                            div()
+                                                .px(px(10.0))
+                                                .py(px(6.0))
+                                                .text_size(px(11.0))
+                                                .text_color(theme.text_muted)
+                                                .child("Removing…"),
+                                        )
+                                    })
                                     .when(!installed && !downloading && !busy, |el| {
-                                        el.cursor_pointer()
-                                            .bg(theme.surface_raised)
-                                            .on_click(install_model)
+                                        el.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "voice-download-{}",
+                                                    model.slug()
+                                                )))
+                                                .size(px(30.0))
+                                                .rounded(px(7.0))
+                                                .bg(theme.surface_raised)
+                                                .text_color(theme.text)
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .hover(|s| widgets::ghost_hover(&theme, s))
+                                                .on_click(install_model)
+                                                .child(
+                                                    crate::icons::icon(icons::ARROW_DOWN)
+                                                        .size(px(13.0)),
+                                                ),
+                                        )
                                     })
-                                    .when(downloading && !cancelling, |el| {
-                                        el.cursor_pointer()
-                                            .bg(theme.surface_raised)
-                                            .on_click(cancel_install)
+                                    .when(downloading, |el| {
+                                        el.child(
+                                            div()
+                                                .id("voice-cancel-install")
+                                                .px(px(10.0))
+                                                .py(px(6.0))
+                                                .rounded(px(7.0))
+                                                .text_size(px(11.0))
+                                                .text_color(theme.text)
+                                                .when(!cancelling, |el| {
+                                                    el.cursor_pointer()
+                                                        .bg(theme.surface_raised)
+                                                        .on_click(cancel_install)
+                                                })
+                                                .when(cancelling, |el| el.opacity(0.65))
+                                                .child(if cancelling {
+                                                    "Canceling…"
+                                                } else {
+                                                    "Cancel"
+                                                }),
+                                        )
                                     })
-                                    .when(installed && !is_removing && !busy, |el| {
-                                        el.cursor_pointer()
-                                            .bg(theme.surface_raised)
-                                            .on_click(remove_model)
-                                    })
-                                    .when(installed || downloading || is_removing, |el| {
-                                        el.opacity(0.65)
-                                    })
-                                    .child(if installed {
-                                        if is_removing { "Removing…" } else { "Remove" }
-                                    } else if downloading {
-                                        if cancelling { "Canceling…" } else { "Cancel" }
-                                    } else if busy {
-                                        "Unavailable"
-                                    } else {
-                                        "Download"
+                                    .when(!installed && !downloading && busy, |el| {
+                                        el.child(
+                                            div()
+                                                .px(px(10.0))
+                                                .py(px(6.0))
+                                                .text_size(px(11.0))
+                                                .text_color(theme.text_muted)
+                                                .child("Unavailable"),
+                                        )
                                     }),
                             ),
                     )
@@ -295,6 +429,66 @@ impl Render for VoiceSettingsPage {
                             .text_color(theme.text_muted)
                             .child(crate::icons::icon(icons::SHIELD).size(px(13.0)))
                             .child("100% local"),
+                    )
+                    .child(widgets::section_header(
+                        &theme,
+                        "Microphone",
+                        "Uses your system’s default input. Test the live input level; audio is discarded when the test ends.",
+                    ))
+                    .child(
+                        widgets::section_card(&theme).child(
+                            widgets::card_row(&theme, false)
+                                .child(widgets::row_tile(&theme, icons::MICROPHONE))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .child(widgets::row_title(
+                                            &theme,
+                                            if test_active { "Listening…" } else { "Input test" },
+                                        ))
+                                        .child(widgets::meta_line(
+                                            &theme,
+                                            vec![div()
+                                                .child(SharedString::from(if test_active {
+                                                    "Speak to check the meter. Test stops automatically after 10 seconds."
+                                                } else {
+                                                    "Check that Komet can receive audio from your microphone."
+                                                }))
+                                                .into_any_element()],
+                                        ))
+                                        .child(
+                                            div()
+                                                .mt(px(8.0))
+                                                .h(px(5.0))
+                                                .w_full()
+                                                .rounded(px(3.0))
+                                                .bg(theme.surface_raised)
+                                                .child(
+                                                    div()
+                                                        .h_full()
+                                                        .rounded(px(3.0))
+                                                        .bg(theme.accent)
+                                                        .w(relative((input_level * 8.0).clamp(0.0, 1.0))),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("voice-mic-test")
+                                        .px(px(11.0))
+                                        .py(px(7.0))
+                                        .rounded(px(7.0))
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text)
+                                        .bg(theme.surface_raised)
+                                        .cursor_pointer()
+                                        .on_click(toggle_mic_test)
+                                        .child(if test_active { "Stop test" } else { "Test microphone" }),
+                                ),
+                        ),
                     )
                     .child(widgets::section_header(
                         &theme,

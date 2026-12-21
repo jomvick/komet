@@ -10,8 +10,8 @@
 //! Install kinds and their update paths:
 //! - **Managed** (`~/.komet/app/<ver>` + `current` symlink — the curl|sh
 //!   installer): download the headless tarball into a new versioned dir, flip
-//!   the symlink, restart the service. Same flow the installer script performs,
-//!   natively.
+//!   the symlink, restart the service. The UI stages first and applies only
+//!   after the user confirms a restart.
 //! - **MacApp** (running out of an app bundle): download the app tarball, swap the
 //!   bundle directory, relaunch. Driven by the UI.
 //! - **Unmanaged** (source builds, hand-copied binaries): report only.
@@ -344,6 +344,17 @@ pub async fn download_release_file(
     file: &str,
     dest: &Path,
 ) -> anyhow::Result<()> {
+    download_release_file_with_progress(manifest, file, dest, |_, _| {}).await
+}
+
+/// Stream a release asset while reporting the received byte count and the
+/// server's declared total, when available.
+pub async fn download_release_file_with_progress(
+    manifest: &Manifest,
+    file: &str,
+    dest: &Path,
+    mut progress: impl FnMut(u64, Option<u64>),
+) -> anyhow::Result<()> {
     let url = release_asset_url(&release_repo(), &manifest.version, file);
     let expected = expected_checksum(manifest, file)?;
     let partial = dest.with_extension("partial");
@@ -354,15 +365,19 @@ pub async fn download_release_file(
         .with_context(|| format!("downloading {url}"))?
         .error_for_status()
         .with_context(|| format!("downloading {url}"))?;
+    let total = resp.content_length();
     let mut out = tokio::fs::File::create(&partial)
         .await
         .with_context(|| format!("creating {}", partial.display()))?;
     let mut hasher = Sha256::new();
     let mut stream = resp.bytes_stream();
+    let mut downloaded = 0;
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.context("reading download stream")?;
+        downloaded += chunk.len() as u64;
         hasher.update(&chunk);
         out.write_all(&chunk).await.context("writing download")?;
+        progress(downloaded, total);
     }
     out.flush().await.ok();
     drop(out);
@@ -400,6 +415,16 @@ fn run(program: &str, args: &[&str]) -> anyhow::Result<()> {
 /// Download + unpack the headless tarball into `app_root/<ver>` (idempotent —
 /// an already-staged version is reused). Returns the versioned dir.
 pub async fn stage_headless(manifest: &Manifest, app_root: &Path) -> anyhow::Result<PathBuf> {
+    stage_headless_with_progress(manifest, app_root, |_, _| {}).await
+}
+
+/// Like [`stage_headless`], reporting download progress while the signed
+/// artifact is streamed. Extraction and checksum verification remain unchanged.
+pub async fn stage_headless_with_progress(
+    manifest: &Manifest,
+    app_root: &Path,
+    progress: impl FnMut(u64, Option<u64>),
+) -> anyhow::Result<PathBuf> {
     let version = &manifest.version;
     let dest = app_root.join(version);
     if dest.join("komet").exists() {
@@ -411,7 +436,7 @@ pub async fn stage_headless(manifest: &Manifest, app_root: &Path) -> anyhow::Res
     std::fs::create_dir_all(&stage).with_context(|| format!("creating {}", stage.display()))?;
     let result = async {
         let tarball = stage.join(&file);
-        download_release_file(manifest, &file, &tarball).await?;
+        download_release_file_with_progress(manifest, &file, &tarball, progress).await?;
         let unpacked = stage.join("unpacked");
         std::fs::create_dir_all(&unpacked)?;
         // Tarball root is the versioned stage dir (see scripts/package-linux.sh);
@@ -492,6 +517,43 @@ fn systemd_unit_is_installed(load_state: &str) -> anyhow::Result<bool> {
     }
 }
 
+/// Whether the managed Linux install has the user service that restarts the
+/// engine after an update is applied.
+pub fn user_service_installed() -> anyhow::Result<bool> {
+    if !cfg!(target_os = "linux") {
+        return Ok(false);
+    }
+    let output = match std::process::Command::new("systemctl")
+        .args([
+            "--user",
+            "show",
+            "komet.service",
+            "--property=LoadState",
+            "--value",
+        ])
+        .output()
+    {
+        Ok(output) => output,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err).context("checking whether komet.service is installed"),
+    };
+    if !output.status.success() {
+        bail!(
+            "systemctl --user show komet.service failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    systemd_unit_is_installed(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn require_quiescent(quiescent: bool) -> anyhow::Result<()> {
+    if !quiescent {
+        bail!("finish active sessions and close open terminals before applying the update");
+    }
+    Ok(())
+}
+
 /// Restart the installed engine service after a symlink swap. Desktop installs
 /// do not necessarily have a service; their running app must be relaunched.
 pub fn restart_service() -> anyhow::Result<ServiceRestart> {
@@ -503,27 +565,8 @@ pub fn restart_service() -> anyhow::Result<ServiceRestart> {
             &["kickstart", "-k", &format!("gui/{uid}/sh.komet.app")],
         )?;
     } else {
-        if cfg!(target_os = "linux") {
-            let output = std::process::Command::new("systemctl")
-                .args([
-                    "--user",
-                    "show",
-                    "komet.service",
-                    "--property=LoadState",
-                    "--value",
-                ])
-                .output()
-                .context("checking whether komet.service is installed")?;
-            if !output.status.success() {
-                bail!(
-                    "systemctl --user show komet.service failed ({}): {}",
-                    output.status,
-                    String::from_utf8_lossy(&output.stderr).trim()
-                );
-            }
-            if !systemd_unit_is_installed(&String::from_utf8_lossy(&output.stdout))? {
-                return Ok(ServiceRestart::NotInstalled);
-            }
+        if cfg!(target_os = "linux") && !user_service_installed()? {
+            return Ok(ServiceRestart::NotInstalled);
         }
         run("systemctl", &["--user", "restart", "komet.service"])
             .context("restarting komet.service")?;
@@ -630,6 +673,42 @@ pub fn relaunch_app_after_exit(bundle: &Path) {
     #[cfg(not(unix))]
     {
         let _ = bundle;
+    }
+}
+
+/// Relaunch a managed executable after this process exits, preserving its
+/// original arguments. The fixed shell program receives paths as positional
+/// arguments so executable paths never become shell syntax.
+pub fn relaunch_executable_after_exit(executable: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(
+                "pid=$1; shift; while kill -0 \"$pid\" 2>/dev/null; do sleep 0.2; done; \
+                 sleep 1; exec \"$@\"",
+            )
+            .arg("komet-relauncher")
+            .arg(std::process::id().to_string())
+            .arg(executable)
+            .args(std::env::args_os().skip(1))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .process_group(0);
+        if let Err(err) = command.spawn() {
+            tracing::error!(error = %err, "failed to spawn the relauncher");
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new(executable).spawn();
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = executable;
     }
 }
 
@@ -870,11 +949,15 @@ impl Updater {
                  source builds update via git"
             );
         };
+        require_quiescent(self.quiescent_now())?;
         let manifest = fetch_latest().await?;
         if !version_newer(&manifest.version, current_version()) {
             bail!("already up to date ({})", current_version());
         }
         stage_headless(&manifest, &app_root).await?;
+        if !self.quiescent_now() {
+            bail!("work became active while staging; the update is ready but was not applied");
+        }
         apply_headless(&app_root, &manifest.version)?;
         tokio::spawn(async {
             tokio::time::sleep(std::time::Duration::from_millis(800)).await;
@@ -902,6 +985,14 @@ fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apply_requires_a_quiet_engine() {
+        assert!(require_quiescent(true).is_ok());
+        let error = require_quiescent(false).unwrap_err().to_string();
+        assert!(error.contains("active sessions"));
+        assert!(error.contains("open terminals"));
+    }
 
     #[test]
     fn systemd_missing_unit_is_not_a_restart_error() {

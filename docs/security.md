@@ -82,6 +82,21 @@ boundary: for harnesses where auto-approve bypasses permissions (Claude gets
 Use edit mode only on projects and machines you would trust an unattended agent
 with; prefer read-only otherwise.
 
+### Cross-provider delegated tasks
+
+Komet Pilot's `delegate_task` is available only through the per-run internal MCP
+surface and requires a fresh approval under the default policy. It accepts a
+bounded task and an enabled, installed provider different from the parent
+provider, then runs the child in a new linked git worktree based on the current
+branch commit. The parent's dirty/untracked files are not copied or modified.
+The child uses `WorkspaceWrite`, turns off auto-approval and does not inherit
+internal or external MCP connectors. Its CLI still runs as the same OS user:
+a git worktree is separation from the primary checkout, **not** a host security
+boundary. The parent can retrieve only its own child sessions, with the result
+capped to 6,000 characters. Child sessions and their `parentChatId` relationship
+persist in Komet's session registry; cleanup and remote-provider routing are not
+automatic in this initial slice.
+
 ### External MCP integrations
 
 - Composio uses its current Platform REST API v3.1 session endpoints from the Rust engine; the official SDKs are Python and TypeScript, with no Rust SDK. Each user supplies a Composio Platform project API key. Komet validates it, stores it only in the device OS credential store, and scopes Composio sessions to the stable Komet device ID. The key is never serialized into sync documents, the MCP secret file, agent process arguments, logs, or RPC replies.
@@ -98,55 +113,44 @@ sidebar. The desktop is only a controller in that workspace, never a device of i
 (`docs/environments.md`). The sandbox rules above apply unchanged on the remote host:
 they constrain the agent CLI, not the machine.
 
-### The pairing link is a shell grant
+### Environment pairing and client credentials
 
-- The link is `komet://pair/` followed by unpadded base64url JSON
-  `{"v":1,"label","url","token"}`. It is neither encrypted nor signed, so anyone who
-  sees it can decode the token. Decoding validates only the version, non-empty fields,
-  and an `http(s)` URL — there is no identity, scope, or expiry in the payload.
-- Holding the link is equivalent to shell on that host: adding the environment opens
-  its RPC surface through the relay — sessions, terminals, workspace file reads and
-  writes, repo and harness management — as the user running `komet serve`.
-- Treat it as a password. Komet's own logs never contain the link or its token, but
-  `komet serve` writes it to **stdout** on first run, when the token, address, or
-  label changes, with `--print-link`, and with `--install-service`; a plain restart
-  stays silent. Before a public URL is configured it prints the raw token and proxy
-  steps instead of a link. Service managers and containers commonly capture stdout
-  into their own logs, so protect that output like the link itself. Do not paste the
-  link into chat, tickets, screenshots, or shared terminals; clipboard managers and
-  shell scrollback are outside Komet's control.
-- **Copy link** in Settings re-encodes the stored record with the same token, so it
-  produces the same secret, not a fresh one.
-- There is no revoke or rotate command, endpoint, or per-link expiry, and removing an
-  environment deletes only this controller's copy: the remote token stays valid and
-  anyone still holding the link can keep pairing. To invalidate a leaked token you
-  must replace `token` in `{data_dir}/serve.json` (`~/.komet/serve.json` is only the
-  default; `KOMET_DATA_DIR` selects another directory), restart the service
-  (`komet daemon restart`), and re-pair every controller with the reprinted link —
-  the server then accepts only the new value, but all existing pairings break at once.
-
-### One shared bearer per server
-
-- Each environment has exactly one static bearer. `komet serve` keeps it in
-  `{data_dir}/serve.json` (0600 on Unix); a standalone `komet-sync-server` reads
-  `KOMET_SYNC_TOKEN`. Setting `KOMET_SYNC_TOKEN` does not configure or rotate the token
-  of an environment paired through `komet serve` — that token lives in the paired host's
-  `serve.json` and changes only there. Every client of a server uses the same value;
-  there are no per-device or per-environment tokens, scopes, or revocation. That is a
-  named non-goal of the environments design (per-environment tokens are deferred).
-- The server compares that one value in constant time, from
-  `Authorization: Bearer …`, `x-komet-token`, or `?token=` on WebSocket upgrades.
-  A valid token authorizes any room and the device relay; there is no per-room ACL.
-- On the controller, the token lives in `{data_dir}/environments.json` (0600 on Unix, written
-  temp-file + rename). Windows currently relies on the data directory's inherited ACL; the
-  application does not set an explicit DACL on this file. Keep the Komet data directory private
-  to the user account until the Windows ACL audit is complete. Listings and every environment reply are redacted to an empty
-  token; the one deliberate exception is the local-only `EnvironmentLink` call that
-  backs **Copy link**, which is never logged or embedded in an error message.
-- Rotating the token means editing `serve.json` and restarting (or changing
-  `KOMET_SYNC_TOKEN` and restarting a standalone sync-server): it affects every
-  client of that server. If `environments.json` cannot be read, Komet boots with no
-  environments and refuses writes rather than overwriting the stored tokens.
+- A pairing link is `komet://pair/` followed by unpadded base64url JSON
+  `{"v":2,"label","url","invitation"}`. It is not encrypted or signed. The
+  invitation is a random, single-use credential that expires after 15 minutes;
+  redemption atomically consumes it and returns a distinct random credential for
+  that controller. Version-1 links are rejected.
+- A paired controller can access the remote environment's session, terminal,
+  workspace-file, repository, and agent surfaces as the user running
+  `komet serve`. There is no per-room authorization boundary.
+- `komet serve` stores separate server/admin credentials in
+  `{data_dir}/serve.json` (0600 on Unix). The server stores only SHA-256 hashes
+  of invitation and client credentials in `{data_dir}/client-access.sqlite`,
+  along with client names and pairing/last-seen timestamps. The controller's
+  client credential is stored with its environment record in
+  `{data_dir}/environments.json` (0600 on Unix, written temp-file + rename).
+  Windows currently relies on the data directory's inherited ACL; keep that
+  directory private to the user account until the Windows ACL audit is complete.
+- `komet access invite`, `list`, and `revoke` manage individual controllers.
+  Revocation rejects future requests and closes active WebSocket connections for
+  that controller without disconnecting other clients. Removing an environment
+  from one controller does not revoke the server-side client; use `komet access
+  revoke <id>` for that.
+- For an existing server config using the old shared bearer, `komet access
+  migrate` immediately rotates that bearer into separate server/admin secrets.
+  Every controller must pair again. The old bearer and v1 pairing links are not
+  accepted as a compatibility fallback. `KOMET_SYNC_TOKEN` is a separate,
+  operator-configured path for standalone `komet-sync-server` deployments; this
+  migration currently applies to `komet serve`.
+- `komet serve` may print a fresh invitation to stdout on first setup, when the
+  public URL or label changes, with `--print-link`, or with `--install-service`.
+  A plain restart stays silent. Service managers and containers may capture
+  stdout, so protect it until the invitation is redeemed or expires. The CLI
+  never prints the reusable server/admin credentials.
+- Environment listings and RPC replies redact client credentials. There is no
+  longer a **Copy link** action that re-exports a reusable credential. If
+  `environments.json` cannot be read, Komet boots with no environments and
+  refuses writes rather than overwriting the stored credentials.
 
 ### Transport
 
@@ -156,18 +160,19 @@ they constrain the agent CLI, not the machine.
   gate lives in the UI, and the engine stores whatever URL the link carries.
 - `komet serve --lan` fills in this machine's private address, binds the server on
   `0.0.0.0` (every interface, not just that address), and prints a plain-HTTP warning
-  next to the link. Anything else is expected to sit behind a TLS reverse proxy; the
-  controller opens every room and relay connection against that URL, presenting the
-  token.
+  next to the invitation. Anything else is expected to sit behind a TLS reverse
+  proxy; the controller opens every room and relay connection against that URL,
+  presenting its client credential in the authorization header.
 - `warn_if_insecure_sync_url` is informational: it logs one warning when the client
   resolves its sync URL at startup, and `KOMET_SYNC_ALLOW_INSECURE_HTTP=1` only
   changes the wording. It does not block a connection. The environment pairing path
   is gated by the UI consent above, not by that warning.
-- TLS protects the transit only. Certificate validation is the HTTP client's default;
-  Komet does not pin the server certificate. The token rides in the WebSocket query
-  string, so it lands in reverse-proxy access logs unless logging for `/` is off; the
-  proxy and the server operator also see traffic after TLS termination. Nothing here
-  protects a token pasted into the wrong place.
+- TLS protects transit only. Certificate validation is the HTTP client's default;
+  Komet does not pin the server certificate. Client credentials are sent in the
+  HTTP `Authorization` header, not WebSocket query strings, so normal access logs
+  do not record them unless a proxy is explicitly configured to log headers. The
+  proxy and server operator still see traffic after TLS termination. An
+  unredeemed invitation remains a secret until it is used or expires.
 
 ### The device relay
 
@@ -181,9 +186,9 @@ they constrain the agent CLI, not the machine.
   server, which receives plaintext frames, so the hub process can read every RPC
   frame, and sees device ids, connection ids, frame sizes and timing.
 - One host per room. A new `role=host` socket supersedes the previous one, which is
-  closed; the real engine reconnects and supersedes back. Combined with the shared
-  bearer and the absent per-room ACL, any token holder can claim a room's host role
-  and receive what controllers send to it.
+  closed; the real engine reconnects and supersedes back. Combined with the absent
+  per-room ACL, any valid client credential can claim a room's host role and receive
+  what controllers send to it.
 - Disconnects fail fast instead of hanging: a client frame with no host gets
   `host_offline`, a host frame addressed to a departed client gets `client_gone`, and
   open peers get `host_closed` / `client_closed`. Keepalive `ping`/`pong` are answered
@@ -196,15 +201,17 @@ they constrain the agent CLI, not the machine.
   spawn execute there with that user's privileges, on that user's files and network.
   There is no container, VM, or OS-level confinement from Komet — see
   [Sandbox is not a host boundary](#sandbox-is-not-a-host-boundary).
-- The pairing grants the same RPC surface a local UI has, with no read-only mode.
-  Anyone with the link can start work on that machine, not just watch it; run it under
-  an account and data set you accept exposing to whoever holds the link.
+- A paired client receives the same RPC surface a local UI has, with no read-only
+  mode. Anyone who redeems an invitation before its expiry can start work on that
+  machine, not just watch it; run it under an account and data set you accept
+  exposing to the invite recipient.
 - The controller is not a device inside the environment: its runtime is opened with
   `register_device = false`, so it registers no device row and appears in no device
   list there. It does keep a local mirror under `{data_dir}/environments/{id}`.
-- Environments are isolated by the network boundary: each has its own server, token,
-  registry and docs store, and adding the server this profile is already synced to is
-  rejected, so two environments' rows cannot meet in one list.
+- Environments are isolated by the network boundary: each has its own server,
+  per-client credentials, registry and docs store, and adding the server this
+  profile is already synced to is rejected, so two environments' rows cannot meet
+  in one list.
 
 ### Unpairing and data
 
@@ -214,9 +221,10 @@ they constrain the agent CLI, not the machine.
   deletes that directory.
 - The mirror can be the only copy of a remote chat — the server holds the live copy,
   and the remote machine may be gone. Export or copy it before purging.
-- Removing on the controller does not stop the remote service, rotate its token, or
-  delete its data. Anyone with the link can still pair; the remote keeps executing
-  as before. To retire a machine, follow the teardown in `docs/environments.md`
+- Removing on the controller does not stop the remote service, revoke its client
+  credential, or delete its data. The controller can still reconnect until the
+  server-side client is revoked; invitations already used or expired cannot be
+  redeemed again. To retire a machine, follow the teardown in `docs/environments.md`
   (disable the service, remove its data directory), and remove the desktop side
   first if you want to keep the mirror.
 

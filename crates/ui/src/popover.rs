@@ -324,6 +324,12 @@ pub fn popover_card(theme: &Theme) -> gpui::Div {
         .text_color(theme.text)
 }
 
+/// Solid popover surface for menus whose contents must stay readable over a
+/// busy or bright backdrop (for example repository/source-control controls).
+pub fn opaque_popover_card(theme: &Theme) -> gpui::Div {
+    popover_card(theme).bg(theme.surface_dialog.opacity(1.0))
+}
+
 /// [`popover_card`] without the `p-1` inset — for popovers that manage their
 /// own internal panes (the harness/model picker's rail + list split).
 pub fn popover_card_flush(theme: &Theme) -> gpui::Div {
@@ -578,6 +584,38 @@ pub fn anchored_menu_below_end(
         .into_any_element()
 }
 
+/// A dropdown fixed to the window's top-right corner, below the titlebar.
+/// Use when the trigger sits beside native window controls and the menu should
+/// align with the window edge rather than the trigger.
+pub fn anchored_menu_below_window_end(
+    id: impl Into<SharedString>,
+    content: AnyElement,
+    closing: Option<std::time::Instant>,
+    top_offset: Pixels,
+) -> AnyElement {
+    let exit = closing.map(exit_progress);
+    let content = frosted_menu(exit, content);
+    div()
+        .absolute()
+        .top_0()
+        .right_0()
+        .size_0()
+        .child(
+            gpui::deferred(
+                gpui::anchored()
+                    .anchor(Anchor::TopRight)
+                    .snap_to_window_with_margin(px(8.0))
+                    .child(menu_motion(
+                        id.into(),
+                        exit,
+                        div().occlude().pt(top_offset).child(content),
+                    )),
+            )
+            .priority(1)
+            .into_any_element(),
+        )
+        .into_any_element()
+}
 /// [`anchored_menu`] opening UPWARD from the trigger (composer pickers, the
 /// user menu — anything anchored near the window bottom; Radix flips these
 /// automatically, gpui's `anchored` needs the side picked).

@@ -104,13 +104,15 @@ pub enum GeneralAnchor {
     Devices,
     Security,
     Files,
+    Accessibility,
 }
 
 impl GeneralAnchor {
-    pub const ALL: [GeneralAnchor; 3] = [
+    pub const ALL: [GeneralAnchor; 4] = [
         GeneralAnchor::Devices,
         GeneralAnchor::Security,
         GeneralAnchor::Files,
+        GeneralAnchor::Accessibility,
     ];
 
     pub fn label(self) -> &'static str {
@@ -118,6 +120,7 @@ impl GeneralAnchor {
             GeneralAnchor::Devices => "Devices",
             GeneralAnchor::Security => "Security",
             GeneralAnchor::Files => "Files",
+            GeneralAnchor::Accessibility => "Accessibility",
         }
     }
 
@@ -588,24 +591,7 @@ impl Shell {
             SettingsSection::Usage => {
                 if self.usage_page.is_none() {
                     let state = self.state.clone();
-                    let selected = self
-                        .settings
-                        .usage_agents
-                        .iter()
-                        .filter_map(|slug| HarnessId::from_slug(slug))
-                        .collect::<Vec<_>>();
-                    let page = cx.new(|cx| UsagePage::new(state, selected, cx));
-                    self.usage_sub = Some(cx.subscribe(
-                        &page,
-                        |this: &mut Shell, _, event: &UsageEvent, cx| {
-                            let UsageEvent::SelectionChanged(selected) = event;
-                            this.settings.usage_agents =
-                                selected.iter().map(|h| h.as_str().to_string()).collect();
-                            this.schedule_save(cx);
-                            this.sync_sidebar_usage(false, cx);
-                            cx.notify();
-                        },
-                    ));
+                    let page = cx.new(|cx| UsagePage::new(state, cx));
                     self.usage_page = Some(page);
                 }
                 match &self.usage_page {
@@ -991,7 +977,7 @@ impl Shell {
         .detach();
     }
 
-    /// Lazily create the three embedded pages of the General section plus the
+    /// Lazily create the embedded pages of the General section plus the
     /// `GeneralPage` hosting them. The child entities and their subscriptions
     /// stay on the Shell (same lifetime rules as the standalone pages had):
     /// settings edits persist via `schedule_save` and propagate to surfaces.
@@ -1078,7 +1064,23 @@ impl Shell {
         let devices = self.devices_page.clone().unwrap();
         let security = self.security_page.clone().unwrap();
         let files = self.files_settings_page.clone().unwrap();
-        self.general_page = Some(cx.new(|cx| GeneralPage::new(devices, security, files, cx)));
+        let reduce_motion = self.settings.reduce_motion;
+        let page = cx.new(|cx| GeneralPage::new(devices, security, files, reduce_motion, cx));
+        self.general_page_sub = Some(cx.subscribe_in(
+            &page,
+            window,
+            |this: &mut Shell, _, event: &crate::settings::general::GeneralSettingsEvent, _, cx| {
+                match *event {
+                    crate::settings::general::GeneralSettingsEvent::ReduceMotionChanged(value) => {
+                        this.settings.reduce_motion = value;
+                        crate::motion::set_reduced_motion(cx, value);
+                        this.schedule_save(cx);
+                    }
+                }
+                cx.notify();
+            },
+        ));
+        self.general_page = Some(page);
     }
 }
 

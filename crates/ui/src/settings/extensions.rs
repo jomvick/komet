@@ -2153,7 +2153,7 @@ impl Render for ExtensionsPage {
                                     .text_size(px(22.0))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme.text)
-                                    .child("Extensions"),
+                                    .child("Customize"),
                             )
                             .child(
                                 div()

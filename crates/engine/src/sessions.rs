@@ -41,7 +41,7 @@ use komet_harness::{
 use komet_proto::{
     AgentEvent, CompactionStatus, ContextHandoff, ContextSource, ContextSourceKind,
     ContextUsageSource, DoneReason, DoneStatus, ErrorKind, HarnessId, RunCause, RunPhase,
-    RunRequest, Session, SessionStatus, UserInputAnswer, UserInputQuestion,
+    RunRequest, SandboxLevel, Session, SessionStatus, UserInputAnswer, UserInputQuestion,
 };
 
 use crate::agent_accounts::AgentAccounts;
@@ -62,6 +62,18 @@ use crate::{EngineError, new_id, now_ms};
 pub struct JournaledEvent {
     pub seq: u64,
     pub event: AgentEvent,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegatedTaskStatus {
+    pub task_id: String,
+    pub provider: String,
+    pub status: String,
+    pub branch: Option<String>,
+    pub result: Option<String>,
+    pub partial_output: Option<String>,
+    pub error: Option<String>,
 }
 
 /// Outcome of a steer attempt.
@@ -668,6 +680,11 @@ struct Inner {
     /// Local project-memory indexer (issue #78 Ph.1): allow-listed event
     /// projection → bounded queue → SQLite writer. Absent in bare tests.
     memory: OnceLock<Arc<crate::memory::MemoryIndexer>>,
+    /// Local automation definitions exposed through the internal Komet MCP.
+    automations: OnceLock<Arc<crate::AutomationService>>,
+    /// Device-local repository manager used to create isolated delegated-task
+    /// checkouts. Absent in bare tests.
+    repos: OnceLock<crate::repos::Repos>,
 }
 
 /// Turn-start hook: called with `(chat_id, cwd)`.
@@ -729,6 +746,8 @@ impl SessionsEngine {
                 )),
                 subagent_feeds: SubagentFeeds::default(),
                 memory: OnceLock::new(),
+                automations: OnceLock::new(),
+                repos: OnceLock::new(),
             }),
         }
     }
@@ -770,6 +789,28 @@ impl SessionsEngine {
     /// The project-memory indexer, when the engine wired one.
     pub fn memory(&self) -> Option<Arc<crate::memory::MemoryIndexer>> {
         self.inner.memory.get().cloned()
+    }
+
+    /// Wire this engine's local automation service for Komet Pilot tools.
+    pub fn set_automation_service(&self, service: Arc<crate::AutomationService>) {
+        if self.inner.automations.set(service).is_err() {
+            tracing::warn!("automation service was already wired to sessions");
+        }
+    }
+
+    pub fn set_repos(&self, repos: crate::repos::Repos) {
+        if self.inner.repos.set(repos).is_err() {
+            tracing::warn!("repository manager was already wired to sessions");
+        }
+    }
+
+    pub fn repos(&self) -> Option<crate::repos::Repos> {
+        self.inner.repos.get().cloned()
+    }
+
+    /// The local automation service, when wired (absent in bare test runtimes).
+    pub fn automation_service(&self) -> Option<Arc<crate::AutomationService>> {
+        self.inner.automations.get().cloned()
     }
 
     /// Wire the device's terminals so the internal MCP catalog can answer
@@ -905,6 +946,258 @@ impl SessionsEngine {
     /// The last request dispatched for a chat (steer→new-turn fallback).
     pub fn last_request(&self, chat_id: &str) -> Option<RunRequest> {
         lock(&self.inner.last_requests).get(chat_id).cloned()
+    }
+
+    /// Create a separate provider-owned child chat on a fresh git worktree.
+    /// The worktree starts at the parent's current committed branch; dirty
+    /// files in the primary checkout are neither copied nor modified.
+    pub async fn delegate_task(
+        &self,
+        parent_chat_id: &str,
+        provider: HarnessId,
+        model: Option<&str>,
+        task: &str,
+    ) -> Result<DelegatedTaskStatus, String> {
+        const MAX_TASK_CHARS: usize = 12_000;
+        const MAX_CHILDREN: usize = 8;
+
+        let task = task.trim();
+        if task.is_empty() || task.chars().count() > MAX_TASK_CHARS {
+            return Err(format!(
+                "task must contain between 1 and {MAX_TASK_CHARS} characters"
+            ));
+        }
+        let workspace = self
+            .inner
+            .workspace()
+            .ok_or_else(|| "Workspace registry is unavailable".to_string())?;
+        let parent = workspace
+            .chat(parent_chat_id)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "Parent session was not found".to_string())?;
+        if parent.device_id != self.inner.device_id || parent.archived {
+            return Err("Delegation is only available from an active session hosted here".into());
+        }
+
+        let parent_request = self
+            .last_request(parent_chat_id)
+            .ok_or_else(|| "The parent session has no active provider request".to_string())?;
+        if parent_request.sandbox == SandboxLevel::ReadOnly {
+            return Err("A read-only parent session cannot delegate a writable task".into());
+        }
+        if parent_request.sandbox_options.is_some() {
+            return Err(
+                "Provider-specific sandbox options cannot be safely translated across providers"
+                    .into(),
+            );
+        }
+        let parent_provider = parent_request
+            .harness
+            .or_else(|| parent.config.as_ref().map(|config| config.harness))
+            .ok_or_else(|| "The parent session provider is unknown".to_string())?;
+        if provider == parent_provider {
+            return Err("Choose a different provider for cross-provider delegation".into());
+        }
+        if provider == HarnessId::Mock {
+            return Err("The mock harness cannot run delegated tasks".into());
+        }
+        if provider == HarnessId::CustomAcp && model.is_none_or(str::is_empty) {
+            return Err("Select a configured custom ACP agent in the model field".into());
+        }
+
+        let descriptor = self
+            .inner
+            .registry
+            .descriptors()
+            .into_iter()
+            .find(|descriptor| descriptor.id == provider)
+            .ok_or_else(|| format!("Provider {:?} is unavailable", provider))?;
+        if !descriptor.enabled.unwrap_or(false) || !descriptor.installed {
+            return Err(format!(
+                "Provider {:?} must be enabled and installed on this device",
+                provider
+            ));
+        }
+
+        let existing_children = workspace
+            .read_chats()
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .filter(|chat| chat.parent_chat_id.as_deref() == Some(parent_chat_id))
+            .count();
+        if existing_children >= MAX_CHILDREN {
+            return Err(format!(
+                "A session can have at most {MAX_CHILDREN} delegated tasks"
+            ));
+        }
+
+        let repos = self
+            .repos()
+            .ok_or_else(|| "Isolated worktree service is unavailable".to_string())?;
+        let parent_cwd = parent_request.cwd.clone();
+        let checkout = repos
+            .checkout_state(std::path::Path::new(&parent_cwd))
+            .await;
+        let (repo_root, base_branch) = match checkout {
+            komet_proto::GitCheckoutState::Ready { root, branch, .. } if branch != "HEAD" => {
+                (std::path::PathBuf::from(root), branch)
+            }
+            komet_proto::GitCheckoutState::Ready { .. } => {
+                return Err("Delegated tasks need a named base branch, not detached HEAD".into());
+            }
+            komet_proto::GitCheckoutState::NotRepository { .. } => {
+                return Err("Delegated tasks require a git-backed project checkout".into());
+            }
+            komet_proto::GitCheckoutState::Error { message, .. } => {
+                return Err(format!("Could not verify an isolated checkout: {message}"));
+            }
+        };
+        let worktree = repos
+            .create_worktree(&repo_root, &base_branch)
+            .await
+            .map_err(|error| format!("Could not create an isolated task worktree: {error}"))?;
+
+        let child_id = crate::new_id();
+        let selected_model = model.map(str::trim).filter(|model| !model.is_empty());
+        let child_config = komet_proto::ChatConfig {
+            harness: provider,
+            model: selected_model.map(str::to_owned),
+            reasoning: None,
+            model_options: serde_json::Map::new(),
+            sandbox: SandboxLevel::WorkspaceWrite,
+            mcp_server_ids: Vec::new(),
+        };
+        let create_result = (|| {
+            workspace.create_chat(
+                &child_id,
+                parent.space_id.as_deref(),
+                Some(&self.inner.device_id),
+                Some(child_config),
+                Some(worktree.path.clone()),
+            )?;
+            workspace.set_chat_parent(&child_id, parent_chat_id)?;
+            workspace.rename_chat(
+                &child_id,
+                &format!("Delegated: {}", task.chars().take(64).collect::<String>()),
+            )?;
+            workspace.set_chat_branch(&child_id, &worktree.branch)?;
+            if let Some(checkout_id) = worktree.checkout_id.as_deref() {
+                workspace.set_chat_checkout(&child_id, checkout_id)?;
+            }
+            Ok::<(), crate::EngineError>(())
+        })();
+        if let Err(error) = create_result {
+            let _ = workspace.delete_chat(&child_id);
+            let _ = repos
+                .delete_worktree(&repo_root, std::path::Path::new(&worktree.path))
+                .await;
+            return Err(format!("Could not persist delegated session: {error}"));
+        }
+
+        let mut request = parent_request;
+        request.prompt = task.to_owned();
+        request.harness = Some(provider);
+        request.model = selected_model.map(str::to_owned);
+        request.reasoning = None;
+        request.model_options.clear();
+        request.cwd = worktree.path.clone();
+        request.sandbox = SandboxLevel::WorkspaceWrite;
+        request.sandbox_options = None;
+        request.auto_approve = false;
+        request.resume = None;
+        request.attachments.clear();
+        request.worktree = None;
+        request.use_mcp = false;
+        request.mcp = None;
+        request.mcp_external.clear();
+        if let Err(error) = self.dispatch(&child_id, provider, request, None).await {
+            let _ = workspace.delete_chat(&child_id);
+            let _ = repos
+                .delete_worktree(&repo_root, std::path::Path::new(&worktree.path))
+                .await;
+            return Err(format!("Delegated provider failed to start: {error}"));
+        }
+
+        Ok(DelegatedTaskStatus {
+            task_id: child_id,
+            provider: provider.as_str().to_string(),
+            status: "running".into(),
+            branch: Some(worktree.branch),
+            result: None,
+            partial_output: None,
+            error: None,
+        })
+    }
+
+    /// Return a bounded status/result snapshot for a child of `parent_chat_id`.
+    pub fn delegated_task_status(
+        &self,
+        parent_chat_id: &str,
+        task_id: &str,
+    ) -> Result<DelegatedTaskStatus, String> {
+        const MAX_OUTPUT_CHARS: usize = 6_000;
+        let workspace = self
+            .inner
+            .workspace()
+            .ok_or_else(|| "Workspace registry is unavailable".to_string())?;
+        let child = workspace
+            .chat(task_id)
+            .map_err(|error| error.to_string())?
+            .filter(|chat| chat.parent_chat_id.as_deref() == Some(parent_chat_id))
+            .ok_or_else(|| "No delegated task with that id belongs to this session".to_string())?;
+        let provider = child
+            .config
+            .as_ref()
+            .map(|config| config.harness.as_str().to_string())
+            .unwrap_or_else(|| "unknown".into());
+        let status = self
+            .session_status(task_id)
+            .map(|session| match session.status {
+                SessionStatus::Idle => "idle",
+                SessionStatus::Working => "working",
+                SessionStatus::AwaitingInput => "awaiting_input",
+                SessionStatus::Errored => "errored",
+            })
+            .unwrap_or("idle")
+            .to_string();
+        let (events, _) = self
+            .subscribe(task_id, 0)
+            .map_err(|error| error.to_string())?;
+        let mut output = String::new();
+        let mut terminal_status = None;
+        let mut error = None;
+        for event in events {
+            match event.event {
+                AgentEvent::TextDelta { text } => {
+                    output.push_str(&text);
+                    let excess = output.chars().count().saturating_sub(MAX_OUTPUT_CHARS);
+                    if excess > 0 {
+                        output = output.chars().skip(excess).collect();
+                    }
+                }
+                AgentEvent::Done { status, .. } => {
+                    terminal_status = Some(format!("{status:?}").to_lowercase())
+                }
+                AgentEvent::Error { message, .. } => {
+                    error = Some(message.chars().take(1_000).collect());
+                }
+                _ => {}
+            }
+        }
+        let status = terminal_status.unwrap_or(status);
+        let finished = !matches!(
+            status.as_str(),
+            "working" | "awaitinginput" | "awaiting_input"
+        );
+        Ok(DelegatedTaskStatus {
+            task_id: task_id.to_string(),
+            provider,
+            status,
+            branch: child.branch,
+            result: finished.then_some(output.clone()).filter(|s| !s.is_empty()),
+            partial_output: (!finished).then_some(output).filter(|s| !s.is_empty()),
+            error,
+        })
     }
 
     /// Explicitly tombstone the harness session for a chat (e.g. on prompt edit).
@@ -1092,8 +1385,11 @@ impl SessionsEngine {
             tracing::warn!(chat = %chat_id, "internal MCP skipped: workspace not wired");
             return None;
         };
-        let mut catalog =
-            McpCatalog::komet_default(Arc::new(EngineMcpHost::new(self.clone(), workspace)));
+        let mut catalog = McpCatalog::komet_default(Arc::new(EngineMcpHost::new(
+            self.clone(),
+            workspace,
+            chat_id.to_string(),
+        )));
         if let Some(indexer) = self.memory()
             && indexer.global_enabled()
         {
@@ -2634,8 +2930,17 @@ impl Inner {
                 if let Some(store) = self.usage_store.get()
                     && let Some(harness) = self.harness_owner(chat_id)
                 {
+                    let at = Utc::now();
+                    let duration_ms = lock(&self.statuses)
+                        .get(chat_id)
+                        .and_then(|session| session.started_at.as_ref())
+                        .map(|started_at| {
+                            at.signed_duration_since(*started_at)
+                                .num_milliseconds()
+                                .max(0) as u64
+                        });
                     let turn = crate::usage::TurnUsage {
-                        ts: Utc::now().timestamp_millis(),
+                        ts: at.timestamp_millis(),
                         chat: chat_id.to_string(),
                         harness,
                         account: self
@@ -2648,6 +2953,7 @@ impl Inner {
                         cached_input_tokens: *cached_input_tokens,
                         output_tokens: *output_tokens,
                         reasoning_tokens: *reasoning_tokens,
+                        duration_ms,
                     };
                     if let Err(err) = store.record_turn(&turn) {
                         tracing::warn!(chat = %chat_id, error = %err, "usage turn append failed");

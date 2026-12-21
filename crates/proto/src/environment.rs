@@ -1,8 +1,7 @@
 //! Environments: a named, isolated workspace backed by its own sync server.
 //!
-//! The pairing link carries everything a client needs to adopt one:
-//! `komet://pair/<base64url-nopad>{"v":1,"label","url","token"}`. It is a secret —
-//! the token grants shell on that host — so it is never logged.
+//! A v2 pairing link carries a short-lived, single-use invitation rather than a
+//! reusable server credential: `komet://pair/<base64url-nopad>{"v":2,...}`.
 
 use serde::{Deserialize, Serialize};
 
@@ -10,15 +9,15 @@ use serde::{Deserialize, Serialize};
 /// rejected rather than silently repaired.
 pub const PAIR_SCHEME: &str = "komet://pair/";
 
-/// The only link version this build understands.
-pub const PAIR_VERSION: u8 = 1;
+/// The current single-use invitation link version.
+pub const PAIR_VERSION: u8 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairPayload {
     pub v: u8,
     pub label: String,
     pub url: String,
-    pub token: String,
+    pub invitation: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,9 +49,7 @@ impl std::fmt::Display for EnvError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidLink => write!(f, "not a valid komet pairing link"),
-            Self::UnsupportedVersion(v) => {
-                write!(f, "pairing link version {v} is newer than this build")
-            }
+            Self::UnsupportedVersion(v) => write!(f, "unsupported pairing link version {v}"),
             Self::EmptyField(name) => write!(f, "pairing link has an empty {name}"),
         }
     }
@@ -87,15 +84,15 @@ pub fn decode_pair_link(raw: &str) -> Result<PairPayload, EnvError> {
     if !is_http_url(url) {
         return Err(EnvError::InvalidLink);
     }
-    let token = payload.token.trim();
-    if token.is_empty() {
-        return Err(EnvError::EmptyField("token"));
+    let invitation = payload.invitation.trim();
+    if invitation.is_empty() {
+        return Err(EnvError::EmptyField("invitation"));
     }
     Ok(PairPayload {
         v: payload.v,
         label: label.to_string(),
         url: url.to_string(),
-        token: token.to_string(),
+        invitation: invitation.to_string(),
     })
 }
 
@@ -126,10 +123,10 @@ mod tests {
 
     fn valid() -> PairPayload {
         PairPayload {
-            v: 1,
+            v: 2,
             label: "VPS ovh".into(),
             url: "https://sync.example.com".into(),
-            token: "abc123".into(),
+            invitation: "abc123".into(),
         }
     }
 
@@ -156,20 +153,20 @@ mod tests {
             Err(EnvError::InvalidLink)
         );
         assert_eq!(
-            decode_pair_link(&encode_payload(&PairPayload { v: 2, ..valid() })),
-            Err(EnvError::UnsupportedVersion(2))
+            decode_pair_link(&encode_payload(&PairPayload { v: 1, ..valid() })),
+            Err(EnvError::UnsupportedVersion(1))
         );
     }
 
     #[test]
     fn decode_rejects_empty_fields() {
-        let empty_token = encode_payload(&PairPayload {
-            token: "  ".into(),
+        let empty_invitation = encode_payload(&PairPayload {
+            invitation: "  ".into(),
             ..valid()
         });
         assert_eq!(
-            decode_pair_link(&empty_token),
-            Err(EnvError::EmptyField("token"))
+            decode_pair_link(&empty_invitation),
+            Err(EnvError::EmptyField("invitation"))
         );
         let empty_label = encode_payload(&PairPayload {
             label: "".into(),

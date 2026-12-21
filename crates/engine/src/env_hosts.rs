@@ -9,10 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
-use komet_proto::{
-    Environment, HarnessId, Namespace, PAIR_VERSION, PairPayload, decode_pair_link,
-    encode_pair_link,
-};
+use komet_proto::{Environment, HarnessId, Namespace, decode_pair_link};
 use komet_rpc::{LinkCache, LinkCacheConfig, StaticToken};
 use tokio::sync::watch;
 
@@ -193,23 +190,10 @@ impl EnvHosts {
         self.listing.subscribe()
     }
 
-    /// Re-encode one environment's pairing link, bearer included, so the user can
-    /// paste it on another controller. Every other reply is redacted — this is the
-    /// one that is deliberately not, so it stays on the local connection and is
-    /// never logged or embedded in an error message.
-    pub fn pair_link(&self, id: &str) -> Option<String> {
-        let env = self
-            .store
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(id)
-            .cloned()?;
-        Some(encode_pair_link(&PairPayload {
-            v: PAIR_VERSION,
-            label: env.label,
-            url: env.url,
-            token: env.token,
-        }))
+    /// Existing client credentials cannot be re-shared as pairing links:
+    /// invitations must be created by an administrator on the remote server.
+    pub fn pair_link(&self, _id: &str) -> Option<String> {
+        None
     }
 
     /// The live runtime for `id`, or `None` when it is unknown or failed to open.
@@ -241,7 +225,8 @@ impl EnvHosts {
             )));
         }
         let payload = decode_pair_link(link)?;
-        let probe = probe_server(&payload.url, &payload.token).await?;
+        let (token, probe) =
+            pair_with_invitation(&payload.url, &payload.invitation, &self.device_name).await?;
         if probe.org_id == self.own.org_id && probe.user_id == self.own.user_id {
             return Err(EnvAddError::AlreadySyncedHere);
         }
@@ -254,7 +239,7 @@ impl EnvHosts {
             if let Some(existing) = store
                 .list()
                 .iter()
-                .find(|env| env.url == payload.url && env.token == payload.token)
+                .find(|env| env.url == payload.url && env.token == token)
             {
                 return Ok(redacted(existing));
             }
@@ -263,7 +248,7 @@ impl EnvHosts {
             id: uuid::Uuid::new_v4().to_string(),
             label: payload.label,
             url: payload.url,
-            token: payload.token,
+            token,
             namespace: Some(namespace),
             added_at_ms: chrono::Utc::now().timestamp_millis(),
         };
@@ -416,16 +401,47 @@ struct ServerDescriptor {
     user_id: String,
 }
 
-/// Dial `{url}/env` with the bearer. Bounded by a 5 s timeout so a black-holed
-/// VPS fails with a message instead of hanging the settings page.
-async fn probe_server(url: &str, token: &str) -> Result<ServerDescriptor, EnvAddError> {
+#[derive(serde::Deserialize)]
+struct PairExchangeResponse {
+    token: String,
+}
+
+/// Redeem a single-use invitation, then verify the returned client credential
+/// against `{url}/env`. Both calls are bounded so a black-holed VPS fails promptly.
+async fn pair_with_invitation(
+    url: &str,
+    invitation: &str,
+    client_name: &str,
+) -> Result<(String, ServerDescriptor), EnvAddError> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(5))
         .build()
         .map_err(|err| EnvAddError::Unreachable(err.to_string()))?;
     let response = client
+        .post(format!("{}/pair/exchange", url.trim_end_matches('/')))
+        .json(&serde_json::json!({
+            "invitation": invitation,
+            "clientName": client_name,
+        }))
+        .send()
+        .await
+        .map_err(|err| EnvAddError::Unreachable(err.to_string()))?;
+    let status = response.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        return Err(EnvAddError::Unauthorized);
+    }
+    if !status.is_success() {
+        return Err(EnvAddError::Unreachable(format!(
+            "server answered {status} for POST /pair/exchange"
+        )));
+    }
+    let exchange: PairExchangeResponse = response
+        .json()
+        .await
+        .map_err(|err| EnvAddError::Unreachable(format!("pair exchange: {err}")))?;
+    let response = client
         .get(format!("{}/env", url.trim_end_matches('/')))
-        .bearer_auth(token)
+        .bearer_auth(&exchange.token)
         .send()
         .await
         .map_err(|err| EnvAddError::Unreachable(err.to_string()))?;
@@ -448,5 +464,5 @@ async fn probe_server(url: &str, token: &str) -> Result<ServerDescriptor, EnvAdd
             client: 1,
         });
     }
-    Ok(body)
+    Ok((exchange.token, body))
 }

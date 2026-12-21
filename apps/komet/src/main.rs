@@ -4,6 +4,7 @@
 mod daemon;
 mod models_cli;
 mod serve;
+mod ssh;
 mod status_cli;
 mod update_cli;
 
@@ -52,6 +53,16 @@ enum Command {
         /// Print the pairing link and exit.
         #[arg(long)]
         print_link: bool,
+    },
+    /// Create, list, migrate or revoke remote server access.
+    Access {
+        #[command(subcommand)]
+        command: AccessCommand,
+    },
+    /// Inspect SSH hosts from the existing OpenSSH configuration.
+    Ssh {
+        #[command(subcommand)]
+        command: SshCommand,
     },
     /// Run the engine without a UI (local-only unless a saved session enables sync).
     Headless,
@@ -119,6 +130,86 @@ enum SyncCommand {
     Migrate {
         #[arg(long)]
         dry_run: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum AccessCommand {
+    /// Revoke the legacy shared bearer and require all existing devices to pair again.
+    Migrate,
+    /// Create a 15-minute, single-use pairing invitation.
+    Invite {
+        #[arg(default_value = "New device")]
+        name: String,
+    },
+    /// List active paired clients without showing credentials.
+    List,
+    /// Revoke a paired client and close its active connections.
+    Revoke { client_id: String },
+}
+
+#[derive(Subcommand)]
+enum SshCommand {
+    /// List literal Host aliases from ~/.ssh/config, resolved by OpenSSH.
+    Hosts {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show OpenSSH's resolved host, user, port, identity files, and bastion.
+    Resolve { host: String },
+    /// Diagnose host-key trust, key-based SSH access, remote platform, and systemd.
+    Diagnose { host: String },
+    /// Show the remote Komet service state and installed version.
+    Status { host: String },
+    /// Restart the remote Komet service.
+    Restart {
+        host: String,
+        /// Confirm restarting the remote service.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Repair the remote user-service registration and start it.
+    Repair {
+        host: String,
+        /// Confirm changing the remote service registration.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Install the latest signed release over an existing remote installation.
+    Update {
+        host: String,
+        /// Confirm updating and restarting the remote service.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Remove the remote Komet service and installed application.
+    Uninstall {
+        host: String,
+        /// Also permanently delete the remote Komet data directory.
+        #[arg(long, requires = "yes")]
+        remove_data: bool,
+        /// Confirm the remote removal.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Install the signed Linux release as a persistent remote Komet environment.
+    Install {
+        host: String,
+        /// Public HTTPS origin for remote Komet pairing links.
+        #[arg(long)]
+        public_url: String,
+        /// Sync server port (default 8787).
+        #[arg(long, default_value_t = 8787)]
+        port: u16,
+        /// Name shown in the desktop environment switcher.
+        #[arg(long)]
+        label: Option<String>,
+        /// Explicitly allow replacing an existing komet.service on the remote.
+        #[arg(long, requires = "yes")]
+        replace_service: bool,
+        /// Confirm installing files and starting/replacing the remote service.
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -269,16 +360,16 @@ fn main() -> anyhow::Result<()> {
                 lan,
             )?;
             if print_link {
-                serve::print_pairing(&config);
+                serve::print_pairing(&config, &engine_config.data_dir)?;
                 return Ok(());
             }
             if install_service {
-                serve::print_pairing(&config);
+                serve::print_pairing(&config, &engine_config.data_dir)?;
                 serve::install_service(&engine_config.data_dir)?;
                 return Ok(());
             }
             if serve::should_print_link(false, link_is_new) {
-                serve::print_pairing(&config);
+                serve::print_pairing(&config, &engine_config.data_dir)?;
             }
             let runtime = tokio::runtime::Runtime::new()?;
             runtime.block_on(serve::run(
@@ -288,6 +379,179 @@ fn main() -> anyhow::Result<()> {
                 engine_config.default_harness,
             ))
         }
+        Some(Command::Access { command }) => {
+            let data_dir = engine_config_from_env().data_dir;
+            match command {
+                AccessCommand::Migrate => {
+                    if let Some(config) = serve::migrate_shared_bearer(&data_dir)? {
+                        let restarted = daemon::restart_if_installed()?;
+                        if restarted {
+                            println!("Server restarted with new credentials.");
+                        } else {
+                            eprintln!(
+                                "Stop and restart the running `komet serve` process now; \
+                                 it still has the old bearer in memory."
+                            );
+                        }
+                        println!("Re-pair every existing device:");
+                        serve::print_pairing(&config, &data_dir)?;
+                    } else {
+                        println!("This server already uses per-client credentials.");
+                    }
+                    Ok(())
+                }
+                AccessCommand::Invite { name } => {
+                    let config = serve::load_saved_config(&data_dir)?;
+                    serve::print_pairing_for(&config, &data_dir, &name)
+                }
+                AccessCommand::List => {
+                    let clients = komet_sync_server::ClientAuth::open(&data_dir)?.list_clients()?;
+                    if clients.is_empty() {
+                        println!("No active clients.");
+                    } else {
+                        for client in clients {
+                            let last_seen = client
+                                .last_seen_ms
+                                .map(|timestamp| timestamp.to_string())
+                                .unwrap_or_else(|| "never".into());
+                            println!(
+                                "{}\t{}\tpaired={}\tlast_seen={}",
+                                client.id, client.name, client.paired_at_ms, last_seen
+                            );
+                        }
+                    }
+                    Ok(())
+                }
+                AccessCommand::Revoke { client_id } => {
+                    let config = serve::load_saved_config(&data_dir)?;
+                    serve::revoke_client(&config, &client_id)?;
+                    println!("Client revoked.");
+                    Ok(())
+                }
+            }
+        }
+        Some(Command::Ssh { command }) => match command {
+            SshCommand::Hosts { json } => {
+                let hosts = ssh::configured_hosts()?
+                    .iter()
+                    .map(|alias| ssh::resolve_host(alias))
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                if json {
+                    println!("{}", serde_json::to_string(&hosts)?);
+                } else if hosts.is_empty() {
+                    println!("No SSH Host aliases found in ~/.ssh/config.");
+                } else {
+                    for host in hosts {
+                        println!(
+                            "{}\t{}@{}:{}{}",
+                            host.alias,
+                            host.user,
+                            host.hostname,
+                            host.port,
+                            host.proxy_jump
+                                .as_deref()
+                                .map(|jump| format!("\tvia {jump}"))
+                                .unwrap_or_default()
+                        );
+                    }
+                }
+                Ok(())
+            }
+            SshCommand::Resolve { host } => {
+                let resolved = ssh::resolve_host(&host)?;
+                println!("{}", serde_json::to_string_pretty(&resolved)?);
+                Ok(())
+            }
+            SshCommand::Diagnose { host } => {
+                ssh::diagnose(&host)?;
+                println!("SSH diagnostics passed. No remote files or services were changed.");
+                Ok(())
+            }
+            SshCommand::Status { host } => {
+                ssh::validate_install_alias(&host)?;
+                let platform = ssh::diagnose(&host)?;
+                ssh::status(&host, &platform)
+            }
+            SshCommand::Restart { host, yes } => {
+                if !yes {
+                    anyhow::bail!("restarting the remote Komet service requires --yes");
+                }
+                ssh::validate_install_alias(&host)?;
+                let platform = ssh::diagnose(&host)?;
+                ssh::restart(&host, &platform)
+            }
+            SshCommand::Repair { host, yes } => {
+                if !yes {
+                    anyhow::bail!("repairing the remote Komet service requires --yes");
+                }
+                ssh::validate_install_alias(&host)?;
+                let platform = ssh::diagnose(&host)?;
+                ssh::repair(&host, &platform)
+            }
+            SshCommand::Update { host, yes } => {
+                if !yes {
+                    anyhow::bail!(
+                        "updating and restarting the remote Komet service requires --yes"
+                    );
+                }
+                ssh::validate_install_alias(&host)?;
+                let platform = ssh::diagnose(&host)?;
+                let data_dir = engine_config_from_env().data_dir;
+                let runtime = tokio::runtime::Runtime::new()?;
+                runtime.block_on(ssh::update(&host, &platform, &data_dir))
+            }
+            SshCommand::Uninstall {
+                host,
+                remove_data,
+                yes,
+            } => {
+                if !yes {
+                    anyhow::bail!(
+                        "remote uninstall removes the Komet service and application; repeat with --yes"
+                    );
+                }
+                ssh::validate_install_alias(&host)?;
+                let platform = ssh::diagnose(&host)?;
+                ssh::uninstall(&host, &platform, remove_data)
+            }
+            SshCommand::Install {
+                host,
+                public_url,
+                port,
+                label,
+                replace_service,
+                yes,
+            } => {
+                if !yes {
+                    anyhow::bail!(
+                        "remote installation changes files and installs/starts komet.service; \
+                         inspect the target with `komet ssh diagnose {host}`, then repeat with --yes"
+                    );
+                }
+                ssh::validate_install_alias(&host)?;
+                let platform = ssh::diagnose(&host)?;
+                println!(
+                    "Installing Komet on {host} ({}/{}) using HTTPS origin {public_url}.",
+                    platform.os, platform.arch
+                );
+                if replace_service {
+                    println!(
+                        "--replace-service explicitly authorizes replacing remote komet.service."
+                    );
+                }
+                let data_dir = engine_config_from_env().data_dir;
+                let runtime = tokio::runtime::Runtime::new()?;
+                runtime.block_on(ssh::install(
+                    &host,
+                    &platform,
+                    &data_dir,
+                    &public_url,
+                    port,
+                    label.as_deref(),
+                    replace_service,
+                ))
+            }
+        },
         Some(Command::Headless) => {
             let runtime = tokio::runtime::Runtime::new()?;
             runtime.block_on(async {

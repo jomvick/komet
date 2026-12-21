@@ -331,10 +331,9 @@ pub(crate) async fn ws_handler(
     Path(chat_id): Path<String>,
     query: RawQuery,
 ) -> Result<Response, (StatusCode, &'static str)> {
-    if !crate::check_auth(&state, &headers) && !crate::check_query_token(&state, query.0.as_deref())
-    {
+    let Some(session) = crate::websocket_auth(&state, &headers, query.0.as_deref()) else {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized"));
-    }
+    };
     // Reserve the room BEFORE returning the upgrade response: an idle-prune
     // tick between here and `serve` would otherwise drop the map entry, and the
     // next `room()` would open a second `ChatLog` on the same database file.
@@ -347,10 +346,16 @@ pub(crate) async fn ws_handler(
     let device = query_param(query.0.as_deref(), "device")
         .unwrap_or_default()
         .to_string();
-    Ok(ws.on_upgrade(move |socket| serve(room, lease, device, socket)))
+    Ok(ws.on_upgrade(move |socket| serve(room, lease, device, socket, session.revoked())))
 }
 
-async fn serve(room: Arc<ChatRoom>, lease: SocketLease, initial_device: String, socket: WebSocket) {
+async fn serve(
+    room: Arc<ChatRoom>,
+    lease: SocketLease,
+    initial_device: String,
+    socket: WebSocket,
+    mut revoked: Option<tokio::sync::watch::Receiver<bool>>,
+) {
     let _lease = lease;
     let origin = NEXT_ORIGIN.fetch_add(1, Ordering::Relaxed);
     let mut events = room.tx.subscribe();
@@ -361,6 +366,7 @@ async fn serve(room: Arc<ChatRoom>, lease: SocketLease, initial_device: String, 
     loop {
         tokio::select! {
             biased;
+            _ = crate::auth::wait_for_revocation(&mut revoked) => break,
             event = events.recv() => match event {
                 Ok(event) => {
                     // An ack is delivered through the same stream, so it cannot

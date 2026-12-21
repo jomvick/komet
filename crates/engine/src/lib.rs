@@ -395,6 +395,7 @@ impl EngineCore {
         }
         doc_host.spawn_transcript_salvage(profile.store_root().join("journals"));
         let repos = Repos::new(data_dir, &device_id);
+        sessions.set_repos(repos.clone());
         let terminals = Terminals::new();
         // The internal MCP catalog reaches the terminals (terminal_list /
         // terminal_read); the RPC service gets the same handle below.
@@ -469,6 +470,7 @@ impl EngineCore {
         let workspace_files =
             WorkspaceFiles::new(repos.clone(), workspace.clone(), device_id.clone());
         let automations = Arc::new(AutomationService::open(data_dir)?);
+        sessions.set_automation_service(automations.clone());
         let completion_automations = automations.clone();
         let completion_workspace = workspace.clone();
         sessions.set_session_completed_listener(Arc::new(move |chat_id, journal_sequence, origin| {

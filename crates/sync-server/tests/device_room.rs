@@ -51,6 +51,8 @@ async fn start_server(data_dir: &std::path::Path) -> TestServer {
     let state = AppState {
         data_dir: data_dir.to_path_buf(),
         token: TOKEN.to_string(),
+        admin_token: None,
+        client_auth: None,
         rooms: Arc::new(RwLock::new(HashMap::new())),
         device: DeviceRelay::new(),
         chat: ChatHub::new(data_dir.to_path_buf()),
