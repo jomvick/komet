@@ -10,6 +10,7 @@ use crate::HarnessId;
 pub const AUTOMATION_NAME_MAX_CHARS: usize = 200;
 pub const AUTOMATION_INSTRUCTIONS_MAX_CHARS: usize = 20_000;
 pub const AUTOMATION_TARGET_MAX_COUNT: usize = 100;
+pub const AUTOMATION_TOOL_MAX_COUNT: usize = 500;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -29,10 +30,15 @@ pub struct Automation {
     pub harness: HarnessId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Composio tool slugs explicitly authorized for unattended runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_composio_tools: Vec<String>,
     pub targets: Vec<AutomationTarget>,
     pub trigger: AutomationTrigger,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+    /// Legacy permissions selector retained for serialized compatibility.
+    /// Automation dispatch no longer branches on this field.
     #[serde(default)]
     pub mode: AutomationMode,
     /// Durable activation boundary for recurring schedules. Set by the engine
@@ -45,9 +51,7 @@ fn default_enabled() -> bool {
     true
 }
 
-/// What an unattended run may do. `ReadOnly` keeps the agent sandboxed to
-/// reads; `Edit` writes only inside a fresh git worktree so the user's
-/// checkout is never touched.
+/// Legacy permissions value retained for older automation records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum AutomationMode {
@@ -81,6 +85,17 @@ impl Automation {
         }
         if self.targets.len() > AUTOMATION_TARGET_MAX_COUNT {
             return Err(AutomationValidationError::TooManyTargets);
+        }
+        if self.allowed_composio_tools.len() > AUTOMATION_TOOL_MAX_COUNT {
+            return Err(AutomationValidationError::TooManyAllowedTools);
+        }
+        let mut allowed_tools = std::collections::HashSet::new();
+        if self
+            .allowed_composio_tools
+            .iter()
+            .any(|tool| tool.trim().is_empty() || !allowed_tools.insert(tool))
+        {
+            return Err(AutomationValidationError::InvalidAllowedTools);
         }
         let mut targets = std::collections::HashSet::new();
         for target in &self.targets {
@@ -413,6 +428,8 @@ pub enum AutomationValidationError {
     EmptyOwnerEnvironment,
     NoTargets,
     TooManyTargets,
+    TooManyAllowedTools,
+    InvalidAllowedTools,
     EmptyTargetIdentity,
     DuplicateTarget,
     InvalidCadence,
@@ -447,6 +464,7 @@ mod tests {
             owner_environment_id: "local".into(),
             harness: HarnessId::Codex,
             model: Some("gpt-test".into()),
+            allowed_composio_tools: vec![],
             targets: vec![AutomationTarget {
                 environment_id: "local".into(),
                 space_id: "space-1".into(),
@@ -464,8 +482,10 @@ mod tests {
     fn mode_defaults_to_read_only_for_older_records() {
         let mut json = serde_json::to_value(definition()).unwrap();
         json.as_object_mut().unwrap().remove("mode");
+        json.as_object_mut().unwrap().remove("allowedComposioTools");
         let parsed: Automation = serde_json::from_value(json).unwrap();
         assert_eq!(parsed.mode, AutomationMode::ReadOnly);
+        assert!(parsed.allowed_composio_tools.is_empty());
     }
 
     #[test]
@@ -568,6 +588,33 @@ mod tests {
     }
 
     #[test]
+    fn automation_validates_composio_tool_allowlist() {
+        let mut automation = definition();
+        automation.allowed_composio_tools = vec!["GMAIL_SEARCH_EMAILS".into()];
+        assert!(automation.validate().is_ok());
+
+        automation.allowed_composio_tools = vec!["GMAIL_SEARCH_EMAILS".into(); 2];
+        assert_eq!(
+            automation.validate(),
+            Err(AutomationValidationError::InvalidAllowedTools)
+        );
+
+        automation.allowed_composio_tools = vec![" ".into()];
+        assert_eq!(
+            automation.validate(),
+            Err(AutomationValidationError::InvalidAllowedTools)
+        );
+
+        automation.allowed_composio_tools = (0..=AUTOMATION_TOOL_MAX_COUNT)
+            .map(|index| format!("TOOL_{index}"))
+            .collect();
+        assert_eq!(
+            automation.validate(),
+            Err(AutomationValidationError::TooManyAllowedTools)
+        );
+    }
+
+    #[test]
     fn recurring_and_event_triggers_reject_invalid_settings() {
         let recurring = AutomationTrigger::Recurring {
             cadence: RecurrenceCadence::Daily {
@@ -632,7 +679,8 @@ mod tests {
 
     #[test]
     fn automation_wire_types_round_trip_without_credentials() {
-        let automation = definition();
+        let mut automation = definition();
+        automation.allowed_composio_tools = vec!["GMAIL_SEARCH_EMAILS".into()];
         let encoded = serde_json::to_string(&automation).unwrap();
         assert!(!encoded.contains("token"));
         assert_eq!(

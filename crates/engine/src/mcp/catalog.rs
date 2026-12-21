@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -263,6 +263,7 @@ pub struct McpCatalog {
     host: Arc<dyn McpHost>,
     composio: Option<ComposioSession>,
     memory: Option<MemoryToolContext>,
+    composio_allowlist: Option<HashSet<String>>,
 }
 
 impl McpCatalog {
@@ -531,6 +532,32 @@ impl McpCatalog {
             host,
             composio: None,
             memory: None,
+            composio_allowlist: None,
+        }
+    }
+
+    /// The low-risk extension-management surface available on ordinary runs.
+    /// Broader Komet tools and external MCPs remain explicitly opt-in.
+    pub fn extension_management(host: Arc<dyn McpHost>) -> Self {
+        const TOOLS: [&str; 2] = ["komet.add_connector", "komet.install_skill"];
+        let mut catalog = Self::komet_default(host);
+        catalog.order.retain(|name| TOOLS.contains(&name.as_str()));
+        catalog
+            .tools
+            .retain(|name, _| TOOLS.contains(&name.as_str()));
+        catalog
+    }
+
+    /// An automation catalog exposes only the explicitly selected Composio
+    /// tools, not Komet's broader internal tool surface.
+    pub fn automation(host: Arc<dyn McpHost>) -> Self {
+        Self {
+            tools: HashMap::new(),
+            order: Vec::new(),
+            host,
+            composio: None,
+            memory: None,
+            composio_allowlist: Some(HashSet::new()),
         }
     }
 
@@ -577,6 +604,34 @@ impl McpCatalog {
         self
     }
 
+    pub fn with_composio_allowlist(
+        mut self,
+        session: ComposioSession,
+        tools: Vec<ComposioTool>,
+        allowed_slugs: &[String],
+    ) -> Result<Self, String> {
+        let allowed: HashSet<String> = allowed_slugs.iter().cloned().collect();
+        let available: HashSet<&str> = tools.iter().map(|tool| tool.slug.as_str()).collect();
+        let missing: Vec<&str> = allowed
+            .iter()
+            .map(String::as_str)
+            .filter(|slug| !available.contains(slug))
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "Selected Composio tools are no longer available: {}",
+                missing.join(", ")
+            ));
+        }
+
+        self.composio_allowlist = Some(allowed.clone());
+        let selected = tools
+            .into_iter()
+            .filter(|tool| allowed.contains(&tool.slug))
+            .collect();
+        Ok(self.with_composio(session, selected))
+    }
+
     pub fn list(&self) -> Vec<ToolDef> {
         // Definition order (matches the acceptance test) — NOT sorted.
         self.order
@@ -607,6 +662,19 @@ impl McpCatalog {
             .tools
             .get(name)
             .ok_or_else(|| CatalogError::Unknown(name.into()))?;
+        if let Some(allowed_slugs) = &self.composio_allowlist
+            && matches!(
+                name.to_ascii_lowercase().as_str(),
+                "composio_composio_multi_execute_tool" | "composio_multi_execute_tool"
+            )
+        {
+            if !composio_batch_allowed(&input, allowed_slugs) {
+                return Err(CatalogError::ExecutionFailed(
+                    "Composio multi-execute includes a tool not authorized for this automation"
+                        .into(),
+                ));
+            }
+        }
         // Outils browser : un seul chemin — le pont vers la surface visible.
         if tool.name.starts_with("browser_") {
             return self
@@ -869,6 +937,7 @@ impl McpCatalog {
                         .get("model")
                         .and_then(serde_json::Value::as_str)
                         .map(str::to_owned),
+                    allowed_composio_tools: Vec::new(),
                     targets,
                     trigger,
                     enabled: true,
@@ -1351,6 +1420,12 @@ fn collect_tool_slugs(value: &serde_json::Value, output: &mut Vec<String>) {
     }
 }
 
+fn composio_batch_allowed(arguments: &serde_json::Value, allowed_slugs: &HashSet<String>) -> bool {
+    let mut slugs = Vec::new();
+    collect_tool_slugs(arguments, &mut slugs);
+    !slugs.is_empty() && slugs.iter().all(|slug| allowed_slugs.contains(slug))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
@@ -1509,6 +1584,20 @@ mod tests {
                 }
             })
         }
+    }
+
+    #[test]
+    fn extension_management_catalog_exposes_only_install_tools() {
+        let catalog = McpCatalog::extension_management(Arc::new(FakeHost));
+        let names: Vec<_> = catalog.list().into_iter().map(|tool| tool.name).collect();
+
+        assert_eq!(
+            names,
+            vec![
+                "komet.add_connector".to_string(),
+                "komet.install_skill".to_string(),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -1974,6 +2063,26 @@ mod tests {
         assert!(!catalog.is_readonly(
             "composio_composio_multi_execute_tool",
             &serde_json::json!({"tools": []})
+        ));
+    }
+
+    #[test]
+    fn automation_composio_batches_require_every_slug_in_allowlist() {
+        let allowed = HashSet::from(["GMAIL_SEARCH_EMAILS".to_string()]);
+        assert!(composio_batch_allowed(
+            &serde_json::json!({"tools": [{"tool_slug": "GMAIL_SEARCH_EMAILS"}]}),
+            &allowed
+        ));
+        assert!(!composio_batch_allowed(
+            &serde_json::json!({"tools": [
+                {"tool_slug": "GMAIL_SEARCH_EMAILS"},
+                {"tool_slug": "GMAIL_SEND_EMAIL"}
+            ]}),
+            &allowed
+        ));
+        assert!(!composio_batch_allowed(
+            &serde_json::json!({"tools": []}),
+            &allowed
         ));
     }
 

@@ -663,6 +663,9 @@ struct Inner {
     /// Automation origin for the current unattended run in a chat. Transient
     /// provenance set before dispatch and removed when the run emits Done.
     automation_origins: Mutex<HashMap<String, String>>,
+    /// Exact Composio tools authorized for an automation run. `Some(empty)`
+    /// still marks an automation so its broader MCP surfaces stay disabled.
+    automation_composio_tools: Mutex<HashMap<String, Vec<String>>>,
     /// D4 — permission-bridge hang guard: a runtime permission request left
     /// unanswered this long is auto-DENIED (Deny also interrupts the run) and
     /// its doc part resolved. `None` disables the guard entirely.
@@ -735,6 +738,7 @@ impl SessionsEngine {
                 turn_listener: OnceLock::new(),
                 session_completed_listener: OnceLock::new(),
                 automation_origins: Mutex::new(HashMap::new()),
+                automation_composio_tools: Mutex::new(HashMap::new()),
                 permission_timeout: Mutex::new(Some(std::time::Duration::from_secs(10 * 60))),
                 compaction_summary_in_doc: AtomicBool::new(matches!(
                     std::env::var("KOMET_COMPACTION_SUMMARY_IN_DOC")
@@ -904,9 +908,14 @@ impl SessionsEngine {
         lock(&self.inner.automation_origins).insert(chat_id.to_string(), automation_id.to_string());
     }
 
+    pub fn set_automation_composio_tools(&self, chat_id: &str, tools: Vec<String>) {
+        lock(&self.inner.automation_composio_tools).insert(chat_id.to_string(), tools);
+    }
+
     /// Clear provenance when an unattended command could not be queued.
     pub(crate) fn clear_automation_origin(&self, chat_id: &str) {
         lock(&self.inner.automation_origins).remove(chat_id);
+        lock(&self.inner.automation_composio_tools).remove(chat_id);
     }
 
     fn note_turn_start(&self, chat_id: &str, cwd: &str) {
@@ -1380,17 +1389,33 @@ impl SessionsEngine {
         cwd: &str,
         agent: &str,
         ask: AskFn,
-    ) -> Option<RunningEndpoint> {
+        automation_tools: Option<Vec<String>>,
+        extension_management_only: bool,
+    ) -> Result<Option<RunningEndpoint>, String> {
+        let restricted = automation_tools.is_some();
         let Some(workspace) = self.inner.workspace() else {
             tracing::warn!(chat = %chat_id, "internal MCP skipped: workspace not wired");
-            return None;
+            return if restricted {
+                Err("Connected tools require an available workspace.".into())
+            } else {
+                Ok(None)
+            };
         };
-        let mut catalog = McpCatalog::komet_default(Arc::new(EngineMcpHost::new(
+        let host = Arc::new(EngineMcpHost::new(
             self.clone(),
             workspace,
             chat_id.to_string(),
-        )));
-        if let Some(indexer) = self.memory()
+        ));
+        let mut catalog = if restricted {
+            McpCatalog::automation(host)
+        } else if extension_management_only {
+            McpCatalog::extension_management(host)
+        } else {
+            McpCatalog::komet_default(host)
+        };
+        if !restricted
+            && !extension_management_only
+            && let Some(indexer) = self.memory()
             && indexer.global_enabled()
         {
             let project_id = komet_memory::project_id_for(cwd);
@@ -1411,53 +1436,87 @@ impl SessionsEngine {
                 }
             }
         }
-        match self.inner.mcp_secrets.composio_platform_api_key() {
-            Ok(Some(api_key)) => {
-                let api = ComposioApi::new(api_key, self.inner.device_id.clone());
-                let session = match api {
-                    Ok(api) => {
-                        match tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                            let session = api.create_session().await?;
-                            let tools = session.tools().await?;
-                            Ok::<_, anyhow::Error>((session, tools))
-                        })
-                        .await
-                        {
-                            Ok(result) => result,
-                            Err(_) => Err(anyhow::anyhow!("Composio startup timed out")),
+        let policy = if let Some(allowed_slugs) = automation_tools {
+            let api_key = self
+                .inner
+                .mcp_secrets
+                .composio_platform_api_key()
+                .map_err(|error| format!("Composio credential store: {error}"))?
+                .ok_or_else(|| {
+                    "Connect Composio before enabling connected tools for this automation."
+                        .to_string()
+                })?;
+            let api = ComposioApi::new(api_key, self.inner.device_id.clone())
+                .map_err(|error| format!("Composio configuration: {error}"))?;
+            let session = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                let session = api.create_session().await?;
+                let tools = session.tools().await?;
+                Ok::<_, anyhow::Error>((session, tools))
+            })
+            .await
+            .map_err(|_| "Composio tool lookup timed out".to_string())?
+            .map_err(|error| format!("Composio tool lookup failed: {error}"))?;
+            catalog = catalog.with_composio_allowlist(session.0, session.1, &allowed_slugs)?;
+            McpPolicy::automation_allowlist(
+                allowed_slugs
+                    .into_iter()
+                    .map(|slug| format!("composio_{}", slug.to_ascii_lowercase())),
+            )
+        } else if extension_management_only {
+            McpPolicy::komet_default()
+        } else {
+            match self.inner.mcp_secrets.composio_platform_api_key() {
+                Ok(Some(api_key)) => {
+                    let api = ComposioApi::new(api_key, self.inner.device_id.clone());
+                    let session = match api {
+                        Ok(api) => {
+                            match tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                                let session = api.create_session().await?;
+                                let tools = session.tools().await?;
+                                Ok::<_, anyhow::Error>((session, tools))
+                            })
+                            .await
+                            {
+                                Ok(result) => result,
+                                Err(_) => Err(anyhow::anyhow!("Composio startup timed out")),
+                            }
+                        }
+                        Err(error) => Err(error),
+                    };
+                    match session {
+                        Ok((session, tools)) => {
+                            catalog = catalog.with_composio(session, tools);
+                        }
+                        Err(error) => {
+                            let message = format!("Composio tools unavailable: {error}");
+                            tracing::warn!(chat = %chat_id, error = %error, "Composio session unavailable");
+                            self.inner.publish(
+                                chat_id,
+                                &AgentEvent::Error {
+                                    message,
+                                    kind: ErrorKind::Unknown,
+                                    detail: None,
+                                    retryable: true,
+                                },
+                            );
                         }
                     }
-                    Err(error) => Err(error),
-                };
-                match session {
-                    Ok((session, tools)) => {
-                        catalog = catalog.with_composio(session, tools);
-                    }
-                    Err(error) => {
-                        let message = format!("Composio tools unavailable: {error}");
-                        tracing::warn!(chat = %chat_id, error = %error, "Composio session unavailable");
-                        self.inner.publish(
-                            chat_id,
-                            &AgentEvent::Error {
-                                message,
-                                kind: ErrorKind::Unknown,
-                                detail: None,
-                                retryable: true,
-                            },
-                        );
-                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(chat = %chat_id, error = %error, "Composio credential unavailable");
                 }
             }
-            Ok(None) => {}
-            Err(error) => {
-                tracing::warn!(chat = %chat_id, error = %error, "Composio credential unavailable");
-            }
-        }
-        match McpEndpoint::start(run_id, Arc::new(catalog), McpPolicy::komet_default(), ask).await {
-            Ok(endpoint) => Some(endpoint),
+            McpPolicy::komet_default()
+        };
+        match McpEndpoint::start(run_id, Arc::new(catalog), policy, ask).await {
+            Ok(endpoint) => Ok(Some(endpoint)),
             Err(err) => {
                 let message = format!("Komet MCP unavailable: {err}");
                 tracing::warn!(chat = %chat_id, error = %err, "internal MCP endpoint failed");
+                if restricted {
+                    return Err(message);
+                }
                 self.inner.publish(
                     chat_id,
                     &AgentEvent::Error {
@@ -1467,7 +1526,7 @@ impl SessionsEngine {
                         retryable: false,
                     },
                 );
-                None
+                Ok(None)
             }
         }
     }
@@ -1649,10 +1708,56 @@ impl SessionsEngine {
         mut message_id: Option<String>,
         startup_retry: bool,
     ) -> Result<String, EngineError> {
-        // MCP is opt-in per prompt and only injected into providers with a
-        // real dynamic-MCP path.
-        let mcp_supported = request.use_mcp && supports_dynamic_mcp_bool(harness_id);
-        request.mcp_external = if mcp_supported {
+        // Ordinary runs always get only the approval-gated extension tools;
+        // broader Komet and external MCP tools remain opt-in per prompt.
+        let automation_tools = lock(&self.inner.automation_composio_tools)
+            .get(chat_id)
+            .cloned();
+        let requested_mcp = request.use_mcp;
+        let mcp_supported = requested_mcp && supports_dynamic_mcp_bool(harness_id);
+        let extension_management_mcp =
+            !requested_mcp && automation_tools.is_none() && supports_dynamic_mcp_bool(harness_id);
+        if extension_management_mcp {
+            request.use_mcp = true;
+        }
+        if automation_tools
+            .as_ref()
+            .is_some_and(|tools| !tools.is_empty())
+            && !mcp_supported
+        {
+            let message = format!(
+                "{} cannot receive selected Composio tools in this automation",
+                harness_id.as_str()
+            );
+            self.inner.publish(
+                chat_id,
+                &AgentEvent::Error {
+                    message: message.clone(),
+                    kind: ErrorKind::Unknown,
+                    detail: None,
+                    retryable: false,
+                },
+            );
+            self.inner.publish(
+                chat_id,
+                &explicit_run_outcome(DoneStatus::Errored, RunCause::Config, &message),
+            );
+            self.inner.publish(
+                chat_id,
+                &AgentEvent::Done {
+                    status: DoneStatus::Errored,
+                    result: None,
+                    error: Some(message.clone()),
+                    session_id: None,
+                    reason: None,
+                },
+            );
+            self.set_status(chat_id, SessionStatus::Idle, false);
+            return Err(EngineError::Other(message));
+        }
+        request.mcp_external = if automation_tools.is_some() {
+            Vec::new()
+        } else if mcp_supported {
             self.prepare_mcp_for_run(chat_id)
                 .into_iter()
                 .filter(|server| server.config.id != crate::mcp::config::COMPOSIO_SERVER_ID)
@@ -2256,9 +2361,48 @@ impl SessionsEngine {
                 })
             })
         };
-        let internal_mcp = if mcp_supported {
-            self.start_internal_mcp(chat_id, &run_id, &request.cwd, harness_id.as_str(), mcp_ask)
+        let internal_mcp = if mcp_supported || extension_management_mcp {
+            match self
+                .start_internal_mcp(
+                    chat_id,
+                    &run_id,
+                    &request.cwd,
+                    harness_id.as_str(),
+                    mcp_ask,
+                    automation_tools.clone(),
+                    extension_management_mcp,
+                )
                 .await
+            {
+                Ok(endpoint) => endpoint,
+                Err(message) => {
+                    self.inner.publish(
+                        chat_id,
+                        &AgentEvent::Error {
+                            message: message.clone(),
+                            kind: ErrorKind::Unknown,
+                            detail: None,
+                            retryable: false,
+                        },
+                    );
+                    self.inner.publish(
+                        chat_id,
+                        &explicit_run_outcome(DoneStatus::Errored, RunCause::Config, &message),
+                    );
+                    self.inner.publish(
+                        chat_id,
+                        &AgentEvent::Done {
+                            status: DoneStatus::Errored,
+                            result: None,
+                            error: Some(message.clone()),
+                            session_id: None,
+                            reason: None,
+                        },
+                    );
+                    self.set_status(chat_id, SessionStatus::Idle, false);
+                    return Err(EngineError::Other(message));
+                }
+            }
         } else {
             None
         };
@@ -4324,6 +4468,7 @@ async fn drive_run(
         let journal_sequence = inner.publish(&chat_id, &event);
         if matches!(&event, AgentEvent::Done { .. }) {
             let origin = lock(&inner.automation_origins).remove(&chat_id);
+            lock(&inner.automation_composio_tools).remove(&chat_id);
             if journal_sequence > 0
                 && matches!(
                     &event,

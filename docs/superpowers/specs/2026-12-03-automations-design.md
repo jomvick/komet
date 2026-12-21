@@ -55,11 +55,10 @@ The existing screenshot establishes the visual direction: compact Automations si
 - A target run creates a normal Komet session/transcript so existing activity, output, and history views remain reusable. Automation details link to each resulting session.
 - An unreachable or removed target at dispatch is retained as an explicit target outcome; never fall back to another machine or project path. Manual pause/delete cancels not-yet-dispatched items. Durable waiting/retry for an offline paired environment is deferred with cross-environment routing.
 - Concurrent triggers for the same automation/target coalesce while a run is active; no overlapping runs for the same target. Other targets can run independently.
-- Runs are unattended and pick an access mode per automation (decision 2026-12-05, supersedes "never auto-approve"):
-  - **Read-only** (default): `ReadOnly` sandbox with the provider read-only tables, `auto_approve` on. Restricted harnesses (Claude) still route prompts to the permission bridge rather than bypassing the sandbox.
-  - **Can edit**: a fresh `komet/<name>` worktree off the project's current branch, `WorkspaceWrite`, `auto_approve` on. The user's checkout is never written.
-  - Any prompt or question that still reaches the user shows the run as Needs attention; unanswered permission prompts auto-deny after 10 minutes so a run can't hang forever.
-  - A run that fails on one target does not prevent other target runs and is reported per target.
+- Runs are unattended. Every automation uses a fresh `komet/<name>` worktree and `WorkspaceWrite`; the former Read-only / Can edit selector is removed. A worktree protects the checked-out project branch from direct writes, but it is not an OS isolation boundary.
+- Each automation may allowlist Composio tools individually. Only those selected tools are injected and pre-authorized; all other Komet-injected MCP tools are denied. A run fails closed if a selected tool is unavailable, the Composio session cannot be created, or the harness lacks dynamic MCP support. Komet internal tools and configured external MCP servers are not injected for automation runs. Custom MCP per-tool filtering and allowlisting native agent tools are not implemented.
+- Any prompt or question that still reaches the user shows the run as Needs attention; unanswered permission prompts auto-deny after 10 minutes so a run can't hang forever.
+- A run that fails on one target does not prevent other target runs and is reported per target.
 - Run outcome comes from the session: `Done` Completed → Succeeded, Errored → Failed (with the error as detail), Interrupted → Interrupted; a rejected/expired run command → Failed. The run status is derived from its targets in the same store write.
 
 ## Architecture direction

@@ -98,7 +98,7 @@ async fn dispatch_injects_assigned_external_mcp_for_compatible_harnesses() {
 }
 
 #[tokio::test]
-async fn dispatch_does_not_start_or_inject_mcp_by_default() {
+async fn dispatch_injects_only_extension_management_mcp_by_default() {
     let (core, _dir, chat_id) = engine_with_github().await;
     core.sessions
         .dispatch(
@@ -111,7 +111,11 @@ async fn dispatch_does_not_start_or_inject_mcp_by_default() {
         .unwrap();
     let request = core.sessions.last_request(&chat_id).expect("dispatched");
     assert!(request.mcp_external.is_empty());
-    assert!(request.mcp.is_none());
+    assert!(request.use_mcp);
+    assert_eq!(
+        request.mcp.as_ref().map(|mcp| mcp.server_name.as_str()),
+        Some("komet")
+    );
     core.shutdown().await;
 }
 

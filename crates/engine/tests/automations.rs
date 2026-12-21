@@ -97,6 +97,7 @@ async fn save_automation_requires_every_target_to_be_routable_by_owner_engine() 
         owner_environment_id: "local".into(),
         harness: HarnessId::Mock,
         model: None,
+        allowed_composio_tools: vec![],
         targets: vec![AutomationTarget {
             environment_id: environment_id.into(),
             space_id: space_id.into(),
@@ -142,7 +143,7 @@ async fn removed_target_fails_independently_without_path_fallback() {
     let core = assemble(&dirs.path().join("engine"));
     for space_id in ["space-1", "space-2"] {
         let project_dir = dirs.path().join(space_id);
-        std::fs::create_dir_all(&project_dir).expect("project dir");
+        init_test_repo(&project_dir);
         core.workspace
             .create_space(
                 space_id,
@@ -162,6 +163,7 @@ async fn removed_target_fails_independently_without_path_fallback() {
         owner_environment_id: "local".into(),
         harness: HarnessId::Mock,
         model: None,
+        allowed_composio_tools: vec![],
         targets: ["space-1", "space-2"]
             .into_iter()
             .map(|space_id| AutomationTarget {
@@ -240,7 +242,7 @@ async fn run_now_keeps_routable_sibling_when_another_target_is_removed() {
         .expect("engine assembles");
     for space_id in ["space-1", "space-2"] {
         let project_dir = dirs.path().join(space_id);
-        std::fs::create_dir_all(&project_dir).expect("project dir");
+        init_test_repo(&project_dir);
         core.workspace
             .create_space(
                 space_id,
@@ -260,6 +262,7 @@ async fn run_now_keeps_routable_sibling_when_another_target_is_removed() {
         owner_environment_id: "local".into(),
         harness: HarnessId::Mock,
         model: None,
+        allowed_composio_tools: vec![],
         targets: ["space-1", "space-2"]
             .into_iter()
             .map(|space_id| AutomationTarget {
@@ -343,7 +346,7 @@ async fn interrupting_linked_automation_session_releases_the_graceful_drain_guar
     let core = EngineCore::assemble(&engine_dir, Arc::new(registry), HarnessId::Mock, None)
         .expect("engine assembles");
     let project_dir = dirs.path().join("project");
-    std::fs::create_dir_all(&project_dir).expect("project dir");
+    init_test_repo(&project_dir);
     core.workspace
         .create_space(
             "space-interrupt",
@@ -361,6 +364,7 @@ async fn interrupting_linked_automation_session_releases_the_graceful_drain_guar
         owner_environment_id: "local".into(),
         harness: HarnessId::Mock,
         model: None,
+        allowed_composio_tools: vec![],
         targets: vec![AutomationTarget {
             environment_id: "local".into(),
             space_id: "space-interrupt".into(),
@@ -448,7 +452,7 @@ async fn two_target_run_survives_reload_without_duplicating_sessions_and_can_pau
         .expect("engine assembles");
     for space_id in ["space-1", "space-2"] {
         let project_dir = dirs.path().join(space_id);
-        std::fs::create_dir_all(&project_dir).expect("project dir");
+        init_test_repo(&project_dir);
         core.workspace
             .create_space(
                 space_id,
@@ -468,6 +472,7 @@ async fn two_target_run_survives_reload_without_duplicating_sessions_and_can_pau
         owner_environment_id: "local".into(),
         harness: HarnessId::Mock,
         model: None,
+        allowed_composio_tools: vec![],
         targets: ["space-1", "space-2"]
             .into_iter()
             .map(|space_id| AutomationTarget {
@@ -568,7 +573,7 @@ async fn automations_are_durable_and_run_requests_are_idempotent() {
     let dirs = tempfile::tempdir().expect("tempdir");
     let core = assemble(&dirs.path().join("engine"));
     let project_dir = dirs.path().join("project");
-    std::fs::create_dir_all(&project_dir).expect("project dir");
+    init_test_repo(&project_dir);
     core.workspace
         .create_space(
             "space-1",
@@ -587,6 +592,7 @@ async fn automations_are_durable_and_run_requests_are_idempotent() {
         owner_environment_id: "local".into(),
         harness: HarnessId::ClaudeCode,
         model: None,
+        allowed_composio_tools: vec![],
         targets: vec![AutomationTarget {
             environment_id: "local".into(),
             space_id: "space-1".into(),
@@ -643,7 +649,10 @@ async fn automations_are_durable_and_run_requests_are_idempotent() {
         .chat(chat_id)
         .expect("read chat")
         .expect("automation chat");
-    assert_eq!(chat.space_id.as_deref(), Some("space-1"));
+    assert!(chat.space_id.is_none());
+    let run_cwd = chat.cwd.as_deref().expect("automation worktree path");
+    assert_ne!(run_cwd, project_dir.to_str().unwrap());
+    assert!(std::path::Path::new(run_cwd).join(".git").exists());
     let doc = core.doc_host.open(chat_id).expect("open run doc");
     assert!(
         doc.doc()
@@ -654,19 +663,8 @@ async fn automations_are_durable_and_run_requests_are_idempotent() {
                 |cmd| matches!(&cmd.payload, komet_doc::SessionCommandPayload::Run { request, .. }
                     if request.prompt == "Review the project tasks."
                         && request.harness == Some(HarnessId::ClaudeCode)
-                        && request.sandbox == komet_proto::SandboxLevel::ReadOnly
-                        && request.sandbox_options.as_ref()
-                            .and_then(|options| options.claude.as_ref())
-                            .is_some_and(|claude| {
-                        claude.automation_read_only
-                            && claude.enabled == Some(true)
-                            && !claude.allow_unsandboxed_commands
-                            && claude.fail_if_unavailable
-                            && claude.settings.sandbox.as_ref()
-                                == Some(&serde_json::json!({
-                                    "filesystem": { "denyWrite": ["/"] }
-                                }))
-                    })
+                        && request.sandbox == komet_proto::SandboxLevel::WorkspaceWrite
+                        && request.sandbox_options.is_none()
                 )
             )
     );
@@ -733,6 +731,7 @@ async fn completed_session_is_persisted_as_one_debounced_automation_event() {
         owner_environment_id: "local".into(),
         harness: HarnessId::Mock,
         model: None,
+        allowed_composio_tools: vec![],
         targets: vec![origin_target.clone()],
         trigger: AutomationTrigger::Event {
             kind: AutomationEventKind::SessionCompleted,
@@ -816,7 +815,7 @@ async fn active_target_run_blocks_scheduled_overlap_until_it_finishes() {
     let dirs = tempfile::tempdir().expect("tempdir");
     let core = assemble(&dirs.path().join("engine"));
     let project_dir = dirs.path().join("project");
-    std::fs::create_dir_all(&project_dir).expect("project dir");
+    init_test_repo(&project_dir);
     core.workspace
         .create_space(
             "space-1",
@@ -834,6 +833,7 @@ async fn active_target_run_blocks_scheduled_overlap_until_it_finishes() {
         owner_environment_id: "local".into(),
         harness: HarnessId::Mock,
         model: None,
+        allowed_composio_tools: vec![],
         targets: vec![AutomationTarget {
             environment_id: "local".into(),
             space_id: "space-1".into(),
@@ -929,6 +929,38 @@ fn assemble_with_mock(dir: &std::path::Path, script: Vec<AgentEvent>) -> EngineC
     EngineCore::assemble(dir, registry, HarnessId::Mock, None).expect("engine assembles")
 }
 
+fn init_test_repo(path: &std::path::Path) {
+    std::fs::create_dir_all(path).expect("create project dir");
+    let init = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(path)
+        .output()
+        .expect("run git init");
+    assert!(init.status.success(), "git init failed");
+    std::fs::write(path.join("README.md"), b"automation test project\n")
+        .expect("write project file");
+    let add = std::process::Command::new("git")
+        .args(["add", "README.md"])
+        .current_dir(path)
+        .output()
+        .expect("run git add");
+    assert!(add.status.success(), "git add failed");
+    let commit = std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "initial",
+        ])
+        .current_dir(path)
+        .output()
+        .expect("run git commit");
+    assert!(commit.status.success(), "git commit failed");
+}
+
 fn done(status: DoneStatus, error: Option<&str>) -> AgentEvent {
     AgentEvent::Done {
         status,
@@ -939,13 +971,13 @@ fn done(status: DoneStatus, error: Option<&str>) -> AgentEvent {
     }
 }
 
-/// Saves a read-only manual automation on one project, runs it and waits for
+/// Saves a manual automation on one project, runs it and waits for
 /// the run record to settle.
 async fn run_to_completion(script: Vec<AgentEvent>) -> (AutomationRun, Automation) {
     let dirs = tempfile::tempdir().expect("tempdir");
     let core = assemble_with_mock(&dirs.path().join("engine"), script);
     let project_dir = dirs.path().join("project");
-    std::fs::create_dir_all(&project_dir).expect("project dir");
+    init_test_repo(&project_dir);
     core.workspace
         .create_space(
             "space-1",
@@ -964,6 +996,7 @@ async fn run_to_completion(script: Vec<AgentEvent>) -> (AutomationRun, Automatio
         owner_environment_id: "local".into(),
         harness: HarnessId::Mock,
         model: None,
+        allowed_composio_tools: vec![],
         targets: vec![AutomationTarget {
             environment_id: "local".into(),
             space_id: "space-1".into(),
@@ -989,13 +1022,25 @@ async fn run_to_completion(script: Vec<AgentEvent>) -> (AutomationRun, Automatio
         .expect("run automation");
 
     let chat_id = started.targets[0].chat_id.clone().expect("session link");
+    let chat = core
+        .workspace
+        .chat(&chat_id)
+        .expect("read run chat")
+        .expect("run chat exists");
+    assert!(
+        chat.space_id.is_none(),
+        "automation runs should appear in Threads, not under their target project"
+    );
+    let run_cwd = chat.cwd.as_deref().expect("automation worktree path");
+    assert_ne!(run_cwd, project_dir.to_str().unwrap());
+    assert!(std::path::Path::new(run_cwd).join(".git").exists());
     let doc = core.doc_host.open(&chat_id).expect("open run doc");
     let queued = doc.doc().read_commands().expect("queued commands");
     assert!(queued.iter().any(|cmd| matches!(
         &cmd.payload,
         komet_doc::SessionCommandPayload::Run { request, .. }
             if request.auto_approve
-                && request.sandbox == komet_proto::SandboxLevel::ReadOnly
+                && request.sandbox == komet_proto::SandboxLevel::WorkspaceWrite
                 && request.permission_timeout_ms.is_some()
     )));
 
