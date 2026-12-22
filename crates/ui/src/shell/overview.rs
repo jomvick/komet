@@ -929,14 +929,14 @@ impl Shell {
             let device_list = popover::opaque_popover_card(theme)
                 .w(px(MENU_WIDTH))
                 .child(device_list);
-            device_switcher = device_switcher.relative().child(
-                popover::anchored_menu_below_opaque_with_priority(
-                    "overview-device-list",
-                    device_list.into_any_element(),
-                    None,
-                    1,
-                ),
-            );
+            device_switcher =
+                device_switcher
+                    .relative()
+                    .child(popover::anchored_menu_above_unfrosted(
+                        "overview-device-list",
+                        device_list.into_any_element(),
+                        None,
+                    ));
         }
         body = body.child(
             div()
@@ -1006,6 +1006,15 @@ impl Shell {
         } else {
             ide_arrow = ide_arrow.opacity(0.5);
         }
+        if has_project && self.github.ide_picker_open {
+            ide_arrow = ide_arrow
+                .relative()
+                .child(popover::anchored_menu_above_unfrosted(
+                    "overview-project-picker-popover",
+                    self.render_project_picker(theme, cx),
+                    None,
+                ));
+        }
 
         body = body.child(
             div()
@@ -1024,9 +1033,6 @@ impl Shell {
                 )
                 .child(ide_arrow),
         );
-        if has_project && self.github.ide_picker_open {
-            body = body.child(self.render_project_picker(theme, cx));
-        }
 
         if let Some(error) = &self.github.open_project_error {
             body = body.child(
@@ -1534,11 +1540,17 @@ impl Shell {
             panel = panel.child(empty_note("Updating Git index…", theme));
         }
 
-        div()
-            .flex()
-            .flex_col()
-            .child(toggle)
+        let panel = popover::opaque_popover_card(theme)
+            .w(px(MENU_WIDTH))
             .child(panel)
+            .into_any_element();
+        toggle
+            .relative()
+            .child(popover::anchored_menu_above_unfrosted(
+                "overview-source-control-popover",
+                panel,
+                None,
+            ))
             .into_any_element()
     }
 
@@ -1554,56 +1566,7 @@ impl Shell {
         let can_open_diffs = self.state.read(cx).selected_chat_row().is_some();
         let can_open_working_tree_diff = can_open_diffs
             && self.github.checkout_branch.as_deref() == Some(status.branch.as_str());
-        let repo_name = status
-            .repo_url
-            .strip_prefix("https://github.com/")
-            .unwrap_or(&status.repo_url)
-            .to_string();
-
-        // ── Header: repo, external-link to GitHub ──
-        let repo_url = status.repo_url.clone();
-        let header = div()
-            .flex()
-            .items_center()
-            .gap(px(10.0))
-            .px(px(10.0))
-            .pt(px(8.0))
-            .pb(px(10.0))
-            .child(
-                div()
-                    .size(px(30.0))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(8.0))
-                    .bg(crate::theme::wash(0.08))
-                    .child(icon(icons::GITHUB).size(px(20.0)).text_color(theme.text)),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.0))
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(13.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(SharedString::from(repo_name)),
-                    ),
-            )
-            .child(self.icon_link(
-                "github-open-repo",
-                icons::ARROW_UP_RIGHT,
-                repo_url,
-                theme,
-                cx,
-            ));
-
-        let mut body = div().flex().flex_col().child(header).child(divider());
+        let mut body = div().flex().flex_col();
 
         let mut branch_row = popover::menu_row(
             theme,
@@ -1637,7 +1600,7 @@ impl Shell {
             let picker = self.github_branch_picker(status, theme, cx);
             branch_row = branch_row
                 .relative()
-                .child(popover::anchored_menu_below_unfrosted(
+                .child(popover::anchored_menu_above_unfrosted(
                     "github-branch-picker-popover",
                     picker,
                     None,
@@ -1746,7 +1709,7 @@ impl Shell {
             git_actions_row =
                 git_actions_row
                     .relative()
-                    .child(popover::anchored_menu_below_unfrosted(
+                    .child(popover::anchored_menu_above_unfrosted(
                         "github-git-actions-popover",
                         actions.into_any_element(),
                         None,
@@ -1815,7 +1778,7 @@ impl Shell {
                 .into_any_element();
             pr_row = pr_row
                 .relative()
-                .child(popover::anchored_menu_below_unfrosted(
+                .child(popover::anchored_menu_above_unfrosted(
                     "github-pr-details-popover",
                     details,
                     None,
@@ -1922,7 +1885,7 @@ impl Shell {
                 .into_any_element();
             commits_row = commits_row
                 .relative()
-                .child(popover::anchored_menu_below_unfrosted(
+                .child(popover::anchored_menu_above_unfrosted(
                     "github-commits-popover",
                     commits,
                     None,
@@ -2140,36 +2103,6 @@ impl Shell {
             }
         }
         list.into_any_element()
-    }
-
-    fn icon_link(
-        &self,
-        id: &'static str,
-        glyph: &'static str,
-        url: String,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        div()
-            .id(id)
-            .size(px(26.0))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(6.0))
-            .cursor_pointer()
-            .bg(motion::hover_blend(
-                id,
-                crate::theme::wash(0.0),
-                crate::theme::wash(0.10),
-            ))
-            .on_hover(motion::hover_listener(id, cx.entity_id()))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.open_url(&url);
-                this.close_github_menu(cx);
-            }))
-            .child(icon(glyph).size(px(13.0)).text_color(theme.text_muted))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2729,7 +2662,7 @@ fn chevron(open: bool, theme: &Theme) -> impl IntoElement {
         .with_transformation(gpui::Transformation::rotate(gpui::radians(angle)))
 }
 
-/// Ring + center dot — t3code's checks-status glyph.
+/// Ring + center dot — the checks-status glyph.
 fn check_dot(color: gpui::Hsla) -> impl IntoElement {
     div()
         .size(px(11.0))

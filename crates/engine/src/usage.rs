@@ -10,7 +10,7 @@
 //! a temp file + rename so a crash mid-prune never truncates history. Torn or
 //! malformed lines are skipped on read (a crash mid-append may leave one).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -482,6 +482,201 @@ impl UsageStore {
         samples
     }
 
+    /// Gather all report windows, time-series buckets, dedup keys, rate-limit
+    /// counts, and latest quota samples in a single pass per JSONL file.
+    pub fn collect_report_data(
+        &self,
+        now: DateTime<Utc>,
+        accounts: &HashMap<HarnessId, String>,
+        quota_buckets: &HashSet<String>,
+        max_quota_samples: usize,
+    ) -> UsageReportData {
+        const HOUR_MS: i64 = 3_600_000;
+        const DAY_MS: i64 = 86_400_000;
+        let now_ms = now.timestamp_millis();
+        let day_cutoff = (now - Duration::days(1)).timestamp_millis();
+        let week_cutoff = (now - Duration::days(7)).timestamp_millis();
+        let month_cutoff = (now - Duration::days(30)).timestamp_millis();
+        let prev_day_start = (now - Duration::days(2)).timestamp_millis();
+        let prev_week_start = (now - Duration::days(14)).timestamp_millis();
+        let prev_month_start = (now - Duration::days(60)).timestamp_millis();
+        let hourly_start = (now_ms - 24 * HOUR_MS).div_euclid(HOUR_MS) * HOUR_MS;
+        let daily_start = (now_ms - 30 * DAY_MS).div_euclid(DAY_MS) * DAY_MS;
+
+        let mut day_totals: HashMap<HarnessId, UsageTotals> = HashMap::new();
+        let mut day_details: HashMap<HarnessId, DetailAcc> = HashMap::new();
+        let mut week_totals: HashMap<HarnessId, UsageTotals> = HashMap::new();
+        let mut week_details: HashMap<HarnessId, DetailAcc> = HashMap::new();
+        let mut month_totals: HashMap<HarnessId, UsageTotals> = HashMap::new();
+        let mut month_details: HashMap<HarnessId, DetailAcc> = HashMap::new();
+        let mut prev_day: HashMap<HarnessId, UsageTotals> = HashMap::new();
+        let mut prev_7_days: HashMap<HarnessId, UsageTotals> = HashMap::new();
+        let mut prev_30_days: HashMap<HarnessId, UsageTotals> = HashMap::new();
+        let mut hourly: HashMap<HarnessId, BTreeMap<i64, UsageTotals>> = HashMap::new();
+        let mut daily: HashMap<HarnessId, BTreeMap<i64, UsageTotals>> = HashMap::new();
+        let mut measured_keys: HashMap<HarnessId, Vec<crate::usage_sources::MeasuredKey>> =
+            HashMap::new();
+
+        self.for_each::<TurnUsage>(TURNS_FILE, |turn| {
+            let active = accounts.get(&turn.harness).map(String::as_str);
+            if !account_visible(turn.account.as_deref(), active) {
+                return;
+            }
+            if turn.ts >= month_cutoff {
+                accumulate_totals(month_totals.entry(turn.harness).or_default(), turn);
+                let detail = month_details.entry(turn.harness).or_default();
+                accumulate(&mut detail.models, turn.model.clone(), turn);
+                accumulate(&mut detail.projects, turn.project.clone(), turn);
+                measured_keys.entry(turn.harness).or_default().push(
+                    crate::usage_sources::MeasuredKey {
+                        ts: turn.ts,
+                        input_tokens: turn.input_tokens,
+                        output_tokens: turn.output_tokens,
+                    },
+                );
+                if turn.ts >= week_cutoff {
+                    accumulate_totals(week_totals.entry(turn.harness).or_default(), turn);
+                    let detail = week_details.entry(turn.harness).or_default();
+                    accumulate(&mut detail.models, turn.model.clone(), turn);
+                    accumulate(&mut detail.projects, turn.project.clone(), turn);
+                    if turn.ts >= day_cutoff {
+                        accumulate_totals(day_totals.entry(turn.harness).or_default(), turn);
+                        let detail = day_details.entry(turn.harness).or_default();
+                        accumulate(&mut detail.models, turn.model.clone(), turn);
+                        accumulate(&mut detail.projects, turn.project.clone(), turn);
+                    }
+                }
+            }
+            if turn.ts >= prev_day_start && turn.ts < day_cutoff {
+                accumulate_totals(prev_day.entry(turn.harness).or_default(), turn);
+            }
+            if turn.ts >= prev_week_start && turn.ts < week_cutoff {
+                accumulate_totals(prev_7_days.entry(turn.harness).or_default(), turn);
+            }
+            if turn.ts >= prev_month_start && turn.ts < month_cutoff {
+                accumulate_totals(prev_30_days.entry(turn.harness).or_default(), turn);
+            }
+            if turn.ts >= daily_start {
+                accumulate_totals(
+                    daily
+                        .entry(turn.harness)
+                        .or_default()
+                        .entry(turn.ts.div_euclid(DAY_MS) * DAY_MS)
+                        .or_default(),
+                    turn,
+                );
+                if turn.ts >= hourly_start {
+                    accumulate_totals(
+                        hourly
+                            .entry(turn.harness)
+                            .or_default()
+                            .entry(turn.ts.div_euclid(HOUR_MS) * HOUR_MS)
+                            .or_default(),
+                        turn,
+                    );
+                }
+            }
+        });
+
+        let expand = |buckets: &BTreeMap<i64, UsageTotals>, start: i64, step: i64| {
+            (start..=now_ms)
+                .step_by(step as usize)
+                .map(|at| UsagePoint {
+                    at,
+                    totals: buckets.get(&at).copied().unwrap_or_default(),
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut series: HashMap<HarnessId, UsageSeries> = HashMap::new();
+        for (harness, buckets) in hourly {
+            let day_buckets = daily.remove(&harness).unwrap_or_default();
+            series.insert(
+                harness,
+                UsageSeries {
+                    hourly: expand(&buckets, hourly_start, HOUR_MS),
+                    daily: expand(&day_buckets, daily_start, DAY_MS),
+                },
+            );
+        }
+        for (harness, buckets) in daily {
+            series.entry(harness).or_default().daily = expand(&buckets, daily_start, DAY_MS);
+        }
+
+        let to_period = |totals: HashMap<HarnessId, UsageTotals>,
+                         details: HashMap<HarnessId, DetailAcc>| {
+            PeriodUsage {
+                totals,
+                details: details
+                    .into_iter()
+                    .map(|(harness, acc)| (harness, acc.into_detail()))
+                    .collect(),
+            }
+        };
+
+        let (rate_limits_day, rate_limits_week, rate_limits_month) =
+            if self.dir.join(RATE_LIMITS_FILE).exists() {
+                let mut rl_day: HashMap<HarnessId, u64> = HashMap::new();
+                let mut rl_week: HashMap<HarnessId, u64> = HashMap::new();
+                let mut rl_month: HashMap<HarnessId, u64> = HashMap::new();
+                self.for_each::<RateLimitRecord>(RATE_LIMITS_FILE, |record| {
+                    if record.ts < month_cutoff
+                        || !account_visible(
+                            record.account.as_deref(),
+                            accounts.get(&record.harness).map(String::as_str),
+                        )
+                    {
+                        return;
+                    }
+                    *rl_month.entry(record.harness).or_default() += 1;
+                    if record.ts >= week_cutoff {
+                        *rl_week.entry(record.harness).or_default() += 1;
+                        if record.ts >= day_cutoff {
+                            *rl_day.entry(record.harness).or_default() += 1;
+                        }
+                    }
+                });
+                (Some(rl_day), Some(rl_week), Some(rl_month))
+            } else {
+                (None, None, None)
+            };
+
+        let mut quota_samples: HashMap<String, Vec<(DateTime<Utc>, Vec<AgentUsageWindow>)>> =
+            HashMap::new();
+        if !quota_buckets.is_empty() {
+            self.for_each::<QuotaSample>(QUOTA_FILE, |sample| {
+                let bucket = sample.bucket();
+                if !quota_buckets.contains(&bucket) {
+                    return;
+                }
+                if let Some(at) = DateTime::from_timestamp_millis(sample.ts) {
+                    quota_samples
+                        .entry(bucket)
+                        .or_default()
+                        .push((at, sample.windows.clone()));
+                }
+            });
+            for samples in quota_samples.values_mut() {
+                samples.sort_by_key(|sample| std::cmp::Reverse(sample.0));
+                samples.truncate(max_quota_samples);
+            }
+        }
+
+        UsageReportData {
+            day: to_period(day_totals, day_details),
+            week: to_period(week_totals, week_details),
+            month: to_period(month_totals, month_details),
+            prev_day,
+            prev_7_days,
+            prev_30_days,
+            series,
+            measured_keys,
+            rate_limits_day,
+            rate_limits_week,
+            rate_limits_month,
+            quota_samples,
+        }
+    }
+
     /// Drop lines older than `cutoff` (rewrite only when something expired).
     pub fn retain_since(&self, cutoff: DateTime<Utc>) -> io::Result<()> {
         let cutoff = cutoff.timestamp_millis();
@@ -537,6 +732,23 @@ impl UsageStore {
 pub struct PeriodUsage {
     pub totals: HashMap<HarnessId, UsageTotals>,
     pub details: HashMap<HarnessId, UsageDetail>,
+}
+
+/// Combined single-pass snapshot of the local usage store for `GetUsageReport`.
+#[derive(Debug, Default)]
+pub struct UsageReportData {
+    pub day: PeriodUsage,
+    pub week: PeriodUsage,
+    pub month: PeriodUsage,
+    pub prev_day: HashMap<HarnessId, UsageTotals>,
+    pub prev_7_days: HashMap<HarnessId, UsageTotals>,
+    pub prev_30_days: HashMap<HarnessId, UsageTotals>,
+    pub series: HashMap<HarnessId, UsageSeries>,
+    pub measured_keys: HashMap<HarnessId, Vec<crate::usage_sources::MeasuredKey>>,
+    pub rate_limits_day: Option<HashMap<HarnessId, u64>>,
+    pub rate_limits_week: Option<HashMap<HarnessId, u64>>,
+    pub rate_limits_month: Option<HashMap<HarnessId, u64>>,
+    pub quota_samples: HashMap<String, Vec<(DateTime<Utc>, Vec<AgentUsageWindow>)>>,
 }
 
 #[derive(Default)]
@@ -977,6 +1189,55 @@ mod tests {
         let usage = store.summarize(now - Duration::hours(1), &accounts);
         // Active account + untagged legacy row; the other account is hidden.
         assert_eq!(usage.totals[&HarnessId::Copilot].input_tokens, 107);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn collect_report_data_matches_individual_queries() {
+        let (store, root) = store();
+        let now = Utc::now();
+        store
+            .record_turn(&turn(
+                (now - Duration::hours(3)).timestamp_millis(),
+                HarnessId::Codex,
+                100,
+            ))
+            .unwrap();
+        store
+            .record_turn(&turn(
+                (now - Duration::days(3)).timestamp_millis(),
+                HarnessId::Codex,
+                200,
+            ))
+            .unwrap();
+        store
+            .record_turn(&turn(
+                (now - Duration::days(10)).timestamp_millis(),
+                HarnessId::Codex,
+                300,
+            ))
+            .unwrap();
+        store.record_rate_limit(HarnessId::Codex, None).unwrap();
+        store
+            .record_quota(&QuotaSample {
+                ts: now.timestamp_millis(),
+                device: "d".into(),
+                harness: HarnessId::Codex,
+                account: "a@b.com".into(),
+                windows: Vec::new(),
+            })
+            .unwrap();
+
+        let accounts = HashMap::new();
+        let mut buckets = HashSet::new();
+        buckets.insert("codex:a@b.com".to_string());
+        let data = store.collect_report_data(now, &accounts, &buckets, 2);
+        assert_eq!(data.day.totals[&HarnessId::Codex].input_tokens, 100);
+        assert_eq!(data.week.totals[&HarnessId::Codex].input_tokens, 300);
+        assert_eq!(data.month.totals[&HarnessId::Codex].input_tokens, 600);
+        assert_eq!(data.prev_7_days[&HarnessId::Codex].input_tokens, 300);
+        assert_eq!(data.rate_limits_day.as_ref().unwrap()[&HarnessId::Codex], 1);
+        assert_eq!(data.quota_samples["codex:a@b.com"].len(), 1);
         let _ = fs::remove_dir_all(root);
     }
 }

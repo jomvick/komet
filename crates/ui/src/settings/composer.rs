@@ -28,7 +28,7 @@ pub struct RememberedModel {
     pub label: String,
 }
 
-/// One starred model in the picker (t3code client-settings `favorites`,
+/// One starred model in the picker (client settings `favorites`,
 /// keyed `provider:model`) — harness + model id, insertion-ordered.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

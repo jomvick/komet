@@ -60,9 +60,27 @@ fn suggested_custom_agent_id(name: &str) -> String {
     slug.trim_matches('-').chars().take(64).collect()
 }
 
-/// Agents whose CLI login or provider credentials are required before runs.
-/// The first four have native account management; the rest authenticate in
-/// their own CLI and are listed here with the corresponding hand-off command.
+fn custom_command_text(command: Option<&komet_engine::custom_acp::CustomAcpCommand>) -> String {
+    command
+        .map(|command| {
+            std::iter::once(command.command.as_str())
+                .chain(command.args.iter().map(String::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+fn custom_command_value(text: &str) -> Option<komet_engine::custom_acp::CustomAcpCommand> {
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let command = lines.next()?.to_owned();
+    Some(komet_engine::custom_acp::CustomAcpCommand {
+        command,
+        args: lines.map(str::to_owned).collect(),
+    })
+}
+
+/// Provider cards shown in Settings → Providers.
 pub const PROVIDERS: [(HarnessId, &str, &str); 13] = [
     (HarnessId::ClaudeCode, "Claude Code", "claude"),
     (HarnessId::Codex, "Codex", "codex"),
@@ -165,6 +183,7 @@ pub fn blurb(harness: HarnessId) -> &'static str {
         HarnessId::Copilot => "GitHub Copilot, driven through the official Copilot CLI.",
         HarnessId::Cline => "Cline's autonomous coding agent, driven through the cline CLI (ACP).",
         HarnessId::Qoder => "Alibaba's Qoder CLI, driven over its native ACP server.",
+        HarnessId::Perch => "Use Perch through Custom ACP agents.",
         HarnessId::CustomAcp => "User-configured ACP agents managed only by Komet.",
         HarnessId::Mock => "Scripted test harness.",
     }
@@ -186,6 +205,7 @@ pub fn cli_name(harness: HarnessId) -> &'static str {
         HarnessId::Copilot => "copilot",
         HarnessId::Cline => "cline",
         HarnessId::Qoder => "qoder",
+        HarnessId::Perch => "perch",
         HarnessId::CustomAcp => "custom ACP",
         HarnessId::Mock => "mock",
     }
@@ -206,6 +226,7 @@ pub fn harness_display_name(harness: HarnessId) -> &'static str {
         HarnessId::Copilot => "Copilot",
         HarnessId::Cline => "Cline",
         HarnessId::Qoder => "Qoder",
+        HarnessId::Perch => "Perch",
         HarnessId::CustomAcp => "Custom ACP agents",
         HarnessId::Mock => "Mock",
     }
@@ -314,14 +335,6 @@ fn identity_summary(
         ),
         None => (account_summary(accounts), false),
     }
-}
-
-fn provider_is_connected(snapshot: &AgentAccountsSnapshot, harness: HarnessId) -> bool {
-    !provider_accounts(snapshot, harness).is_empty()
-        || matches!(
-            identity_report(snapshot, harness).map(|report| &report.status),
-            Some(AgentIdentityStatus::Detected { .. })
-        )
 }
 
 fn account_usage_window(account: &AgentAccount) -> Option<&AgentUsageWindow> {
@@ -596,12 +609,19 @@ pub struct ProvidersPage {
     search_input: Entity<ComposerInput>,
     search_query: String,
     custom_agents: Vec<komet_engine::custom_acp::CustomAcpAgent>,
+    expanded_custom_agents: HashSet<String>,
     adding_custom_agent: bool,
     custom_id_input: Entity<ComposerInput>,
     custom_name_input: Entity<ComposerInput>,
     custom_command_input: Entity<ComposerInput>,
     custom_args_input: Entity<ComposerInput>,
     custom_env_input: Entity<ComposerInput>,
+    custom_account_list_input: Entity<ComposerInput>,
+    custom_account_login_input: Entity<ComposerInput>,
+    custom_accounts: HashMap<String, Vec<komet_engine::custom_acp::CustomAcpAccount>>,
+    custom_accounts_loading: HashSet<String>,
+    custom_accounts_adding: HashSet<String>,
+    custom_accounts_errors: HashMap<String, SharedString>,
     custom_agents_loading: bool,
     custom_agents_error: Option<SharedString>,
     custom_agent_form_error: Option<SharedString>,
@@ -671,6 +691,12 @@ impl ProvidersPage {
         let custom_args_input = cx.new(|cx| ComposerInput::new("Arguments, one per line", cx));
         let custom_env_input =
             cx.new(|cx| ComposerInput::new("Environment variable names, one per line", cx));
+        let custom_account_list_input = cx.new(|cx| {
+            ComposerInput::new("Account list command: executable, then args per line", cx)
+        });
+        let custom_account_login_input = cx.new(|cx| {
+            ComposerInput::new("Account login command: executable, then args per line", cx)
+        });
         let target_device = state.read(cx).harness_target_device();
         let engine_connected = state.read(cx).engine().is_some();
         let mut page = Self {
@@ -700,12 +726,19 @@ impl ProvidersPage {
             search_input,
             search_query: String::new(),
             custom_agents: Vec::new(),
+            expanded_custom_agents: HashSet::new(),
             adding_custom_agent: false,
             custom_id_input,
             custom_name_input,
             custom_command_input,
             custom_args_input,
             custom_env_input,
+            custom_account_list_input,
+            custom_account_login_input,
+            custom_accounts: HashMap::new(),
+            custom_accounts_loading: HashSet::new(),
+            custom_accounts_adding: HashSet::new(),
+            custom_accounts_errors: HashMap::new(),
             custom_agents_loading: false,
             custom_agents_error: None,
             custom_agent_form_error: None,
@@ -796,6 +829,101 @@ impl ProvidersPage {
         .detach();
     }
 
+    fn load_custom_agent_accounts(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.custom_accounts_loading.contains(id)
+            || !self
+                .custom_agents
+                .iter()
+                .any(|agent| agent.id == id && agent.account_list_command.is_some())
+        {
+            return;
+        }
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            self.custom_accounts_errors
+                .insert(id.to_owned(), "Engine not connected".into());
+            cx.notify();
+            return;
+        };
+        let id = id.to_owned();
+        let params = self.with_target(serde_json::json!({ "agentId": id }), cx);
+        let generation = self.target_generation;
+        self.custom_accounts_loading.insert(id.clone());
+        self.custom_accounts_errors.remove(&id);
+        cx.spawn(async move |this, cx| {
+            let result = engine
+                .client()
+                .call(methods::LIST_CUSTOM_ACP_ACCOUNTS, params)
+                .await;
+            this.update(cx, |page, cx| {
+                if page.target_generation != generation {
+                    return;
+                }
+                page.custom_accounts_loading.remove(&id);
+                match result.and_then(|value| {
+                    serde_json::from_value::<Vec<komet_engine::custom_acp::CustomAcpAccount>>(value)
+                        .map_err(|error| komet_rpc::RpcError::Failed(error.to_string()))
+                }) {
+                    Ok(accounts) => {
+                        page.custom_accounts.insert(id.clone(), accounts);
+                        page.custom_accounts_errors.remove(&id);
+                    }
+                    Err(error) => {
+                        page.custom_accounts_errors
+                            .insert(id.clone(), error.to_string().into());
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn add_custom_agent_account(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.custom_accounts_adding.contains(id) {
+            return;
+        }
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            self.custom_accounts_errors
+                .insert(id.to_owned(), "Engine not connected".into());
+            cx.notify();
+            return;
+        };
+        let id = id.to_owned();
+        let params = self.with_target(serde_json::json!({ "agentId": id }), cx);
+        let generation = self.target_generation;
+        self.custom_accounts_adding.insert(id.clone());
+        self.custom_accounts_errors.remove(&id);
+        cx.spawn(async move |this, cx| {
+            let result = engine
+                .client()
+                .call(methods::ADD_CUSTOM_ACP_ACCOUNT, params)
+                .await;
+            this.update(cx, |page, cx| {
+                if page.target_generation != generation {
+                    return;
+                }
+                page.custom_accounts_adding.remove(&id);
+                match result.and_then(|value| {
+                    serde_json::from_value::<Vec<komet_engine::custom_acp::CustomAcpAccount>>(value)
+                        .map_err(|error| komet_rpc::RpcError::Failed(error.to_string()))
+                }) {
+                    Ok(accounts) => {
+                        page.custom_accounts.insert(id.clone(), accounts);
+                        page.custom_accounts_errors.remove(&id);
+                    }
+                    Err(error) => {
+                        page.custom_accounts_errors
+                            .insert(id.clone(), error.to_string().into());
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn set_custom_agent_form(
         &mut self,
         agent: Option<&komet_engine::custom_acp::CustomAcpAgent>,
@@ -810,6 +938,10 @@ impl ProvidersPage {
         let env_names = agent
             .map(|agent| agent.env_names.join("\n"))
             .unwrap_or_default();
+        let account_list_command =
+            custom_command_text(agent.and_then(|agent| agent.account_list_command.as_ref()));
+        let account_login_command =
+            custom_command_text(agent.and_then(|agent| agent.account_login_command.as_ref()));
         self.custom_id_input
             .update(cx, |input, cx| input.set_text(id, cx));
         self.custom_name_input
@@ -820,6 +952,10 @@ impl ProvidersPage {
             .update(cx, |input, cx| input.set_text(args, cx));
         self.custom_env_input
             .update(cx, |input, cx| input.set_text(env_names, cx));
+        self.custom_account_list_input
+            .update(cx, |input, cx| input.set_text(account_list_command, cx));
+        self.custom_account_login_input
+            .update(cx, |input, cx| input.set_text(account_login_command, cx));
         self.editing_custom_agent_id = agent.map(|agent| agent.id.clone());
         self.adding_custom_agent = true;
         self.custom_agent_form_error = None;
@@ -839,6 +975,10 @@ impl ProvidersPage {
         self.custom_args_input
             .update(cx, |input, cx| input.set_text(args.join("\n"), cx));
         self.custom_env_input
+            .update(cx, |input, cx| input.set_text("", cx));
+        self.custom_account_list_input
+            .update(cx, |input, cx| input.set_text("", cx));
+        self.custom_account_login_input
             .update(cx, |input, cx| input.set_text("", cx));
         self.custom_agent_form_error = None;
         self.custom_agent_feedback = None;
@@ -884,6 +1024,12 @@ impl ProvidersPage {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
                 .collect(),
+            account_list_command: custom_command_value(
+                &self.custom_account_list_input.read(cx).text(),
+            ),
+            account_login_command: custom_command_value(
+                &self.custom_account_login_input.read(cx).text(),
+            ),
             enabled,
         }
     }
@@ -907,6 +1053,7 @@ impl ProvidersPage {
             cx.notify();
             return;
         }
+        let custom_agent_id = agent.id.clone();
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             self.custom_agent_form_error = Some("Engine not connected".into());
             cx.notify();
@@ -934,6 +1081,10 @@ impl ProvidersPage {
                     Ok(value) => match serde_json::from_value(value) {
                         Ok(agents) => {
                             page.custom_agents = agents;
+                            page.custom_accounts.remove(&custom_agent_id);
+                            if page.expanded_custom_agents.contains(&custom_agent_id) {
+                                page.load_custom_agent_accounts(&custom_agent_id, cx);
+                            }
                             page.adding_custom_agent = false;
                             page.editing_custom_agent_id = None;
                             page.custom_agent_feedback = Some((
@@ -945,6 +1096,61 @@ impl ProvidersPage {
                         Err(err) => page.custom_agent_form_error = Some(err.to_string().into()),
                     },
                     Err(err) => page.custom_agent_form_error = Some(err.to_string().into()),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn toggle_custom_agent(&mut self, id: &str, enabled: bool, cx: &mut Context<Self>) {
+        let Some(mut agent) = self
+            .custom_agents
+            .iter()
+            .find(|agent| agent.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            self.custom_agents_error = Some("Engine not connected".into());
+            cx.notify();
+            return;
+        };
+        agent.enabled = enabled;
+        let params = match serde_json::to_value(agent) {
+            Ok(value) => self.with_target(value, cx),
+            Err(error) => {
+                self.custom_agents_error = Some(error.to_string().into());
+                cx.notify();
+                return;
+            }
+        };
+        self.custom_agent_saving = true;
+        self.custom_agents_error = None;
+        cx.spawn(async move |this, cx| {
+            let result = engine
+                .client()
+                .call(methods::SAVE_CUSTOM_ACP_AGENT, params)
+                .await;
+            this.update(cx, |page, cx| {
+                page.custom_agent_saving = false;
+                match result {
+                    Ok(value) => match serde_json::from_value(value) {
+                        Ok(agents) => {
+                            page.custom_agents = agents;
+                            page.load_harnesses(cx);
+                        }
+                        Err(error) => {
+                            page.custom_agents_error =
+                                Some(format!("Could not read custom ACP agents: {error}").into());
+                        }
+                    },
+                    Err(error) => {
+                        page.custom_agents_error =
+                            Some(format!("Could not update custom ACP agent: {error}").into());
+                    }
                 }
                 cx.notify();
             })
@@ -1023,6 +1229,275 @@ impl ProvidersPage {
             .ok();
         })
         .detach();
+    }
+
+    fn render_custom_agent_card(
+        &mut self,
+        agent: &komet_engine::custom_acp::CustomAcpAgent,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use crate::settings::widgets;
+        let id = agent.id.clone();
+        let header_id = id.clone();
+        let toggle_id = id.clone();
+        let remove_id = id.clone();
+        let edit_agent = agent.clone();
+        let enabled = agent.enabled;
+        let expanded = self.expanded_custom_agents.contains(&id);
+        let confirming = self.confirm_remove_custom_agent.as_deref() == Some(&id);
+        let busy = self.custom_agent_saving || self.custom_agent_checking;
+        let account_list_configured = agent.account_list_command.is_some();
+        let account_login_configured = agent.account_login_command.is_some();
+        let account_loading = self.custom_accounts_loading.contains(&id);
+        let account_adding = self.custom_accounts_adding.contains(&id);
+        let accounts = self.custom_accounts.get(&id).cloned();
+        let account_error = self.custom_accounts_errors.get(&id).cloned();
+        let command = std::iter::once(agent.command.as_str())
+            .chain(agent.args.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let accounts_id = id.clone();
+        let header = div()
+            .id(SharedString::from(format!("custom-agent-card-{id}")))
+            .w_full()
+            .px(px(16.0))
+            .py(px(11.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(16.0))
+            .cursor_pointer()
+            .hover(|style| style.bg(crate::theme::ink(0.025)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.expanded_custom_agents.remove(&header_id) {
+                    cx.notify();
+                } else {
+                    this.expanded_custom_agents.insert(header_id.clone());
+                    this.load_custom_agent_accounts(&accounts_id, cx);
+                }
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .size(px(20.0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        crate::icons::icon(crate::icons::PLUG)
+                            .size(px(17.0))
+                            .text_color(theme.text_muted),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_size(px(14.5))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.text)
+                            .child(agent.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .mt(px(3.0))
+                            .text_size(px(12.5))
+                            .text_color(theme.text_muted.opacity(0.8))
+                            .child(if enabled {
+                                "ACP agent · Enabled"
+                            } else {
+                                "ACP agent · Disabled"
+                            }),
+                    ),
+            )
+            .child(
+                widgets::toggle_switch(theme, enabled)
+                    .id(SharedString::from(format!("custom-agent-toggle-{id}")))
+                    .when(!busy, |el| {
+                        el.cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_custom_agent(&toggle_id, !enabled, cx);
+                            }))
+                    }),
+            )
+            .child(
+                crate::icons::icon(if expanded {
+                    crate::icons::ALT_ARROW_DOWN
+                } else {
+                    crate::icons::ALT_ARROW_RIGHT
+                })
+                .flex_none()
+                .size(px(16.0))
+                .text_color(theme.text_muted.opacity(0.6)),
+            );
+        let mut details = div()
+            .w_full()
+            .px(px(16.0))
+            .py(px(10.0))
+            .border_t_1()
+            .border_color(theme.border)
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .text_size(px(11.5))
+            .text_color(theme.text_muted)
+            .child(SharedString::from(command))
+            .child("Models are available in the model picker.");
+        details = details.child(
+            div()
+                .text_size(px(12.0))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme.text)
+                .child("Accounts"),
+        );
+        if account_list_configured {
+            if account_loading {
+                details = details.child("Checking local accounts…");
+            } else if let Some(error) = account_error {
+                details = details.child(widgets::error_strip(theme, error));
+            } else if let Some(accounts) = accounts {
+                if accounts.is_empty() {
+                    details = details.child("No local accounts detected.");
+                } else {
+                    details =
+                        details.children(accounts.iter().enumerate().map(|(index, account)| {
+                            div()
+                                .id(("custom-agent-account", index))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .text_size(px(12.0))
+                                .text_color(theme.text_muted)
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .child(account.name.clone()),
+                                )
+                                .when(account.active, |row| {
+                                    row.text_color(theme.accent).child("Active")
+                                })
+                        }));
+                }
+            }
+            if account_login_configured {
+                let login_id = id.clone();
+                details = details.child(
+                    widgets::ghost_action(theme)
+                        .id(SharedString::from(format!("custom-agent-add-account-{id}")))
+                        .hover(|style| widgets::ghost_hover(theme, style))
+                        .when(!account_adding, |el| {
+                            el.on_click(cx.listener(move |this, _, _, cx| {
+                                this.add_custom_agent_account(&login_id, cx);
+                            }))
+                        })
+                        .child(if account_adding {
+                            "Signing in…"
+                        } else {
+                            "Add account"
+                        }),
+                );
+            } else {
+                details = details.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme.text_muted.opacity(0.75))
+                        .child("Configure an account-login command to add another account."),
+                );
+            }
+        } else {
+            details = details.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(theme.text_muted.opacity(0.75))
+                    .child("Configure an account-list command to detect local accounts."),
+            );
+        }
+        if !agent.env_names.is_empty() {
+            details = details.child(SharedString::from(format!(
+                "Environment: {}",
+                agent.env_names.join(", ")
+            )));
+        }
+        details = details.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .children(if confirming {
+                    vec![
+                        widgets::ghost_action(theme)
+                            .id(SharedString::from(format!(
+                                "custom-agent-remove-confirm-{id}"
+                            )))
+                            .hover(|style| widgets::ghost_hover(theme, style))
+                            .when(!busy, |el| {
+                                el.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.remove_custom_agent(&remove_id, cx);
+                                }))
+                            })
+                            .child("Confirm remove")
+                            .into_any_element(),
+                        widgets::ghost_action(theme)
+                            .id(SharedString::from(format!(
+                                "custom-agent-remove-cancel-{id}"
+                            )))
+                            .hover(|style| widgets::ghost_hover(theme, style))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirm_remove_custom_agent = None;
+                                cx.notify();
+                            }))
+                            .child("Cancel")
+                            .into_any_element(),
+                    ]
+                } else {
+                    vec![
+                        widgets::ghost_action(theme)
+                            .id(SharedString::from(format!("custom-agent-edit-{id}")))
+                            .hover(|style| widgets::ghost_hover(theme, style))
+                            .when(!busy, |el| {
+                                el.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_custom_agent_form(Some(&edit_agent), cx);
+                                    cx.notify();
+                                }))
+                            })
+                            .child("Edit")
+                            .into_any_element(),
+                        widgets::ghost_action(theme)
+                            .id(SharedString::from(format!("custom-agent-remove-{id}")))
+                            .hover(|style| widgets::ghost_hover(theme, style))
+                            .when(!busy, |el| {
+                                el.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.confirm_remove_custom_agent = Some(id.clone());
+                                    cx.notify();
+                                }))
+                            })
+                            .child("Remove")
+                            .into_any_element(),
+                    ]
+                }),
+        );
+        div()
+            .w_full()
+            .min_w_0()
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.card_glass_bg())
+            .overflow_hidden()
+            .child(header)
+            .when(expanded, |card| card.child(details))
+            .into_any_element()
     }
 
     fn remove_custom_agent(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -1681,9 +2156,10 @@ impl ProvidersPage {
     }
 
     /// Switch / Forget an account.
-    /// One row per agent, in `ListHarnesses` order. The collapsed row carries
-    /// identity and connection state; the expanded details carry its controls,
-    /// accounts, and any CLI sign-in hand-off.
+    /// One row per agent, in `ListHarnesses` order. Enabled agents are grouped
+    /// first; disabled agents remain available under "Other providers".
+    /// The collapsed row carries identity and connection state; expanded
+    /// details carry its controls, accounts, and any CLI sign-in hand-off.
     fn cards(
         &self,
         descriptors: &[HarnessDescriptor],
@@ -1728,8 +2204,6 @@ impl ProvidersPage {
                 let (summary, summary_warning) = snapshot
                     .map(|snapshot| identity_summary(snapshot, harness, &accounts))
                     .unwrap_or_default();
-                let connected =
-                    snapshot.is_some_and(|snapshot| provider_is_connected(snapshot, harness));
                 let subtitle: SharedString = if let Some(account) = accounts.first() {
                     account
                         .email
@@ -2106,7 +2580,7 @@ impl ProvidersPage {
                 }
 
                 Some((
-                    connected,
+                    enabled,
                     div()
                         .id(("provider-card", ix))
                         .w_full()
@@ -2174,17 +2648,17 @@ impl ProvidersPage {
                 ))
             })
             .collect();
-        let mut connected_rows = Vec::new();
+        let mut active_rows = Vec::new();
         let mut other_rows = Vec::new();
-        for (connected, row) in rows {
-            let group = if connected {
-                &mut connected_rows
+        for (active, row) in rows {
+            let group = if active {
+                &mut active_rows
             } else {
                 &mut other_rows
             };
             group.push(row);
         }
-        (connected_rows, other_rows)
+        (active_rows, other_rows)
     }
 
     fn account_action(
@@ -2619,13 +3093,6 @@ impl ProvidersPage {
         }
         self.spawn_poll(cx);
         cx.notify();
-    }
-
-    /// A sign-in flow is still awaiting the user. The shell must not recreate this
-    /// page while one runs: the browser-wait poll lives on this entity, so
-    /// dropping it stops the only thing that notices the login landing.
-    pub fn has_login_in_flight(&self) -> bool {
-        self.login.is_some()
     }
 
     fn cancel_login(&mut self, cx: &mut Context<Self>) {
@@ -3308,6 +3775,17 @@ impl Render for ProvidersPage {
         let update_dialog = self.render_cli_update_dialog(window.viewport_size(), cx);
         let replace_dialog = self.render_replace_dialog(window.viewport_size(), cx);
         let toolbar = self.render_toolbar(&theme, cx);
+        let custom_agent_query = self.search_query.clone();
+        let custom_agents_for_render: Vec<_> = self
+            .custom_agents
+            .iter()
+            .filter(|agent| {
+                custom_agent_query.is_empty()
+                    || agent.name.to_lowercase().contains(&custom_agent_query)
+                    || agent.command.to_lowercase().contains(&custom_agent_query)
+            })
+            .cloned()
+            .collect();
         let custom_agent_section = div()
             .mt(px(24.0))
             .flex()
@@ -3362,151 +3840,31 @@ impl Render for ProvidersPage {
                 )
             })
             .when(
-                !self.custom_agents_loading && self.custom_agents.is_empty() && self.custom_agents_error.is_none(),
+                !self.custom_agents_loading
+                    && self
+                        .custom_agents
+                        .iter()
+                        .all(|agent| !agent.name.to_lowercase().contains(&self.search_query)
+                            && !agent.command.to_lowercase().contains(&self.search_query))
+                    && self.custom_agent_feedback.is_none(),
                 |el| {
                     el.child(
                         div()
                             .text_size(px(12.0))
                             .text_color(theme.text_muted)
-                            .child("No custom agents yet. Add one to use any local ACP-compatible agent."),
+                            .child(if self.custom_agents.is_empty() {
+                                "No custom agents yet. Add one to use any local ACP-compatible agent."
+                            } else {
+                                "No custom agents match this search."
+                            }),
                     )
                 },
             )
-            .children(self.custom_agents.iter().map(|agent| {
-                let id = agent.id.clone();
-                let remove_id = id.clone();
-                let editable_agent = agent.clone();
-                let confirming = self.confirm_remove_custom_agent.as_deref() == Some(&agent.id);
-                let busy = self.custom_agent_saving || self.custom_agent_checking;
-                let command = std::iter::once(agent.command.as_str())
-                    .chain(agent.args.iter().map(String::as_str))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .px(px(12.0))
-                    .py(px(9.0))
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(theme.border)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(13.0))
-                                            .text_color(theme.text)
-                                            .child(agent.name.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .px(px(6.0))
-                                            .py(px(2.0))
-                                            .rounded(px(8.0))
-                                            .text_size(px(10.5))
-                                            .text_color(if agent.enabled {
-                                                theme.accent
-                                            } else {
-                                                theme.text_muted
-                                            })
-                                            .child(if agent.enabled { "Added" } else { "Disabled" }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(theme.text_muted)
-                                    .child(command),
-                            ),
-                    )
-                    .child(if confirming {
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("custom-agent-remove-confirm-{id}")))
-                                    .px(px(7.0))
-                                    .py(px(4.0))
-                                    .rounded(px(5.0))
-                                    .cursor_pointer()
-                                    .text_color(theme.warning)
-                                    .child("Confirm")
-                                    .when(!busy, |el| {
-                                        el.on_click(cx.listener(move |this, _, _, cx| {
-                                            this.remove_custom_agent(&remove_id, cx);
-                                        }))
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("custom-agent-remove-cancel-{id}")))
-                                    .px(px(7.0))
-                                    .py(px(4.0))
-                                    .rounded(px(5.0))
-                                    .cursor_pointer()
-                                    .text_color(theme.text_muted)
-                                    .child("Cancel")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.confirm_remove_custom_agent = None;
-                                        cx.notify();
-                                    })),
-                            )
-                            .into_any_element()
-                    } else {
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("custom-agent-edit-{}", agent.id)))
-                                    .px(px(7.0))
-                                    .py(px(4.0))
-                                    .rounded(px(5.0))
-                                    .cursor_pointer()
-                                    .text_color(theme.text_muted)
-                                    .when(busy, |el| el.opacity(0.5).cursor_default())
-                                    .child("Edit")
-                                    .when(!busy, |el| {
-                                        el.on_click(cx.listener(move |this, _, _, cx| {
-                                            this.set_custom_agent_form(Some(&editable_agent), cx);
-                                            cx.notify();
-                                        }))
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("custom-agent-remove-{}", agent.id)))
-                                    .px(px(7.0))
-                                    .py(px(4.0))
-                                    .rounded(px(5.0))
-                                    .cursor_pointer()
-                                    .text_color(theme.text_muted)
-                                    .when(busy, |el| el.opacity(0.5).cursor_default())
-                                    .child("Remove")
-                                    .when(!busy, |el| {
-                                        el.on_click(cx.listener(move |this, _, _, cx| {
-                                            this.confirm_remove_custom_agent = Some(id.clone());
-                                            cx.notify();
-                                        }))
-                                    }),
-                            )
-                            .into_any_element()
-                    })
-            }))
+            .children(
+                custom_agents_for_render
+                    .iter()
+                    .map(|agent| self.render_custom_agent_card(agent, &theme, cx)),
+            )
             .when_some(self.custom_agent_feedback.clone(), |el, (success, message)| {
                 el.child(
                     div()
@@ -3640,6 +3998,24 @@ impl Render for ProvidersPage {
                                 .text_color(theme.text_muted)
                                 .child("One environment variable name per line. Values come from Komet's environment and are never saved here."),
                         )
+                        .child(crate::popover::dialog_field(
+                            self.custom_account_list_input.clone().into_any_element(),
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_muted)
+                                .child("The list command must print JSON: [{\"id\":\"...\",\"name\":\"...\",\"active\":true}]. IDs are non-secret. Commands run without a shell."),
+                        )
+                        .child(crate::popover::dialog_field(
+                            self.custom_account_login_input.clone().into_any_element(),
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_muted)
+                                .child("The login command should open a browser-based sign-in flow and exit when complete; it cannot prompt for terminal input. Output is not saved or shown."),
+                        )
                         .when_some(self.custom_agent_form_error.clone(), |form, message| {
                             form.child(widgets::error_strip(&theme, message))
                         })
@@ -3734,15 +4110,23 @@ impl Render for ProvidersPage {
                 .collect(),
             _ => placeholder_descriptors(),
         };
-        let (connected_rows, other_rows) = self.cards(&descriptors, &theme, cx);
-        let has_connected = !connected_rows.is_empty();
-        let has_other = !other_rows.is_empty();
-        let no_results = !has_connected && !has_other;
-        let connected_group = div()
+        let (active_rows, other_rows) = self.cards(&descriptors, &theme, cx);
+        let has_active = !active_rows.is_empty();
+        let has_custom = self.adding_custom_agent
+            || self.custom_agents_loading
+            || self.custom_agents_error.is_some()
+            || self.custom_agents.iter().any(|agent| {
+                self.search_query.is_empty()
+                    || agent.name.to_lowercase().contains(&self.search_query)
+                    || agent.command.to_lowercase().contains(&self.search_query)
+            });
+        let has_other = !other_rows.is_empty() || has_custom;
+        let no_results = !has_active && !has_other;
+        let active_group = div()
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .children(connected_rows)
+            .children(active_rows)
             .into_any_element();
         let other_group = div()
             .mt(px(22.0))
@@ -3752,9 +4136,16 @@ impl Render for ProvidersPage {
                     .text_size(px(14.5))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(theme.text)
-                    .child(SharedString::from("Other providers")),
+                    .child(SharedString::from("Active providers")),
             )
-            .child(div().flex().flex_col().gap(px(8.0)).children(other_rows))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .children(other_rows)
+                    .when(has_custom, |el| el.child(custom_agent_section)),
+            )
             .into_any_element();
         let body: AnyElement = div()
             .flex()
@@ -3781,18 +4172,17 @@ impl Render for ProvidersPage {
                     ),
                 )
             })
-            .when(has_connected, |el| el.child(connected_group))
-            .when(!has_connected && has_other, |el| {
+            .when(has_active, |el| el.child(active_group))
+            .when(!has_active && has_other, |el| {
                 el.child(
                     div()
                         .py(px(8.0))
                         .text_size(px(12.5))
                         .text_color(theme.text_muted)
-                        .child(SharedString::from("No connected providers")),
+                        .child(SharedString::from("No active providers")),
                 )
             })
             .when(has_other, |el| el.child(other_group))
-            .child(custom_agent_section)
             .when(no_results, |el| {
                 el.child(
                     div()
@@ -3839,7 +4229,7 @@ impl Render for ProvidersPage {
                         .text_size(px(14.5))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme.text)
-                        .child(SharedString::from("Connected")),
+                        .child(SharedString::from("Other providers")),
                 )
                 .child(body)
                 .when_some(dialog, |el, dialog| el.child(dialog))
@@ -3870,7 +4260,7 @@ impl Render for ProvidersPage {
                             .text_size(px(16.0))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(theme.text)
-                            .child(SharedString::from("Connected")),
+                            .child(SharedString::from("Active providers")),
                     )
                     .child(div().flex_1())
                     .child(toolbar),
@@ -4039,37 +4429,20 @@ mod tests {
             );
             assert!(PROVIDERS.iter().any(|(provider, _, _)| *provider == agent));
         }
+        assert!(
+            !PROVIDERS
+                .iter()
+                .any(|(provider, _, _)| *provider == HarnessId::Perch)
+        );
+        assert!(!requires_login(HarnessId::Perch));
         assert!(!requires_login(HarnessId::Mock));
     }
 
     #[test]
-    fn provider_with_saved_account_is_grouped_as_connected() {
-        let account = AgentAccount {
-            id: "codex-1".into(),
-            harness: HarnessId::Codex,
-            email: Some("user@example.com".into()),
-            plan_label: None,
-            active: true,
-            usage_windows: vec![],
-            display_name: None,
-            organization: None,
-            auth_kind: None,
-            switchable: true,
-            saved_at: None,
-        };
-        let connected = AgentAccountsSnapshot {
-            accounts: vec![account],
-            warnings: vec![],
-            statuses: vec![],
-        };
-        let disconnected = AgentAccountsSnapshot {
-            accounts: vec![],
-            warnings: vec![],
-            statuses: vec![],
-        };
-
-        assert!(provider_is_connected(&connected, HarnessId::Codex));
-        assert!(!provider_is_connected(&disconnected, HarnessId::Codex));
+    fn perch_has_no_fabricated_account_flow() {
+        assert!(!supports_in_app_login(HarnessId::Perch));
+        assert_eq!(cli_login_command(HarnessId::Perch), None);
+        assert!(blurb(HarnessId::Perch).contains("Custom ACP"));
     }
 
     #[test]
@@ -4459,6 +4832,20 @@ mod tests {
         );
         let (summary, warning) = identity_summary(&snapshot, HarnessId::Pi, &[]);
         assert_eq!(summary.as_ref(), "Pi exposes only the provider");
+        assert!(!warning);
+    }
+
+    #[test]
+    fn perch_account_status_explains_the_missing_integration() {
+        let snapshot = status_snapshot(
+            HarnessId::Perch,
+            AgentIdentityStatus::NotExposed {
+                message: "Komet does not manage Perch accounts or provide a Perch sign-in flow"
+                    .into(),
+            },
+        );
+        let (summary, warning) = identity_summary(&snapshot, HarnessId::Perch, &[]);
+        assert!(summary.contains("does not manage Perch accounts"));
         assert!(!warning);
     }
 

@@ -304,12 +304,12 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        // Activity, not position (t3code Sidebar): status is a small colored
+        // Activity, not position: status is a small colored
         // word + glyph in the row's top-right corner — Working animates the
         // composer-strip spinner, Done wears a check; Idle rows show the
         // relative time instead. Hovering the ROW swaps the corner for the
         // ARCHIVE button (UNARCHIVE on rows in the sidebar's archived
-        // accordion), t3code's settle-on-hover.
+        // accordion), settle-on-hover.
         let corner_hovered = self.chat_status_hover.as_deref() == Some(id.as_str());
         let status_color = spaces::status_dot_color(status, theme);
         let status_label: Option<&'static str> = match status {
@@ -529,7 +529,7 @@ impl Shell {
                     })
                     .child(div().text_color(subline).child(corner)),
             )
-            // Line 2: the session title, flush left (t3code card line 2).
+            // Line 2: the session title, flush left.
             .child(
                 div()
                     .w_full()
@@ -892,7 +892,7 @@ impl Shell {
         };
         let threads_section = self.render_threads_section(theme, window, cx);
 
-        // t3code's archived accordion, below the active list.
+        // The archived accordion, below the active list.
         let archived_section = self.render_archived_section(theme, cx);
 
         // In Development mode (or before the engine attaches at startup, when

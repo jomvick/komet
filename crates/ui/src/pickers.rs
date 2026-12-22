@@ -23,7 +23,7 @@ use komet_engine::registry::HarnessDescriptor;
 use komet_proto::{ChatConfig, HarnessId, Model, ReasoningLevel, RepoRef, SandboxLevel, Space};
 use komet_rpc::methods;
 
-/// Display cap for the ref list (t3code shows pages of 100 with a status
+/// Display cap for the ref list (paged UIs show 100 per page with a status
 /// footer; a flat cap + "Showing X of Y refs" reads the same without
 /// pagination plumbing).
 const MAX_REF_ROWS: usize = 300;
@@ -72,11 +72,11 @@ pub struct DraftConfig {
     /// The picked ref (base branch in NewWorktree mode; a worktree's branch
     /// when reusing one). `None` = the repo's current branch.
     pub branch: Option<String>,
-    /// Where the new session runs (the t3code env-mode).
+    /// Where the new session runs.
     pub checkout: CheckoutKind,
 }
 
-/// Where a new session runs (t3code's env-mode: `local | worktree`). "Current
+/// Where a new session runs (`local | worktree`). "Current
 /// worktree" is NOT a third mode — it's `Local` when the picked ref is already
 /// materialized as a worktree (the session reuses that checkout's path).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -315,8 +315,8 @@ fn model_has_traits(model: &Model) -> bool {
     !model.reasoning_levels.is_empty() || !model.options.is_empty()
 }
 
-/// Which pane the harness/model picker's icon rail is showing (t3code
-/// ModelPickerContent `selectedInstanceId | "favorites"`). `Harness` means
+/// Which pane the harness/model picker's icon rail is showing.
+/// `Harness` means
 /// "the effective harness's list" — the rail has no browse-without-commit
 /// state; clicking a brand icon picks that harness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -328,7 +328,7 @@ enum ModelRail {
 
 /// One row of the model list: the model plus the harness it belongs to —
 /// search results and the favorites view mix harnesses, and every row's
-/// subline names its harness (t3code ModelListRow `showProvider`).
+/// subline names its harness.
 #[derive(Debug, Clone)]
 struct ModelRowData {
     harness: HarnessId,
@@ -798,7 +798,7 @@ impl Pickers {
     pub fn resolved(&self, cx: &App) -> ResolvedRunConfig {
         ResolvedRunConfig {
             harness: self.effective_harness(cx),
-            // Paseo parity: only send a model id the harness catalog
+            // Only send a model id the harness catalog
             // actually offers. While the catalog isn't loaded (offline /
             // slow discovery like Cline's 300+ model fetch), send None so
             // the harness runs its agent default instead of a stale id
@@ -1244,8 +1244,7 @@ impl Pickers {
             return;
         }
         if row.worktree_path.is_some() {
-            // Reuse the ref's existing worktree ("Current worktree") — the
-            // t3code `reuseExistingWorktree` path.
+            // Reuse the ref's existing worktree ("Current worktree").
             self.config.branch = Some(row.name.clone());
             self.config.checkout = CheckoutKind::Local;
         } else if self.config.checkout == CheckoutKind::NewWorktree || row.current {
@@ -1253,7 +1252,7 @@ impl Pickers {
             self.config.branch = Some(row.name.clone());
         } else {
             // Local mode + a plain non-current ref: CHECK OUT the space
-            // folder (full t3code `switchRef` — picking `main` means "put my
+            // folder (picking `main` means "put my
             // local checkout on main", it must never flip the mode).
             self.switch_draft_ref(row, cx);
             return;
@@ -1647,7 +1646,7 @@ impl Pickers {
     /// opencode then searching surfaced Cline's 300+ catalog); with no harness
     /// resolved it spans every ready one. Otherwise the rail selection decides
     /// — favorites across harnesses, or the effective harness's list with its
-    /// starred rows floated to the top (t3 `groupFavorites`).
+    /// starred rows floated to the top.
     fn visible_model_rows(&self, cx: &App) -> Vec<ModelRowData> {
         let effective = self.viewed_harness(cx);
         let mut descriptors = self.rail_descriptors(cx);
@@ -1808,7 +1807,7 @@ impl Pickers {
             .collect()
     }
 
-    // ---- checkout resolution (the t3code env-mode semantics) ----
+    // ---- checkout resolution ----
 
     /// Index of the highlighted-by-default row in the (filtered) ref list:
     /// the session's branch on an existing chat, the draft pick on a new one,
@@ -1868,8 +1867,7 @@ impl Pickers {
         }
     }
 
-    /// Label of the checkout-kind trigger (t3code `resolveEnvModeLabel` /
-    /// `resolveCurrentWorkspaceLabel`).
+    /// Label of the checkout-kind trigger.
     fn checkout_label(&self) -> &'static str {
         match self.config.checkout {
             CheckoutKind::NewWorktree => "New worktree",
@@ -1884,7 +1882,7 @@ impl Pickers {
     }
 
     /// Label of the ref trigger: `From <ref>` only when a NEW worktree will be
-    /// created off it (t3code `getBranchTriggerLabel`); the bare name otherwise.
+    /// created off it; the bare name otherwise.
     fn ref_label(&self) -> SharedString {
         match (self.config.checkout, self.effective_ref_name()) {
             (_, None) => SharedString::from("Select ref"),
@@ -2718,7 +2716,7 @@ impl Pickers {
             })
     }
 
-    /// A footer-row trigger (t3code ghost `Button size="xs"`): leading icon,
+    /// A footer-row trigger: leading icon,
     /// truncating label, trailing chevron — smaller and quieter than the
     /// in-pill chips.
     fn footer_chip(
@@ -2775,8 +2773,7 @@ impl Pickers {
             )
     }
 
-    /// A read-only footer label (locked sessions — t3code's
-    /// `resolveLockedWorkspaceLabel` span).
+    /// A read-only footer label (locked sessions).
     fn footer_label(icon_path: &'static str, label: SharedString, theme: &Theme) -> gpui::Div {
         div()
             .h(px(20.0))
@@ -3437,7 +3434,7 @@ impl Pickers {
             .into_any_element()
     }
 
-    /// The ref picker (t3code BranchToolbarBranchSelector): search on top,
+    /// The ref picker: search on top,
     /// rows with right-aligned muted `current`/`worktree` tags, and a
     /// "Showing X of Y refs" footer when the list is capped.
     fn render_branch_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -3495,8 +3492,7 @@ impl Pickers {
                             |(ix, row)| {
                                 let label: SharedString = row.name.clone().into();
                                 let is_selected = selected.as_deref() == Some(row.name.as_str());
-                                // Right-aligned muted tag (t3code `text-[10px]
-                                // text-muted-foreground/45`): current beats worktree.
+                                // Right-aligned muted tag (10px, 45% muted): current beats worktree.
                                 let tag: Option<&'static str> = if row.current {
                                     Some("current")
                                 } else if row.worktree_path.is_some() {
@@ -3577,7 +3573,7 @@ impl Pickers {
         popover.into_any_element()
     }
 
-    /// The checkout-kind dropdown (t3code BranchToolbarEnvModeSelector): two
+    /// The checkout-kind dropdown: two
     /// rows — "Current checkout"/"Current worktree" (local) and "New worktree".
     fn render_checkout_popover(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::of(cx).clone();
@@ -3644,10 +3640,10 @@ impl Pickers {
     /// a vertical harness rail of square brand-icon tabs on the left, the
     /// viewed harness's models on the right. On an existing chat the other
     /// tabs stay visible but disabled — the lock reads as a rule.
-    /// The harness/model picker (t3code ModelPickerContent): an icons-only
+    /// The harness/model picker: an icons-only
     /// harness rail on the left (favorites star on top), a search box over
     /// the model list on the right. Rows are two lines — model name over the
-    /// harness icon + name (t3 `showProvider`, replacing the description) —
+    /// harness icon + name (replacing the description) —
     /// with a ⌘N jump chip and a star toggle trailing. Searching stays scoped
     /// to the viewed harness (the rail stays up and re-scopes on a click).
     fn render_harness_model_popover(
@@ -4357,8 +4353,7 @@ fn reasoning_slider_position(index: usize, count: usize) -> f32 {
 }
 
 /// The "Default" marker beside a section's default choice: a ghost badge —
-/// bare muted text, no border or fill (user request; t3code draws an outline
-/// pill here).
+/// bare muted text, no border or fill (user request).
 fn default_badge(theme: &Theme) -> gpui::Div {
     div()
         .flex_none()
@@ -4386,10 +4381,9 @@ fn rail_indicator(tint: gpui::Hsla) -> gpui::Div {
         .bg(tint)
 }
 
-/// The picker's selection purple — the app's violet identity (the "nice
-/// purple" family inline code wears), NOT the indigo `accent`: the indigo
-/// bar read blue against the glass (user request). violet-400 on dark,
-/// violet-600 on light (AA against white).
+/// The picker's selection purple is separate from the indigo file-reference
+/// tint. It replaces a selected rail bar that read too blue against the glass.
+/// violet-400 on dark, violet-600 on light (AA against white).
 fn picker_purple(theme: &Theme) -> gpui::Hsla {
     match theme.appearance {
         crate::theme::Appearance::Dark => crate::theme::oklch(0.702, 0.183, 293.541),
@@ -4661,6 +4655,7 @@ pub(crate) fn harness_brand_icon(harness: HarnessId) -> (&'static str, Option<gp
         // Cline's official brand mark (same LobeHub set), monochrome.
         HarnessId::Cline => (crate::icons::CLINE_MARK, None),
         HarnessId::Qoder => (crate::icons::QODER_MARK, None),
+        HarnessId::Perch => (crate::icons::PLUG, None),
         HarnessId::CustomAcp => (crate::icons::PLUG, None),
     }
 }
@@ -4736,8 +4731,8 @@ fn attach_overlay(
 
 /// [`attach_overlay`] opening DOWNWARD — the canvas target selectors sit
 /// mid-screen, so their menus drop below the chips.
-/// [`attach_overlay`] with the menu RIGHT-ALIGNED to the trigger (t3code
-/// `align="end"` — right-edge triggers like the ref picker open leftward).
+/// [`attach_overlay`] with the menu RIGHT-ALIGNED to the trigger —
+/// right-edge triggers like the ref picker open leftward.
 fn attach_overlay_end(
     chip: gpui::Stateful<gpui::Div>,
     overlay: &mut Option<(PickerKind, AnyElement)>,

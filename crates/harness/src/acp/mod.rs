@@ -1175,6 +1175,16 @@ fn no_models() -> Vec<Model> {
     Vec::new()
 }
 
+fn custom_acp_default_models() -> Vec<Model> {
+    vec![Model {
+        id: "default".into(),
+        label: "Default".into(),
+        description: Some("Runs the model configured in this ACP agent".into()),
+        reasoning_levels: Vec::new(),
+        options: Vec::new(),
+    }]
+}
+
 fn custom_acp_agents_path() -> PathBuf {
     let data_dir = std::env::var_os("KOMET_DATA_DIR")
         .map(PathBuf::from)
@@ -1742,6 +1752,12 @@ impl AcpHarness {
                 )
                 .await?;
             let mut models = models_from_session(&session, &(self.spec.models)());
+            if models.is_empty()
+                && self.spec.id == HarnessId::CustomAcp
+                && self.custom_agents_path.is_none()
+            {
+                models = custom_acp_default_models();
+            }
             // Sync with the real CLI: the wire list omits the CLI's own
             // model ids (`cline-free/*`) and defaults to its own choice,
             // so the picker would never show the CLI's actual setup — and
@@ -2289,7 +2305,7 @@ impl Harness for AcpHarness {
     fn installed(&self) -> bool {
         if let Some(path) = &self.custom_agents_path {
             return read_custom_acp_agents(path)
-                .map(|agents| agents.iter().any(|agent| agent.enabled))
+                .map(|agents| !agents.is_empty())
                 .unwrap_or(false);
         }
         if self.executable.is_some() {
@@ -2380,6 +2396,9 @@ impl Harness for AcpHarness {
     }
 
     async fn refresh_models(&self) -> Result<Vec<Model>, HarnessError> {
+        if self.custom_agents_path.is_some() {
+            return self.models().await;
+        }
         let _probe = self.models_probe.lock().await;
         self.resolve_launch()?;
         let models = self.discover_models().await?;
@@ -3288,7 +3307,7 @@ fn cline_model_set(
     // advertise (e.g. `Muse Spark 1.3 Contributor`). Sending it verbatim via
     // set_config_option is accepted but kills the later session/prompt with
     // "model not found", while the CLI itself works. Skip the set so the
-    // agent default (the CLI's own model) runs — Paseo parity: never send
+    // agent default (the CLI's own model) runs: never send
     // an unadvertised id.
     if cli_models.iter().any(|id| id == model) {
         return Ok(None);
@@ -4318,8 +4337,7 @@ async fn run_session(session: Session) {
         }
         // ACP has had two model-selection surfaces. Newer config-option agents
         // use category=model below; Grok Build currently advertises only the
-        // first-class `models` state and requires `session/set_model`. Paseo
-        // follows the same split. Unlike the best-effort auxiliary options,
+        // first-class `models` state and requires `session/set_model`. Unlike the best-effort auxiliary options,
         // an explicit model switch is strict: prompting with a different
         // model than the picker shows is worse than surfacing the RPC error.
         if let Some(model) = first_class_model_change(&session_response, request.model.as_deref())?
@@ -4350,7 +4368,7 @@ async fn run_session(session: Session) {
         // wire id and previously killed session/prompt with
         // "model not found". An explicit request model wins; the CLI
         // config is the fallback so the bottom bar's "Cline default" is
-        // what actually runs when nothing is selected — Paseo parity.
+        // what actually runs when nothing is selected.
         // The static "Cline default" entry (`id: "default"`) is not a real
         // model id — treat it as no explicit selection.
         let requested_model = if harness == HarnessId::Cline {
@@ -5845,7 +5863,7 @@ mod tests {
     fn qoder_disables_quiet_diagnostics_and_other_agents_use_tolerant_window() {
         // Qoder runs tool loops without emitting `session/update`, so a
         // silence window closed its turns minutes before the CLI finished
-        // (2026-10-30). Every other ACP agent keeps the dropped-reply
+        // (2026-10-30). The other ACP agent specs keep the dropped-reply
         // backstop.
         assert_eq!(qoder_spec().quiet_settle, None);
         for spec in [

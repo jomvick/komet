@@ -237,7 +237,7 @@ impl ClaudeHarness {
             .sandbox_options
             .as_ref()
             .and_then(|o| o.claude.as_ref())
-            // Paseo `enabled: false` turns the whole Claude sandbox OFF — the
+            // `enabled: false` turns the whole Claude sandbox OFF — the
             // table translation below is skipped entirely (no permission
             // table, no settings.sandbox). Restriction fields become no-ops.
             .filter(|c| c.enabled != Some(false));

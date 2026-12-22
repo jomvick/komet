@@ -6,13 +6,16 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
-pub use komet_proto::CustomAcpAgent;
+pub use komet_proto::{CustomAcpAccount, CustomAcpAgent, CustomAcpCommand};
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
 const FILE_NAME: &str = "custom-acp-agents.json";
 const MAX_AGENTS: usize = 32;
 const MAX_ARGS: usize = 64;
 const MAX_ENV: usize = 32;
+const ACCOUNT_LIST_TIMEOUT: Duration = Duration::from_secs(10);
+const ACCOUNT_LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -59,6 +62,52 @@ impl CustomAcpStore {
 
     pub fn list(&self) -> Vec<CustomAcpAgent> {
         self.lock().clone()
+    }
+
+    pub async fn list_accounts(&self, id: &str) -> Result<Vec<CustomAcpAccount>, String> {
+        let agent = self
+            .list()
+            .into_iter()
+            .find(|agent| agent.id == id)
+            .ok_or_else(|| format!("custom ACP agent {id:?} was not found"))?;
+        let command = agent
+            .account_list_command
+            .as_ref()
+            .ok_or_else(|| "no account-list command is configured for this agent".to_owned())?;
+        let output = run_account_command(command, ACCOUNT_LIST_TIMEOUT).await?;
+        if !output.status.success() {
+            return Err(command_failure("account-list", &output));
+        }
+        let accounts: Vec<CustomAcpAccount> = serde_json::from_slice(&output.stdout)
+            .map_err(|error| format!("account-list command returned invalid JSON: {error}"))?;
+        let mut ids = std::collections::HashSet::new();
+        if accounts.iter().any(|account| {
+            account.id.trim().is_empty()
+                || account.name.trim().is_empty()
+                || !ids.insert(account.id.as_str())
+        }) {
+            return Err(
+                "account-list JSON must contain unique, non-empty id and name fields".into(),
+            );
+        }
+        Ok(accounts)
+    }
+
+    pub async fn add_account(&self, id: &str) -> Result<Vec<CustomAcpAccount>, String> {
+        let agent = self
+            .list()
+            .into_iter()
+            .find(|agent| agent.id == id)
+            .ok_or_else(|| format!("custom ACP agent {id:?} was not found"))?;
+        let command = agent
+            .account_login_command
+            .as_ref()
+            .ok_or_else(|| "no account-login command is configured for this agent".to_owned())?;
+        let output = run_account_command(command, ACCOUNT_LOGIN_TIMEOUT).await?;
+        if !output.status.success() {
+            return Err(command_failure("account-login", &output));
+        }
+        self.list_accounts(id).await
     }
 
     pub fn save(&self, agent: CustomAcpAgent) -> Result<Vec<CustomAcpAgent>, String> {
@@ -139,7 +188,59 @@ fn validate(agent: &CustomAcpAgent) -> Result<(), String> {
             "environment variable names must be valid and at most {MAX_ENV} entries"
         ));
     }
+    for (label, command) in [
+        ("account-list", agent.account_list_command.as_ref()),
+        ("account-login", agent.account_login_command.as_ref()),
+    ] {
+        if let Some(command) = command {
+            if command.command.trim().is_empty()
+                || command.command.len() > 4096
+                || command.command.contains('\0')
+            {
+                return Err(format!("{label} command must be a non-empty executable"));
+            }
+            if command.args.len() > MAX_ARGS
+                || command
+                    .args
+                    .iter()
+                    .any(|arg| arg.len() > 4096 || arg.contains('\0'))
+            {
+                return Err(format!(
+                    "{label} arguments must be at most {MAX_ARGS} entries, each at most 4096 characters"
+                ));
+            }
+        }
+    }
     Ok(())
+}
+
+async fn run_account_command(
+    command: &CustomAcpCommand,
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    let mut process = tokio::process::Command::new(&command.command);
+    process
+        .args(&command.args)
+        .kill_on_drop(true)
+        .env("NO_COLOR", "1");
+    tokio::time::timeout(timeout, process.output())
+        .await
+        .map_err(|_| {
+            format!(
+                "{} timed out after {} seconds",
+                command.command,
+                timeout.as_secs()
+            )
+        })?
+        .map_err(|error| format!("could not run {}: {error}", command.command))
+}
+
+fn command_failure(action: &str, output: &std::process::Output) -> String {
+    let code = output.status.code().map_or_else(
+        || "terminated by signal".to_owned(),
+        |code| format!("exit code {code}"),
+    );
+    format!("{action} command failed ({code}); rerun it locally to inspect its output")
 }
 
 fn valid_env_name(name: &str) -> bool {
@@ -161,6 +262,8 @@ mod tests {
             command: "/usr/bin/true".into(),
             args: vec![],
             env_names: vec!["OPENAI_API_KEY".into()],
+            account_list_command: None,
+            account_login_command: None,
             enabled: true,
         }
     }
@@ -175,7 +278,54 @@ mod tests {
         let mut bad_env = agent("bad-env");
         bad_env.env_names = vec!["NOT A NAME".into()];
         assert!(store.save(bad_env).is_err());
+        let mut bad_account_command = agent("bad-account-command");
+        bad_account_command.account_list_command = Some(CustomAcpCommand {
+            command: String::new(),
+            args: vec![],
+        });
+        assert!(store.save(bad_account_command).is_err());
         store.remove("my-agent").unwrap();
         assert!(store.list().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn account_list_command_reads_local_accounts() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("list-accounts");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '%s\\n' '[{\"id\":\"one\",\"name\":\"user@example.com\",\"active\":true}]'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let login_marker = dir.path().join("login-ran");
+        let login = dir.path().join("login");
+        std::fs::write(
+            &login,
+            format!("#!/bin/sh\nprintf done > '{}'\n", login_marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&login, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store = CustomAcpStore::load(dir.path());
+        let mut configured = agent("custom");
+        configured.account_list_command = Some(CustomAcpCommand {
+            command: script.to_string_lossy().into_owned(),
+            args: vec![],
+        });
+        configured.account_login_command = Some(CustomAcpCommand {
+            command: login.to_string_lossy().into_owned(),
+            args: vec![],
+        });
+        store.save(configured).unwrap();
+
+        let accounts = store.add_account("custom").await.unwrap();
+
+        assert!(login_marker.is_file());
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].name, "user@example.com");
+        assert!(accounts[0].active);
     }
 }

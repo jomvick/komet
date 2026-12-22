@@ -421,7 +421,7 @@ impl Shell {
             .flex_col()
             .items_center()
             .justify_center()
-            .pb(px(96.0))
+            .pb(px(144.0))
             .child(motion::fade_in(
                 "new-chat-canvas",
                 div()
@@ -1163,7 +1163,7 @@ impl Shell {
         }
     }
 
-    /// Right pane — the surface host (t3code RightPanelTabs): hidden by
+    /// Right pane — the surface host: hidden by
     /// default, drag-resizable. Content is the ACTIVE surface — the Diff
     /// page (its options row + the lazy [`Changes`] viewer), an embedded
     /// terminal, or the "Open a surface" picker when no tabs exist.
@@ -1319,7 +1319,7 @@ impl Shell {
             self.right_tween,
             target,
             div()
-                .h_full()
+                .size_full()
                 .relative()
                 .child(panel)
                 .children(handle)
@@ -1478,7 +1478,7 @@ impl Shell {
     }
 
     /// The titlebar strip over the right pane: one chip per surface tab
-    /// (icon · title · ✕) plus the `+` menu — the t3code RightPanelTabs bar,
+    /// (icon · title · ✕) plus the `+` menu — the right-panel tab bar,
     /// living in the top row; the diff options moved into the pane below.
     pub(crate) fn render_right_tab_strip(&mut self, cx: &mut Context<Self>) -> AnyElement {
         /// Fixed chip slot — the terminal drawer's drag mechanics (drop-index
@@ -1884,8 +1884,7 @@ impl Shell {
         }
     }
 
-    /// Toggle the changes-panel takeover (the header's expand button, t3code
-    /// parity): the panel grows to fill everything right of the sidebar,
+    /// Toggle the changes-panel takeover (the header's expand button): the panel grows to fill everything right of the sidebar,
     /// hiding the conversation column; toggling back restores the saved
     /// width. Rides the same width tween as open/close so the jump glides.
     pub(super) fn toggle_right_pane_expand(&mut self, cx: &mut Context<Self>) {

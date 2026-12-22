@@ -27,7 +27,7 @@ pub fn build_claude_settings_maps(
         deny.push(Value::String(format!("Edit({path})")));
     }
 
-    // Paseo `denyRead` — refuse reads (e.g. ~/.ssh, ~/.aws). Maps to
+    // Refuse reads (e.g. ~/.ssh, ~/.aws). Maps to
     // Claude's `Read(path)` permission rule, distinct from Edit.
     for path in &c.filesystem.deny_read {
         deny.push(Value::String(format!("Read({path})")));

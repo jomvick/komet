@@ -53,7 +53,7 @@ export default function Hero() {
         <AgentRow />
       </div>
 
-      {/* App screenshot framed like paseo.sh */}
+      {/* App screenshot, browser-chrome framed */}
       <div className="relative mx-auto mt-10 max-w-5xl overflow-hidden rounded-2xl border border-border">
         <img
           src="/dmg-background.png"

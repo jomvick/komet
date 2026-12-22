@@ -50,6 +50,8 @@ pub mod methods {
     pub const SAVE_CUSTOM_ACP_AGENT: &str = "SaveCustomAcpAgent";
     pub const REMOVE_CUSTOM_ACP_AGENT: &str = "RemoveCustomAcpAgent";
     pub const CHECK_CUSTOM_ACP_AGENT: &str = "CheckCustomAcpAgent";
+    pub const LIST_CUSTOM_ACP_ACCOUNTS: &str = "ListCustomAcpAccounts";
+    pub const ADD_CUSTOM_ACP_ACCOUNT: &str = "AddCustomAcpAccount";
     /// Agent-native extension inventory (skills / MCP servers / plugins found
     /// in each agent's own config files, read-only) merged with the komet
     /// overlay's effective enabled state per agent. No params; IPC-only.

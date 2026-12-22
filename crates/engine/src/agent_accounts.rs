@@ -1477,6 +1477,7 @@ impl AgentAccounts {
         mode: UsageMode,
         only: &[HarnessId],
     ) -> Result<AgentAccountsSnapshot, EngineError> {
+        let defer_slow_discovery = !only.is_empty() && !mode.probes();
         // No cache eviction here: whether an entry may be served is decided by
         // `usage_for` from `mode` alone (`Fresh` ignores the cache outright).
         // The old eviction pass tested the same `elapsed() < USAGE_TTL`
@@ -1487,52 +1488,94 @@ impl AgentAccounts {
         let mut active_keys: HashMap<HarnessId, String> = HashMap::new();
         let mut unreadable: HashMap<HarnessId, Detected> = HashMap::new();
 
-        let (claude, claude_warning) = self.detect_claude().await;
-        if let Some(message) = claude_warning {
-            warnings.push(AgentAccountWarning {
-                harness: HarnessId::ClaudeCode,
-                message,
-            });
-        }
-        if let Some(detected) = claude {
-            active_keys.insert(HarnessId::ClaudeCode, detected.account_key.clone());
-            if detected.credentials.is_some() {
-                self.snapshot_detected(HarnessId::ClaudeCode, &detected)?;
+        if defer_slow_discovery {
+            if let Some(slot) = self
+                .read_slots(HarnessId::ClaudeCode)
+                .into_iter()
+                .max_by_key(|s| s.saved_at)
+            {
+                active_keys.insert(HarnessId::ClaudeCode, slot.account_key);
             } else {
-                unreadable.insert(HarnessId::ClaudeCode, detected);
+                let (claude, claude_warning) = self.detect_claude().await;
+                if let Some(message) = claude_warning {
+                    warnings.push(AgentAccountWarning {
+                        harness: HarnessId::ClaudeCode,
+                        message,
+                    });
+                }
+                if let Some(detected) = claude {
+                    active_keys.insert(HarnessId::ClaudeCode, detected.account_key.clone());
+                    if detected.credentials.is_some() {
+                        self.snapshot_detected(HarnessId::ClaudeCode, &detected)?;
+                    } else {
+                        unreadable.insert(HarnessId::ClaudeCode, detected);
+                    }
+                }
+            }
+        } else {
+            let (claude, claude_warning) = self.detect_claude().await;
+            if let Some(message) = claude_warning {
+                warnings.push(AgentAccountWarning {
+                    harness: HarnessId::ClaudeCode,
+                    message,
+                });
+            }
+            if let Some(detected) = claude {
+                active_keys.insert(HarnessId::ClaudeCode, detected.account_key.clone());
+                if detected.credentials.is_some() {
+                    self.snapshot_detected(HarnessId::ClaudeCode, &detected)?;
+                } else {
+                    unreadable.insert(HarnessId::ClaudeCode, detected);
+                }
             }
         }
         if let Some(detected) = self.detect_codex() {
             active_keys.insert(HarnessId::Codex, detected.account_key.clone());
             self.snapshot_detected(HarnessId::Codex, &detected)?;
         }
-        if let Some(detected) = self.detect_antigravity().await {
-            active_keys.insert(HarnessId::Antigravity, detected.account_key.clone());
-            self.snapshot_detected(HarnessId::Antigravity, &detected)?;
-        }
-        match self.detect_cursor() {
-            Ok(Some(detected)) => {
-                active_keys.insert(HarnessId::Cursor, detected.account_key.clone());
-                self.snapshot_detected(HarnessId::Cursor, &detected)?;
+        if defer_slow_discovery {
+            for harness in [
+                HarnessId::Antigravity,
+                HarnessId::Cursor,
+                HarnessId::Opencode,
+            ] {
+                if let Some(slot) = self
+                    .read_slots(harness)
+                    .into_iter()
+                    .max_by_key(|s| s.saved_at)
+                {
+                    active_keys.insert(harness, slot.account_key);
+                }
             }
-            Ok(None) => {}
-            Err(message) => warnings.push(AgentAccountWarning {
-                harness: HarnessId::Cursor,
-                message,
-            }),
-        }
-        // CLI-owned accounts with no Komet sign-in: mirror whatever the CLI
-        // itself is logged into so the card is never blank.
-        match self.detect_opencode() {
-            Ok(Some(detected)) => {
-                active_keys.insert(HarnessId::Opencode, detected.account_key.clone());
-                self.snapshot_detected(HarnessId::Opencode, &detected)?;
+        } else {
+            if let Some(detected) = self.detect_antigravity(true).await {
+                active_keys.insert(HarnessId::Antigravity, detected.account_key.clone());
+                self.snapshot_detected(HarnessId::Antigravity, &detected)?;
             }
-            Ok(None) => {}
-            Err(message) => warnings.push(AgentAccountWarning {
-                harness: HarnessId::Opencode,
-                message,
-            }),
+            match self.detect_cursor() {
+                Ok(Some(detected)) => {
+                    active_keys.insert(HarnessId::Cursor, detected.account_key.clone());
+                    self.snapshot_detected(HarnessId::Cursor, &detected)?;
+                }
+                Ok(None) => {}
+                Err(message) => warnings.push(AgentAccountWarning {
+                    harness: HarnessId::Cursor,
+                    message,
+                }),
+            }
+            // CLI-owned accounts with no Komet sign-in: mirror whatever the CLI
+            // itself is logged into so the card is never blank.
+            match self.detect_opencode() {
+                Ok(Some(detected)) => {
+                    active_keys.insert(HarnessId::Opencode, detected.account_key.clone());
+                    self.snapshot_detected(HarnessId::Opencode, &detected)?;
+                }
+                Ok(None) => {}
+                Err(message) => warnings.push(AgentAccountWarning {
+                    harness: HarnessId::Opencode,
+                    message,
+                }),
+            }
         }
         if let Some(detected) = self.detect_pi() {
             active_keys.insert(HarnessId::Pi, detected.account_key.clone());
@@ -1555,16 +1598,18 @@ impl AgentAccounts {
                 active_keys.insert(harness, key);
             }
         }
-        self.enrich_devin_profile().await;
-        // Land any GitHub login whose dialog died mid-flow before anything reads
-        // the list — the `gh` import below only knows the user's own config, not
-        // the token a finished in-app login left in its throwaway dir.
-        self.adopt_finished_github_logins(mode).await;
-        if let Some(message) = self.sync_copilot_gh_accounts().await {
-            warnings.push(AgentAccountWarning {
-                harness: HarnessId::Copilot,
-                message,
-            });
+        if !defer_slow_discovery {
+            self.enrich_devin_profile().await;
+            // Land any GitHub login whose dialog died mid-flow before anything reads
+            // the list — the `gh` import below only knows the user's own config, not
+            // the token a finished in-app login left in its throwaway dir.
+            self.adopt_finished_github_logins(mode).await;
+            if let Some(message) = self.sync_copilot_gh_accounts().await {
+                warnings.push(AgentAccountWarning {
+                    harness: HarnessId::Copilot,
+                    message,
+                });
+            }
         }
         if let Some(active_id) = self.read_copilot_active_id()
             && let Some(slot) = self
@@ -1578,7 +1623,9 @@ impl AgentAccounts {
         // Usage attribution (issue #53): the live keys are all known now —
         // reconcile each agent's activation timeline. A login performed in a
         // terminal while Komet was closed surfaces here as a gap, not a guess.
-        self.reconcile_account_timelines(&active_keys);
+        if !defer_slow_discovery {
+            self.reconcile_account_timelines(&active_keys);
+        }
 
         // Dedupe: a re-login mints a NEW refresh token, so `account_key`
         // (hash of the refresh token) changes and `snapshot_detected` writes a
@@ -1637,6 +1684,7 @@ impl AgentAccounts {
         // Stable presentation order: provider, then slot creation order (never
         // active-first — switching must not reshuffle the cards).
         let mut accounts: Vec<AgentAccount> = Vec::new();
+        let mut probe_targets: Vec<(usize, HarnessId, Slot)> = Vec::new();
         for harness in [
             HarnessId::ClaudeCode,
             HarnessId::Codex,
@@ -1659,18 +1707,34 @@ impl AgentAccounts {
                 // Quotas describe the live CLI session, not every saved login.
                 // Avoid probing inactive accounts and only attach usage to the
                 // account that is currently selected for this provider.
-                let usage = if active && (only.is_empty() || only.contains(&harness)) {
-                    self.usage_for(harness, slot, true, mode).await
-                } else {
-                    None
-                };
+                let account_idx = accounts.len();
+                if active && (only.is_empty() || only.contains(&harness)) {
+                    if mode.probes() {
+                        probe_targets.push((account_idx, harness, slot.clone()));
+                    } else if let Some(cached) = self.usage_for(harness, slot, true, mode).await {
+                        accounts.push(AgentAccount {
+                            id: slot.id.clone(),
+                            harness,
+                            email: Some(slot.profile.email.clone()),
+                            plan_label: slot.profile.plan.clone(),
+                            active,
+                            usage_windows: cached,
+                            display_name: slot.profile.display_name.clone(),
+                            organization: slot.profile.organization.clone(),
+                            auth_kind: Some(slot.profile.auth_kind),
+                            switchable: supports_switching(harness),
+                            saved_at: Some(slot.saved_at),
+                        });
+                        continue;
+                    }
+                }
                 accounts.push(AgentAccount {
                     id: slot.id.clone(),
                     harness,
                     email: Some(slot.profile.email.clone()),
                     plan_label: slot.profile.plan.clone(),
                     active,
-                    usage_windows: usage.unwrap_or_default(),
+                    usage_windows: Vec::new(),
                     display_name: slot.profile.display_name.clone(),
                     organization: slot.profile.organization.clone(),
                     auth_kind: Some(slot.profile.auth_kind),
@@ -1698,6 +1762,19 @@ impl AgentAccounts {
                 });
             }
         }
+        if !probe_targets.is_empty() {
+            let results = futures::future::join_all(probe_targets.iter().map(
+                |(idx, harness, slot)| async move {
+                    (*idx, self.usage_for(*harness, slot, true, mode).await)
+                },
+            ))
+            .await;
+            for (idx, usage) in results {
+                if let Some(windows) = usage {
+                    accounts[idx].usage_windows = windows;
+                }
+            }
+        }
         let statuses = [
             HarnessId::ClaudeCode,
             HarnessId::Codex,
@@ -1709,6 +1786,7 @@ impl AgentAccounts {
             HarnessId::Opencode,
             HarnessId::Cline,
             HarnessId::Qoder,
+            HarnessId::Perch,
             HarnessId::Copilot,
             HarnessId::Antigravity,
             HarnessId::Muse,
@@ -1766,6 +1844,11 @@ impl AgentAccounts {
                     message: warning.message.clone(),
                     retryable: true,
                 },
+                (None, None) if harness == HarnessId::Perch => {
+                    AgentIdentityStatus::NotExposed {
+                        message: "Komet does not manage Perch accounts or provide a Perch sign-in flow; use Perch's own supported setup if authentication is required".into(),
+                    }
+                }
                 (None, None) => match unreadable_store {
                     Some(message) => AgentIdentityStatus::Error {
                         message,
@@ -3098,58 +3181,81 @@ impl AgentAccounts {
         }
         #[cfg(target_os = "linux")]
         {
-            // `agy` reuses whatever is already in the keyring — if an account is
-            // live, `agy -p …` answers AS that account (a REAL, quota-billed
-            // turn) instead of ever showing a fresh sign-in screen. That's the
-            // "Individual quota reached" failure: every Add Account click was
-            // silently spending the active account's usage, never triggering a
-            // new login. Snapshot the live login first (so it's never lost),
-            // then clear the keyring so this attempt is a genuine new sign-in.
-            // `cancel_login` restores `initial` verbatim if this flow is
-            // cancelled, times out, or errors before a new account completes;
-            // `complete_antigravity_login` tears down via the non-restoring
-            // path on success, leaving the freshly-written new account alone.
-            if let Some(live) = self.detect_antigravity().await {
-                self.snapshot_detected(HarnessId::Antigravity, &live)?;
+            let executable =
+                komet_harness::antigravity::AntigravityHarness::resolve_cli_executable()
+                    .ok_or_else(|| {
+                        EngineError::Other(
+                            "The `agy` CLI was not found on this device — install it first.".into(),
+                        )
+                    })?;
+            // `agy login` is the CLI's sign-in command; print mode (`agy -p`)
+            // instead runs a prompt with the current account and can consume
+            // its quota rather than opening an authorization flow.
+            let live = self.detect_antigravity(true).await;
+            if let Some(live) = &live {
+                self.snapshot_detected(HarnessId::Antigravity, live)?;
             }
-            // Fingerprint the CURRENT secret BEFORE clearing it — this snapshot
-            // is both the completion baseline (the flow is done when the item
-            // changes) and the only copy `cancel_login` can restore. Reading it
-            // after the clear captured `None`, so every cancelled/timed-out
-            // attempt silently left the user signed out of `agy` (and the
-            // Accounts page showed no active Antigravity row until a switch).
             let (initial_value, _) = self.read_antigravity_keyring().await;
             let initial = initial_value.map(|v| v.to_string());
-            if let Err(err) =
-                secretservice::clear_credentials(AGY_KEYRING_SERVICE, AGY_KEYRING_USER).await
-            {
-                tracing::warn!(error = %err, "antigravity keyring clear failed before add-account");
-            }
             let login_id = new_id();
             let pty = portable_pty::native_pty_system();
             let pair = pty
                 .openpty(portable_pty::PtySize {
                     rows: 40,
-                    cols: 120,
+                    cols: 400,
                     pixel_width: 0,
                     pixel_height: 0,
                 })
                 .map_err(|e| EngineError::Other(format!("could not open a pty: {e}")))?;
-            // Headless print mode: with no stored auth, `agy -p` runs its
-            // non-TUI flow — it opens the Google authorize URL and prompts
-            // "Or, paste the authorization code here and press Enter:" on the
-            // PTY (Task 0 discovery: binary strings).
-            let mut cmd = portable_pty::CommandBuilder::new("agy");
-            cmd.arg("-p");
-            cmd.arg("hi");
+            let reader = pair
+                .master
+                .try_clone_reader()
+                .map_err(|e| EngineError::Other(format!("pty reader: {e}")))?;
+            let writer = pair
+                .master
+                .take_writer()
+                .map_err(|e| EngineError::Other(format!("pty writer: {e}")))?;
+            if let Err(err) =
+                secretservice::clear_credentials(AGY_KEYRING_SERVICE, AGY_KEYRING_USER).await
+            {
+                if let Some(raw) = initial.as_deref()
+                    && let Err(restore_err) =
+                        secretservice::write_credentials(AGY_KEYRING_SERVICE, AGY_KEYRING_USER, raw)
+                            .await
+                {
+                    tracing::warn!(error = %restore_err, "failed to restore Antigravity keyring after a failed clear");
+                }
+                if initial.is_some() || live.is_some() {
+                    return Err(EngineError::Other(format!(
+                        "Could not prepare Antigravity sign-in because its existing credentials could not be cleared: {err}"
+                    )));
+                }
+                tracing::warn!(error = %err, "antigravity keyring clear failed before add-account");
+            }
+            let mut cmd = portable_pty::CommandBuilder::new(executable);
+            cmd.arg("login");
+            cmd.arg("--no-browser");
             cmd.env("TERM", "xterm-256color");
             cmd.env("NO_COLOR", "1");
+            if let Some(path) = composed_login_path() {
+                cmd.env("PATH", path);
+            }
             let child = match pair.slave.spawn_command(cmd) {
                 Ok(child) => child,
                 Err(err) => {
                     let not_found = err
                         .downcast_ref::<std::io::Error>()
                         .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+                    if let Some(raw) = initial.as_deref()
+                        && let Err(restore_err) = secretservice::write_credentials(
+                            AGY_KEYRING_SERVICE,
+                            AGY_KEYRING_USER,
+                            raw,
+                        )
+                        .await
+                    {
+                        tracing::warn!(error = %restore_err, "failed to restore Antigravity keyring after the CLI failed to start");
+                    }
                     return Err(EngineError::Other(if not_found {
                         "The `agy` CLI was not found on this device — install it first.".into()
                     } else {
@@ -3159,14 +3265,6 @@ impl AgentAccounts {
             };
             drop(pair.slave); // like terminals.rs: the master keeps the connection alive
             let killer = child.clone_killer();
-            let reader = pair
-                .master
-                .try_clone_reader()
-                .map_err(|e| EngineError::Other(format!("pty reader: {e}")))?;
-            let writer = pair
-                .master
-                .take_writer()
-                .map_err(|e| EngineError::Other(format!("pty writer: {e}")))?;
             let output = Arc::new(Mutex::new(String::new()));
             let exit: Arc<Mutex<Option<Option<i32>>>> = Arc::new(Mutex::new(None));
             // Dedicated blocking thread for the PTY output (terminals.rs pattern).
@@ -4936,7 +5034,7 @@ impl AgentAccounts {
         }
     }
 
-    async fn detect_antigravity(&self) -> Option<Detected> {
+    async fn detect_antigravity(&self, resolve_profile: bool) -> Option<Detected> {
         // Primary: the OS keyring item `agy` maintains (go-keyring schema,
         // service "gemini" / username "antigravity") — where the live token
         // actually lives on this platform.
@@ -4944,7 +5042,9 @@ impl AgentAccounts {
         if let (Some(auth), _) = self.read_antigravity_keyring().await
             && let Some(mut detected) = parse_antigravity_auth(auth.clone())
         {
-            self.enrich_antigravity_profile(&mut detected, &auth).await;
+            if resolve_profile {
+                self.enrich_antigravity_profile(&mut detected, &auth).await;
+            }
             return Some(detected);
         }
         // Fallback: file stores (headless servers without a keyring daemon,
@@ -4954,7 +5054,9 @@ impl AgentAccounts {
             if let Some(auth) = read_json(&path)
                 && let Some(mut detected) = parse_antigravity_auth(auth.clone())
             {
-                self.enrich_antigravity_profile(&mut detected, &auth).await;
+                if resolve_profile {
+                    self.enrich_antigravity_profile(&mut detected, &auth).await;
+                }
                 return Some(detected);
             }
         }
@@ -6662,6 +6764,7 @@ fn harness_slug(harness: HarnessId) -> &'static str {
         HarnessId::Copilot => "copilot",
         HarnessId::Cline => "cline",
         HarnessId::Qoder => "qoder",
+        HarnessId::Perch => "perch",
         HarnessId::CustomAcp => "custom-acp",
         HarnessId::Mock => "mock",
     }
@@ -9270,7 +9373,10 @@ mod tests {
         assert!(agy[0].active, "the only agy slot is the live login");
 
         // The wire entity carries no credentials — probe the internals instead.
-        let detected = accounts.detect_antigravity().await.expect("live detection");
+        let detected = accounts
+            .detect_antigravity(true)
+            .await
+            .expect("live detection");
         // The agy blob carries no identity — the slot id derives from the
         // stable refresh token instead.
         assert!(
@@ -9301,7 +9407,10 @@ mod tests {
 
         // Stable identity: a second detection derives the same account key
         // (refresh-token hash), so no duplicate slots on repeated list().
-        let again = accounts.detect_antigravity().await.expect("second detect");
+        let again = accounts
+            .detect_antigravity(true)
+            .await
+            .expect("second detect");
         assert_eq!(again.account_key, detected.account_key);
 
         let _ = std::fs::remove_dir_all(PathBuf::from(&root));

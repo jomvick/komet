@@ -50,7 +50,18 @@ pub(super) fn start_bridge(cx: &mut gpui::Context<Shell>) {
                 Err(_) => continue, // moteur joignable plus tard
             };
             for job in jobs {
+                let show_agent_control = surface.update(cx, |surface, cx| {
+                    if surface.agent_is_visible() {
+                        surface.agent_control_started(cx);
+                        true
+                    } else {
+                        false
+                    }
+                });
                 let result = execute_browser_job(&surface, &job, cx).await;
+                if show_agent_control {
+                    surface.update(cx, |surface, cx| surface.agent_control_finished(cx));
+                }
                 let (ok, value) = match result {
                     Ok(value) => (true, value),
                     Err(error) => (false, serde_json::json!({ "error": error })),

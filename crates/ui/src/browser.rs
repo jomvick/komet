@@ -230,6 +230,10 @@ pub enum BrowserSurfaceEvent {
     OpenSettings,
     AddElement(Box<ElementContext>),
     AddAnnotations(Vec<ElementContext>),
+    HandOffToAgent {
+        url: String,
+        title: String,
+    },
     CloseConfirmed,
     OpenHistoryPanel,
     /// Le preset d'émulation a changé dans la barre device — le shell le
@@ -341,6 +345,8 @@ pub struct BrowserSurface {
     annotation_drafts: Vec<AnnotationDraft>,
     annotation_seq: u64,
     annotation_input: Entity<ComposerInput>,
+    _annotation_subscription: gpui::Subscription,
+    focus_annotation_pending: bool,
     annotation_popup: Option<(ElementContext, Option<u64>)>,
     annotation_list_open: bool,
     close_confirmation_open: bool,
@@ -368,6 +374,9 @@ pub struct BrowserSurface {
     dots_open: bool,
     last_viewport: Cell<(u32, u32)>,
     visible: bool,
+    /// MCP job currently controls this visible browser, plus its fade-out epoch.
+    agent_control_active: bool,
+    agent_control_generation: u64,
     /// resize débouncé : la plus récente taille + scale à envoyer
     pending_resize: Rc<Cell<Option<(u32, u32, f32)>>>,
     resize_gen: Rc<Cell<u64>>,
@@ -449,7 +458,22 @@ impl BrowserSurface {
         });
 
         let console_input = cx.new(|cx| ComposerInput::new("Evaluate JavaScript...", cx));
-        let annotation_input = cx.new(|cx| ComposerInput::new("Describe the issue…", cx));
+        let annotation_input = cx.new(|cx| {
+            let mut input = ComposerInput::new("Describe the issue…", cx);
+            input.enable_escape_cancel();
+            input
+        });
+        let annotation_subscription = cx.subscribe(
+            &annotation_input,
+            |this, _, event: &ComposerInputEvent, cx| match event {
+                ComposerInputEvent::Submitted => this.commit_annotation_draft(cx),
+                ComposerInputEvent::Cancelled => {
+                    this.annotation_popup = None;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
         let (annotation_store, annotation_load_error) = match data_dir.as_deref() {
             Some(data_dir) => match AnnotationDraftStore::load(data_dir) {
                 Ok(store) => (Some(store), None),
@@ -652,6 +676,8 @@ impl BrowserSurface {
             annotation_drafts,
             annotation_seq,
             annotation_input,
+            _annotation_subscription: annotation_subscription,
+            focus_annotation_pending: false,
             annotation_popup: None,
             annotation_list_open: false,
             close_confirmation_open: false,
@@ -671,6 +697,8 @@ impl BrowserSurface {
             dots_open: false,
             last_viewport: Cell::new((0, 0)),
             visible: true,
+            agent_control_active: false,
+            agent_control_generation: 0,
             pending_resize: Rc::new(Cell::new(None)),
             resize_gen: Rc::new(Cell::new(0)),
             resize_fired: Rc::new(Cell::new(0)),
@@ -1265,6 +1293,28 @@ impl BrowserSurface {
         self.visible
     }
 
+    pub(crate) fn agent_control_started(&mut self, cx: &mut Context<Self>) {
+        self.agent_control_generation = self.agent_control_generation.wrapping_add(1);
+        self.agent_control_active = true;
+        cx.notify();
+    }
+
+    pub(crate) fn agent_control_finished(&mut self, cx: &mut Context<Self>) {
+        let generation = self.agent_control_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(500))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.agent_control_generation == generation {
+                    this.agent_control_active = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Génération courante des éléments (identifiant de snapshot).
     pub(crate) fn agent_snapshot_id(&self) -> u64 {
         self.elements_seq
@@ -1445,6 +1495,7 @@ impl BrowserSurface {
         };
         self.annotation_input
             .update(cx, |input, cx| input.set_text(comment, cx));
+        self.focus_annotation_pending = true;
         if editing.is_none() && annotation_capture_is_safe(&context) {
             let token = self.annotation_capture_seq;
             self.annotation_capture_seq = self.annotation_capture_seq.saturating_add(1);
@@ -1509,6 +1560,18 @@ impl BrowserSurface {
         }
         cx.emit(BrowserSurfaceEvent::AddAnnotations(contexts));
         self.flash_status("Selected annotations added to chat", cx);
+        cx.notify();
+    }
+
+    fn hand_off_to_agent(&mut self, cx: &mut Context<Self>) {
+        if !self.has_page() {
+            return;
+        }
+        cx.emit(BrowserSurfaceEvent::HandOffToAgent {
+            url: self.url.clone(),
+            title: self.title.clone(),
+        });
+        self.flash_status("Sent browser page to agent", cx);
         cx.notify();
     }
 
@@ -2256,6 +2319,29 @@ impl BrowserSurface {
             cx.stop_propagation();
             return;
         }
+        // Le champ « Describe the issue… » de la popup d'annotation a le focus :
+        // laisser GPUI gérer la saisie et les raccourcis d'édition sans
+        // intercepter ni relayer vers Chrome.
+        if self.annotation_popup.is_some()
+            && self
+                .annotation_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        {
+            return;
+        }
+        if self.annotation_popup.is_some()
+            && keystroke.key == "escape"
+            && !keystroke.modifiers.control
+            && !keystroke.modifiers.alt
+            && !keystroke.modifiers.platform
+        {
+            self.annotation_popup = None;
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
         // Mode « Add element » : Échap quitte, N (sans modif) affiche les
         // badges numérotés — avant tout forwarding vers Chrome.
         if self.select_mode {
@@ -2381,9 +2467,19 @@ impl BrowserSurface {
     fn on_page_key_up(
         &mut self,
         event: &gpui::KeyUpEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if (self.find_open && self.find_input.read(cx).focus_handle(cx).is_focused(window))
+            || (self.annotation_popup.is_some()
+                && self
+                    .annotation_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window))
+        {
+            return;
+        }
         let keystroke = &event.keystroke;
         let modifiers = cdp_modifiers(
             keystroke.modifiers.alt,
@@ -3572,6 +3668,13 @@ impl Render for BrowserSurface {
         }
 
         let theme = crate::theme::Theme::of(cx).clone();
+        if self.focus_annotation_pending {
+            self.focus_annotation_pending = false;
+            if self.annotation_popup.is_some() {
+                let handle = self.annotation_input.read(cx).focus_handle(cx);
+                window.focus(&handle, cx);
+            }
+        }
         let address_focused = {
             let input = self.address.read(cx);
             input.focus_handle(cx).is_focused(window)
@@ -3959,6 +4062,9 @@ impl Render for BrowserSurface {
                 .bg(theme.surface)
                 .shadow_lg()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_move(|_, _, cx| cx.stop_propagation())
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                 .when_some(context.screenshot_path.clone(), |el, path| {
                     el.child(
                         gpui::img(PathBuf::from(path))
@@ -4350,17 +4456,18 @@ impl Render for BrowserSurface {
                     }),
                 )
                 .on_scroll_wheel(move |event: &ScrollWheelEvent, _, cx| {
-                    // Position et deltas en pixels CSS (÷ zoom × fit, et
-                    // rejetés hors du cadre émulé).
+                    // GPUI's ScrollDelta is positive when scrolling up/toward
+                    // start, whereas CDP `Input.dispatchMouseEvent` mouseWheel
+                    // expects positive deltaY for scrolling down.
                     let div = view.div.max(0.05);
                     let (delta_x, delta_y) = match event.delta {
                         ScrollDelta::Pixels(delta) => (
-                            f64::from(delta.x) / div as f64,
-                            f64::from(delta.y) / div as f64,
+                            -f64::from(delta.x) / div as f64,
+                            -f64::from(delta.y) / div as f64,
                         ),
                         ScrollDelta::Lines(delta) => (
-                            f64::from(delta.x) * 40.0 / div as f64,
-                            f64::from(delta.y) * 40.0 / div as f64,
+                            -f64::from(delta.x) * 40.0 / div as f64,
+                            -f64::from(delta.y) * 40.0 / div as f64,
                         ),
                     };
                     let Some((cx_f, cy_f)) = localize_in(&scroll_bounds, &event.position, view)
@@ -4388,7 +4495,18 @@ impl Render for BrowserSurface {
                         .child(hover_badge)
                         .child(find_bar)
                         .child(annotation_popup)
-                        .child(annotation_draft_list);
+                        .child(annotation_draft_list)
+                        .when(self.agent_control_active, |el| {
+                            el.child(
+                                div()
+                                    .id("browser-agent-control-tint")
+                                    .absolute()
+                                    .inset_0()
+                                    .border_2()
+                                    .border_color(theme.accent.opacity(0.42))
+                                    .bg(theme.accent.opacity(0.10)),
+                            )
+                        });
                     if self.emulation.is_some() {
                         div()
                             .absolute()
@@ -4459,10 +4577,9 @@ impl Render for BrowserSurface {
         let entity_find = cx.entity().clone();
         let entity_clear = cx.entity().clone();
         let entity_dots = cx.entity().clone();
-        let entity_fav = cx.entity().clone();
+        let entity_handoff = cx.entity().clone();
         let entity_zoom = cx.entity().clone();
         let entity_emu_preset = cx.entity().clone();
-        let is_favorite = self.is_favorite();
         let zoom_pct = ((self.zoom.clamp(ZOOM_MIN, ZOOM_MAX) * 100.0).round() as u32).to_string();
 
         // Barre d'émulation device : preset + champs L × H + rotation + ✕.
@@ -4638,11 +4755,13 @@ impl Render for BrowserSurface {
             .on_drag_move(cx.listener(Self::on_console_drag))
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .h(px(44.0))
                     .flex_none()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(6.0))
                     .px(px(8.0))
                     .border_b_1()
                     .border_color(theme.border)
@@ -4752,46 +4871,34 @@ impl Render for BrowserSurface {
                                     el.child(self.render_suggestions(&theme, cx))
                                 },
                             )
-                            // Étoile des favoris : pleine si la page est
-                            // favorite, clic = bascule (Ctrl+D équivalent).
+                            // Bouton de passage de main à l'agent : demande à
+                            // l'agent d'inspecter ce qui est affiché.
                             .when(self.has_page(), |el| {
                                 el.child(
                                     div()
-                                        .id("browser-favorite")
-                                        .size(px(20.0))
+                                        .id("browser-agent-handoff")
+                                        .size(px(22.0))
                                         .flex_none()
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .rounded(px(4.0))
+                                        .rounded(px(5.0))
                                         .cursor_pointer()
                                         .hover(|s| s.bg(crate::theme::ink(0.08)))
                                         .tooltip(hint(
-                                            if is_favorite {
-                                                "Remove from favorites"
-                                            } else {
-                                                "Add to favorites"
-                                            },
+                                            "Ask agent to inspect browser",
                                             None,
                                             None,
                                         ))
                                         .on_click(move |_event, _window, cx| {
-                                            entity_fav.update(cx, |this, cx| {
-                                                this.toggle_favorite(cx);
+                                            entity_handoff.update(cx, |this, cx| {
+                                                this.hand_off_to_agent(cx);
                                             });
                                         })
                                         .child(
-                                            crate::icons::icon(if is_favorite {
-                                                icons::STAR_BOLD
-                                            } else {
-                                                icons::STAR
-                                            })
-                                            .size(px(13.0))
-                                            .text_color(if is_favorite {
-                                                theme.warning
-                                            } else {
-                                                theme.text_muted
-                                            }),
+                                            crate::icons::icon(icons::MONITOR)
+                                                .size(px(14.0))
+                                                .text_color(theme.text_muted),
                                         ),
                                 )
                             })
@@ -4832,84 +4939,93 @@ impl Render for BrowserSurface {
                     )
                     .child({
                         let active = self.select_mode;
+                        let entity = cx.entity().clone();
+                        let count = self.annotation_drafts.len();
                         div()
-                            .id("browser-annotate")
                             .h(px(34.0))
                             .flex_none()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
-                            .px(px(12.0))
                             .rounded(px(18.0))
-                            .cursor_pointer()
-                            .bg(if active {
-                                crate::theme::wash(0.14)
-                            } else {
-                                crate::theme::ink(0.045)
-                            })
-                            .text_size(px(11.5))
-                            .text_color(if active { theme.accent } else { theme.text_muted })
-                            .hover(|style| style.bg(crate::theme::wash(0.1)))
-                            .tooltip(hint(
-                                if active { "Cancel annotation" } else { "Annotate" },
-                                None,
-                                None,
-                            ))
-                            .on_click(move |_event, _window, cx| {
-                                entity_select.update(cx, |this, cx| {
-                                    this.toggle_select_mode(cx);
-                                });
-                            })
+                            .bg(crate::theme::ink(0.045))
+                            .p(px(2.0))
+                            .gap(px(2.0))
                             .child(
-                                crate::icons::icon(icons::ANNOTATE_CURSOR)
-                                    .size(px(15.0))
-                                    .text_color(if active { theme.accent } else { theme.text_muted }),
+                                div()
+                                    .id("browser-annotate")
+                                    .h(px(30.0))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .px(px(10.0))
+                                    .rounded(px(16.0))
+                                    .cursor_pointer()
+                                    .when(active, |el| el.bg(crate::theme::wash(0.14)))
+                                    .text_size(px(11.5))
+                                    .text_color(if active { theme.accent } else { theme.text_muted })
+                                    .hover(|style| style.bg(crate::theme::wash(0.1)))
+                                    .tooltip(hint(
+                                        if active { "Cancel annotation" } else { "Annotate" },
+                                        None,
+                                        None,
+                                    ))
+                                    .on_click(move |_event, _window, cx| {
+                                        entity_select.update(cx, |this, cx| {
+                                            this.toggle_select_mode(cx);
+                                        });
+                                    })
+                                    .child(
+                                        crate::icons::icon(icons::ANNOTATE_CURSOR)
+                                            .size(px(14.0))
+                                            .text_color(if active {
+                                                theme.accent
+                                            } else {
+                                                theme.text_muted
+                                            }),
+                                    )
+                                    .child("Annotate"),
                             )
-                            .child("Annotate")
-                    })
-                    .child({
-                        let entity = cx.entity().clone();
-                        let count = self.annotation_drafts.len();
-                        div()
-                            .id("browser-annotation-drafts-toggle")
-                            .h(px(28.0))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .px(px(8.0))
-                            .rounded(px(14.0))
-                            .cursor_pointer()
-                            .bg(if self.annotation_list_open {
-                                crate::theme::wash(0.14)
-                            } else {
-                                crate::theme::ink(0.045)
-                            })
-                            .text_size(px(10.5))
-                            .text_color(if self.annotation_drafts.is_empty() {
-                                theme.text_muted
-                            } else {
-                                theme.accent
-                            })
-                            .hover(|style| style.bg(crate::theme::wash(0.1)))
-                            .on_click(move |_, _, cx| {
-                                entity.update(cx, |this, cx| {
-                                    this.annotation_list_open = !this.annotation_list_open;
-                                    cx.notify();
-                                });
-                            })
-                            .child(format!("Drafts {count}"))
+                            .child(
+                                div()
+                                    .id("browser-annotation-drafts-toggle")
+                                    .h(px(30.0))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .px(px(9.0))
+                                    .rounded(px(16.0))
+                                    .cursor_pointer()
+                                    .when(self.annotation_list_open, |el| {
+                                        el.bg(crate::theme::wash(0.14))
+                                    })
+                                    .text_size(px(11.0))
+                                    .text_color(if self.annotation_drafts.is_empty() {
+                                        theme.text_muted
+                                    } else {
+                                        theme.accent
+                                    })
+                                    .hover(|style| style.bg(crate::theme::wash(0.1)))
+                                    .on_click(move |_, _, cx| {
+                                        entity.update(cx, |this, cx| {
+                                            this.annotation_list_open = !this.annotation_list_open;
+                                            cx.notify();
+                                        });
+                                    })
+                                    .child(format!("Drafts {count}")),
+                            )
                     })
                     // "…" overflow menu — same recipe as the header's `+` menu.
                     .child({
                         let mut dots = div()
                             .id("browser-dots")
-                            .size(px(28.0))
+                            .size(px(30.0))
                             .flex_none()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(px(6.0))
+                            .rounded(px(8.0))
                             .cursor_pointer()
                             .hover(|s| s.bg(crate::theme::ink(0.06)))
                             .tooltip(hint(

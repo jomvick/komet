@@ -69,6 +69,7 @@ const GOLDEN: &[(HarnessId, HarnessInteractionSurface)] = &[
     (HarnessId::Pi, ACP_TAGGED_IF_EMITTED),
     (HarnessId::Cline, ACP_TAGGED_IF_EMITTED),
     (HarnessId::Qoder, ACP_TAGGED_IF_EMITTED),
+    (HarnessId::Perch, ACP_TAGGED_IF_EMITTED),
     (HarnessId::CustomAcp, ACP_TAGGED_IF_EMITTED),
     (
         HarnessId::Antigravity,
@@ -128,27 +129,8 @@ fn every_harness_id_has_a_golden_row() {
             id.as_str()
         );
     }
-    assert_eq!(
-        seen.len(),
-        15,
-        "the matrix must carry one row per harness (Qoder included)"
-    );
-    for id in [
-        HarnessId::ClaudeCode,
-        HarnessId::Codex,
-        HarnessId::Cursor,
-        HarnessId::Devin,
-        HarnessId::Grok,
-        HarnessId::Hermes,
-        HarnessId::Pi,
-        HarnessId::Opencode,
-        HarnessId::Cline,
-        HarnessId::Qoder,
-        HarnessId::Antigravity,
-        HarnessId::Muse,
-        HarnessId::Copilot,
-        HarnessId::Mock,
-    ] {
+    assert_eq!(seen.len(), HarnessId::ALL.len());
+    for id in HarnessId::ALL {
         assert!(
             seen.contains(id.as_str()),
             "{} has no golden row",

@@ -109,6 +109,12 @@ struct RemoveCustomAcpAgentParams {
     id: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CustomAcpAccountParams {
+    agent_id: String,
+}
+
 // ---------------------------------------------------------------------------
 // Agent-native extensions (skills / MCP / plugins). The inventory is read-only
 // (`komet_harness::ext::scan`); enablement lives only in komet's overlay file.
@@ -1775,6 +1781,8 @@ fn forwardable(method: &str) -> bool {
             | methods::SAVE_CUSTOM_ACP_AGENT
             | methods::REMOVE_CUSTOM_ACP_AGENT
             | methods::CHECK_CUSTOM_ACP_AGENT
+            | methods::LIST_CUSTOM_ACP_ACCOUNTS
+            | methods::ADD_CUSTOM_ACP_ACCOUNT
             | methods::LIST_HARNESS_EXTENSIONS
             | methods::SET_HARNESS_EXTENSION_ENABLED
             | methods::INSTALL_KOMET_SKILL
@@ -2314,6 +2322,8 @@ impl RpcService for EngineRpc {
             methods::LIST_CUSTOM_ACP_AGENTS,
             methods::SAVE_CUSTOM_ACP_AGENT,
             methods::REMOVE_CUSTOM_ACP_AGENT,
+            methods::LIST_CUSTOM_ACP_ACCOUNTS,
+            methods::ADD_CUSTOM_ACP_ACCOUNT,
             // Extension inventory + overlay are per-device state (the agents
             // and their config files live on the device that runs them).
             methods::LIST_HARNESS_EXTENSIONS,
@@ -2477,6 +2487,22 @@ impl RpcService for EngineRpc {
                     .await
                     .map_err(|error| RpcError::Failed(error.to_string()))?;
                 RpcReply::value(&models)
+            }
+            methods::LIST_CUSTOM_ACP_ACCOUNTS => {
+                let request: CustomAcpAccountParams = parse_params(params)?;
+                let accounts = crate::custom_acp::CustomAcpStore::load_default()
+                    .list_accounts(&request.agent_id)
+                    .await
+                    .map_err(RpcError::Failed)?;
+                RpcReply::value(&accounts)
+            }
+            methods::ADD_CUSTOM_ACP_ACCOUNT => {
+                let request: CustomAcpAccountParams = parse_params(params)?;
+                let accounts = crate::custom_acp::CustomAcpStore::load_default()
+                    .add_account(&request.agent_id)
+                    .await
+                    .map_err(RpcError::Failed)?;
+                RpcReply::value(&accounts)
             }
             methods::LIST_HARNESS_EXTENSIONS => {
                 let home = home_dir();
@@ -4142,66 +4168,85 @@ impl RpcService for EngineRpc {
                             .map(|key| (*harness, key))
                     })
                     .collect();
-                let day = store
-                    .as_ref()
-                    .map(|store| store.summarize(now - chrono::Duration::days(1), &active_accounts))
-                    .unwrap_or_default();
-                let week = store
-                    .as_ref()
-                    .map(|store| store.summarize(now - chrono::Duration::days(7), &active_accounts))
-                    .unwrap_or_default();
-                let month = store
-                    .as_ref()
-                    .map(|store| {
-                        store.summarize(now - chrono::Duration::days(30), &active_accounts)
+                let quota_buckets: std::collections::HashSet<String> = harnesses
+                    .iter()
+                    .filter_map(|harness| {
+                        snapshot
+                            .accounts
+                            .iter()
+                            .find(|account| account.harness == *harness && account.active)
+                            .and_then(|account| account.email.as_deref())
+                            .map(|email| format!("{}:{email}", harness.as_str()))
                     })
-                    .unwrap_or_default();
-                // Previous same-length windows for the M6 comparison.
-                let prev_day = store
-                    .as_ref()
-                    .map(|store| {
-                        store.range_totals(
-                            now - chrono::Duration::days(2),
-                            now - chrono::Duration::days(1),
-                            &active_accounts,
-                        )
+                    .collect();
+                let local_readers: Vec<(
+                    HarnessId,
+                    std::sync::Arc<dyn crate::usage_sources::LocalUsageReader>,
+                    Option<crate::usage_sources::ActivationTimeline>,
+                )> = harnesses
+                    .iter()
+                    .filter_map(|harness| {
+                        self.agent_accounts.local_reader(*harness).map(|reader| {
+                            (
+                                *harness,
+                                reader,
+                                self.agent_accounts.usage_timeline(*harness),
+                            )
+                        })
                     })
-                    .unwrap_or_default();
-                let prev_week = store
-                    .as_ref()
-                    .map(|store| {
-                        store.range_totals(
-                            now - chrono::Duration::days(14),
-                            now - chrono::Duration::days(7),
-                            &active_accounts,
-                        )
-                    })
-                    .unwrap_or_default();
-                let prev_month = store
-                    .as_ref()
-                    .map(|store| {
-                        store.range_totals(
-                            now - chrono::Duration::days(60),
-                            now - chrono::Duration::days(30),
-                            &active_accounts,
-                        )
-                    })
-                    .unwrap_or_default();
-                let series = store
-                    .as_ref()
-                    .map(|store| store.series(now, &active_accounts))
-                    .unwrap_or_default();
-                let rate_limits = (
-                    store.as_ref().and_then(|store| {
-                        store.rate_limit_counts(now - chrono::Duration::days(1), &active_accounts)
-                    }),
-                    store.as_ref().and_then(|store| {
-                        store.rate_limit_counts(now - chrono::Duration::days(7), &active_accounts)
-                    }),
-                    store.as_ref().and_then(|store| {
-                        store.rate_limit_counts(now - chrono::Duration::days(30), &active_accounts)
-                    }),
-                );
+                    .collect();
+                let active_accounts_blocking = active_accounts.clone();
+                let (report_data, mut local_by_harness) = tokio::task::spawn_blocking(move || {
+                    let report_data = store
+                        .as_ref()
+                        .map(|store| {
+                            store.collect_report_data(
+                                now,
+                                &active_accounts_blocking,
+                                &quota_buckets,
+                                2,
+                            )
+                        })
+                        .unwrap_or_default();
+                    let local_by_harness: HashMap<HarnessId, komet_proto::AgentLocalUsage> =
+                        local_readers
+                            .into_iter()
+                            .map(|(harness, reader, timeline)| {
+                                let measured = report_data
+                                    .measured_keys
+                                    .get(&harness)
+                                    .map(Vec::as_slice)
+                                    .unwrap_or(&[]);
+                                let local = crate::usage_local::aggregate_local(
+                                    reader.as_ref(),
+                                    timeline.as_ref(),
+                                    active_accounts_blocking.get(&harness).map(String::as_str),
+                                    measured,
+                                    now,
+                                );
+                                (harness, local)
+                            })
+                            .collect();
+                    (report_data, local_by_harness)
+                })
+                .await
+                .map_err(|e| RpcError::Failed(format!("usage aggregation failed: {e}")))?;
+
+                let crate::usage::UsageReportData {
+                    day,
+                    week,
+                    month,
+                    prev_day,
+                    prev_7_days: prev_week,
+                    prev_30_days: prev_month,
+                    series,
+                    measured_keys: _,
+                    rate_limits_day,
+                    rate_limits_week,
+                    rate_limits_month,
+                    mut quota_samples,
+                } = report_data;
+                let rate_limits = (rate_limits_day, rate_limits_week, rate_limits_month);
                 let agents = harnesses
                     .into_iter()
                     .map(|harness| {
@@ -4213,8 +4258,9 @@ impl RpcService for EngineRpc {
                         let samples = account
                             .as_ref()
                             .and_then(|account| account.email.as_deref())
-                            .zip(store.as_ref())
-                            .map(|(email, store)| store.quota_samples(harness, email, 2))
+                            .and_then(|email| {
+                                quota_samples.remove(&format!("{}:{email}", harness.as_str()))
+                            })
                             .unwrap_or_default();
                         // Draw the newest persisted sample until a live probe
                         // answers: an Offline report is instant and never blank.
@@ -4228,26 +4274,7 @@ impl RpcService for EngineRpc {
                         // Local logs: attribute each turn to the account that
                         // was active when it ran, drop what Komet already
                         // measured, and report coverage — never a silent zero.
-                        let local_usage = self.agent_accounts.local_reader(harness).map(|reader| {
-                            let timeline = self.agent_accounts.usage_timeline(harness);
-                            let measured = store
-                                .as_ref()
-                                .map(|store| {
-                                    store.measured_keys(
-                                        now - chrono::Duration::days(30),
-                                        harness,
-                                        active_accounts.get(&harness).map(String::as_str),
-                                    )
-                                })
-                                .unwrap_or_default();
-                            crate::usage_local::aggregate_local(
-                                reader.as_ref(),
-                                timeline.as_ref(),
-                                active_accounts.get(&harness).map(String::as_str),
-                                &measured,
-                                now,
-                            )
-                        });
+                        let local_usage = local_by_harness.remove(&harness);
                         let capability = komet_harness::capabilities::capabilities(harness);
                         let probe_failed = account.as_ref().is_some_and(|account| {
                             self.agent_accounts
@@ -4633,6 +4660,8 @@ mod tests {
             methods::SAVE_CUSTOM_ACP_AGENT,
             methods::REMOVE_CUSTOM_ACP_AGENT,
             methods::CHECK_CUSTOM_ACP_AGENT,
+            methods::LIST_CUSTOM_ACP_ACCOUNTS,
+            methods::ADD_CUSTOM_ACP_ACCOUNT,
         ] {
             assert!(forwardable(method), "{method} must reach the owning device");
             assert!(!is_stream_method(method), "{method} is a unary reply");

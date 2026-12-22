@@ -144,7 +144,7 @@ pub const INK_FILL_SCALE: f32 = 1.0;
 pub const INK_HAIRLINE_SCALE: f32 = 1.35;
 
 /// Paint-only syntax colors. The hues follow the Git history graph's lane
-/// palette (indigo, pink, emerald, amber, red, neutral), while light-mode
+/// palette (pink, emerald, amber, red, neutral), while light-mode
 /// variants are darkened enough to remain readable as text on white.
 #[derive(Debug, Clone)]
 pub struct SyntaxPalette {
@@ -218,14 +218,13 @@ impl SyntaxPalette {
 
     fn dark(text: Hsla, comment: Hsla, danger: Hsla, accent: Hsla) -> Self {
         // Same sources and 72% saturation treatment as history::graph_color.
-        let indigo = git_graph_tone(oklch(0.673, 0.182, 276.935));
         let pink = git_graph_tone(oklch(0.718, 0.202, 349.761));
         let emerald = git_graph_tone(oklch(0.765, 0.177, 163.223));
         let amber = git_graph_tone(oklch(0.828, 0.189, 84.429));
         let red = git_graph_tone(danger);
         Self {
             comment,
-            keyword: indigo,
+            keyword: text,
             string: emerald,
             string_special: pink,
             escape: pink,
@@ -234,7 +233,7 @@ impl SyntaxPalette {
             type_name: amber,
             type_builtin: emerald,
             constructor: amber,
-            function: indigo,
+            function: text,
             function_builtin: pink,
             macro_name: pink,
             property: amber,
@@ -261,14 +260,13 @@ impl SyntaxPalette {
 
     fn light(text: Hsla, comment: Hsla, danger: Hsla, accent: Hsla) -> Self {
         // Match the light graph's hue families at text-safe lightness.
-        let indigo = git_graph_tone(oklch(0.47, 0.20, 276.966));
         let pink = git_graph_tone(oklch(0.47, 0.17, 0.584));
         let emerald = git_graph_tone(oklch(0.46, 0.11, 163.225));
         let amber = git_graph_tone(oklch(0.47, 0.12, 48.998));
         let red = git_graph_tone(danger);
         Self {
             comment,
-            keyword: indigo,
+            keyword: text,
             string: emerald,
             string_special: pink,
             escape: pink,
@@ -277,7 +275,7 @@ impl SyntaxPalette {
             type_name: amber,
             type_builtin: emerald,
             constructor: amber,
-            function: indigo,
+            function: text,
             function_builtin: pink,
             macro_name: pink,
             property: amber,
@@ -424,10 +422,14 @@ pub struct Theme {
     pub danger_strong: Hsla,
 
     // ---- paint: code & diff ----
-    /// Inline-code text, derived from the selected accent with a text-safe tone.
+    /// Monochrome inline-code text.
     pub code_text: Hsla,
-    /// Inline-code wash behind [`Self::code_text`], tinted from the same accent.
+    /// Neutral inline-code wash.
     pub code_wash: Hsla,
+    /// Indigo text for indexed workspace file references.
+    pub file_ref_text: Hsla,
+    /// Indigo wash behind indexed workspace file references.
+    pub file_ref_wash: Hsla,
     /// Shared paint-only syntax palette.
     pub syntax: SyntaxPalette,
     /// Diff: added lines.
@@ -734,8 +736,10 @@ impl Theme {
             cursor: hsla(0.0, 0.0, 1.0, 0.35),
             caret: rgb8(0xfa, 0xf9, 0xf5),
             danger_strong: oklch(0.58, 0.16, 25.0),
-            code_text: oklch(0.811, 0.111, 293.571), // violet-300
-            code_wash: oklch(0.702, 0.183, 293.541).opacity(0.12), // violet-400/12
+            code_text: neutral(0.968),
+            code_wash: hsla(0.0, 0.0, 1.0, 0.07),
+            file_ref_text: hsla(0.68, 0.58, 0.82, 1.0),
+            file_ref_wash: hsla(0.68, 0.72, 0.62, 0.12),
             syntax: SyntaxPalette::dark(
                 neutral(0.922),
                 neutral(0.60),
@@ -811,8 +815,10 @@ impl Theme {
             cursor: hsla(0.0, 0.0, 0.0, 0.55),
             caret: rgb8(0x14, 0x14, 0x13),
             danger_strong: oklch(0.51, 0.20, 25.0),
-            code_text: oklch(0.491, 0.27, 292.581), // violet-700
-            code_wash: oklch(0.541, 0.281, 293.009).opacity(0.10), // violet-600/10
+            code_text: neutral(0.22),
+            code_wash: hsla(0.0, 0.0, 0.0, 0.06),
+            file_ref_text: hsla(0.68, 0.58, 0.36, 1.0),
+            file_ref_wash: hsla(0.68, 0.72, 0.50, 0.10),
             syntax: SyntaxPalette::light(
                 neutral(0.25),
                 neutral(0.48),
@@ -843,11 +849,11 @@ impl Theme {
     pub fn install(appearance: Appearance, cx: &mut App) {
         set_current_appearance(appearance);
         let mut theme = Self::for_appearance(appearance);
-        let (preset, accent) = cx
+        let preset = cx
             .try_global::<crate::appearance::AppearanceState>()
-            .map(|state| (state.theme_preset, state.accent_color))
+            .map(|state| state.theme_preset)
             .unwrap_or_default();
-        theme = theme.with_theme_preset(preset).with_accent_color(accent);
+        theme = theme.with_theme_preset(preset);
         // Only the whole-window scope lets the image show through the shell
         // surfaces; the in-card scopes keep the chrome opaque.
         if crate::settings::wallpaper::is_enabled(cx)
@@ -865,14 +871,8 @@ impl Theme {
     }
 
     /// Build a palette preview using the same token resolution as the app.
-    pub fn preview_for(
-        appearance: Appearance,
-        preset: crate::settings::ThemePreset,
-        accent: crate::settings::AccentColor,
-    ) -> Self {
-        Self::for_appearance(appearance)
-            .with_theme_preset(preset)
-            .with_accent_color(accent)
+    pub fn preview_for(appearance: Appearance, preset: crate::settings::ThemePreset) -> Self {
+        Self::for_appearance(appearance).with_theme_preset(preset)
     }
 
     /// Apply a Komet-authored color family while preserving the selected mode.
@@ -937,30 +937,6 @@ impl Theme {
             self.element_active = tone(0.20, 0.28).opacity(0.10);
             self.band = tone(0.35, 0.30).opacity(0.06);
         }
-        self
-    }
-
-    fn with_accent_color(mut self, color: crate::settings::AccentColor) -> Self {
-        let hue = color.hue();
-        let dark = self.appearance == Appearance::Dark;
-        self.accent = hsla(hue, 0.78, if dark { 0.72 } else { 0.48 }, 1.0);
-        self.accent_strong = hsla(hue, 0.82, if dark { 0.57 } else { 0.43 }, 1.0);
-        self.on_accent = rgb8(0xfa, 0xf9, 0xf5);
-        self.selection = self.accent.opacity(if dark { 0.22 } else { 0.15 });
-        // Message markdown and code blocks used to keep a separate fixed
-        // violet/indigo palette, which made the accent picker appear partial.
-        // Keep their contrast steps, but derive their hue from the selected accent.
-        self.code_text = hsla(hue, 0.58, if dark { 0.82 } else { 0.36 }, 1.0);
-        self.code_wash = hsla(
-            hue,
-            0.72,
-            if dark { 0.62 } else { 0.50 },
-            if dark { 0.12 } else { 0.10 },
-        );
-        self.syntax.keyword = self.accent;
-        self.syntax.function = self.accent;
-        self.syntax.markup_link = self.accent;
-        self.syntax.markup_strong = self.accent;
         self
     }
 
@@ -1438,6 +1414,22 @@ mod tests {
         assert_eq!(theme.surface_raised.a, 0.9);
         assert_eq!(theme.surface_card.a, 0.84);
         assert_eq!(theme.text.a, 1.0);
+    }
+
+    #[test]
+    fn module_reference_tint_stays_indigo_across_palettes() {
+        for theme in [
+            Theme::preview_for(Appearance::Dark, crate::settings::ThemePreset::Dracula),
+            Theme::preview_for(Appearance::Light, crate::settings::ThemePreset::Komet),
+        ] {
+            assert!((theme.file_ref_text.h - 0.68).abs() < 1e-3);
+            assert!((theme.file_ref_wash.h - 0.68).abs() < 1e-3);
+            assert!(theme.code_text.s < 0.01);
+            assert!(theme.code_wash.s < 0.01);
+            assert!(theme.accent.s <= 0.35);
+            assert!(theme.syntax.keyword.s < 0.01);
+            assert!(theme.syntax.function.s < 0.01);
+        }
     }
 
     #[test]

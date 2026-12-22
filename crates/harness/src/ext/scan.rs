@@ -116,8 +116,9 @@ fn scan_skills(home: &Path, push: &mut Push<'_>) {
 /// First `name:` / `description:` from SKILL.md YAML frontmatter, if any.
 fn skill_frontmatter_field(skill_md: &Path, keys: &[&str]) -> Option<String> {
     let contents = std::fs::read_to_string(skill_md).ok()?;
+    let lines: Vec<_> = contents.lines().collect();
     let mut in_frontmatter = false;
-    for line in contents.lines() {
+    for (index, line) in lines.iter().enumerate() {
         let line = line.trim();
         if line == "---" {
             if in_frontmatter {
@@ -131,7 +132,25 @@ fn skill_frontmatter_field(skill_md: &Path, keys: &[&str]) -> Option<String> {
         }
         for key in keys {
             if let Some(rest) = line.strip_prefix(key) {
-                let value = rest.trim().trim_matches('"').trim_matches('\'');
+                let value = rest.trim();
+                if yaml_block_scalar(value) {
+                    let header_indent = lines[index].len() - lines[index].trim_start().len();
+                    let mut block_lines = Vec::new();
+                    for block_line in &lines[index + 1..] {
+                        if block_line.trim().is_empty() {
+                            continue;
+                        }
+                        let indent = block_line.len() - block_line.trim_start().len();
+                        if indent <= header_indent {
+                            break;
+                        }
+                        block_lines.push(block_line.trim());
+                    }
+                    let folded = block_lines.join(" ");
+                    let folded = folded.split_whitespace().collect::<Vec<_>>().join(" ");
+                    return (!folded.is_empty()).then_some(folded);
+                }
+                let value = value.trim_matches('"').trim_matches('\'');
                 if !value.is_empty() {
                     return Some(value.to_string());
                 }
@@ -139,6 +158,19 @@ fn skill_frontmatter_field(skill_md: &Path, keys: &[&str]) -> Option<String> {
         }
     }
     None
+}
+
+fn yaml_block_scalar(value: &str) -> bool {
+    let indicator = value.split('#').next().unwrap_or_default().trim();
+    let Some(first) = indicator.chars().next() else {
+        return false;
+    };
+    if first != '>' && first != '|' {
+        return false;
+    }
+    indicator[first.len_utf8()..]
+        .chars()
+        .all(|ch| ch == '+' || ch == '-' || ch.is_ascii_digit())
 }
 
 fn skill_display_name(skill_md: &Path) -> Option<String> {
@@ -508,7 +540,7 @@ pub fn komet_skills_dir(home: &Path) -> PathBuf {
     home.join(".komet/skills")
 }
 
-/// Agents that can consume Komet-installed skills when launched inside Komet.
+/// Agents for which Komet-installed skills appear in the extension inventory.
 pub const KOMET_SKILL_AGENTS: &[HarnessId] = &[
     HarnessId::ClaudeCode,
     HarnessId::Codex,
@@ -725,6 +757,10 @@ mod tests {
             &skills_dir.join("code-review/SKILL.md"),
             "---\nname: code-review\ndescription: Thorough PR review checklist\n---\n# Code Review\n",
         );
+        write(
+            &skills_dir.join("folded-review/SKILL.md"),
+            "---\nname: folded-review\ndescription: >\n  Reviews code changes\n  for correctness and regressions.\n---\n# Folded Review\n",
+        );
 
         let mut map = BTreeMap::new();
         scan_komet_skills_at(&skills_dir, &mut map);
@@ -738,5 +774,11 @@ mod tests {
         );
         assert!(skill.available_to(HarnessId::ClaudeCode));
         assert!(skill.available_to(HarnessId::Codex));
+
+        let folded = find(&items, ExtKind::Skill, "folded-review").unwrap();
+        assert_eq!(
+            folded.detail.as_deref(),
+            Some("Reviews code changes for correctness and regressions.")
+        );
     }
 }

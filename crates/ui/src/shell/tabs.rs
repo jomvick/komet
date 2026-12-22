@@ -334,63 +334,55 @@ impl Shell {
                 linux_right_controls,
                 Theme::SPACE_LG,
             );
-            // The row's own left padding is part of its content box: a strip
-            // wider than what's left after it overflows and clips at the right
-            // edge (flex_none never shrinks) — cap to the available width. The
-            // Parent-row gaps sit outside this zone: one in takeover and two
-            // when the session title and GitHub actions are also visible.
-            // Keep the full zone within the viewport so its left edge follows
-            // the pane boundary during the width tween.
-            // The pane header is ONE zone anchored to the window's right
-            // edge and exactly `right_now` wide, so its left edge IS the
-            // pane's left border whatever the buttons' widths are (no more
-            // hand-budgeted `strip_tail`): the tabs and the `+` take the
-            // space left after the buttons and scroll if there are too many.
-            let gap_budget = if takeover { 8.0 } else { 16.0 };
-            let avail = self.viewport_width - row_left - gap_budget;
+            // Reserve the space consumed before `trailing` inside `inner`
+            // (row_left + overview button 28px + gaps) so `trailing` can
+            // never overflow past `viewport_width` into the OS caption
+            // controls (`-`, `❐`, `×`) at top-right.
+            let prefix_budget = if takeover { 28.0 + 8.0 } else { 28.0 + 24.0 };
+            let avail = (self.viewport_width - row_left - prefix_budget).max(0.0);
             // Surface tabs stay inside the pane header; expand and close
             // controls sit beside them at the pane's right edge.
             let controls = self.render_right_tab_strip(cx);
-            Some(
-                div()
-                    .flex_none()
-                    .h_full()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.0))
-                    .overflow_hidden()
-                    // Zone width follows the pane's animated width, keeping
-                    // its left edge aligned with the pane border.
-                    .w(px(right_now.min(avail).max(0.0)))
-                    // Window-control clearance lives inside the zone now.
-                    .pr(px(pr))
-                    // 8 + the trigger's own 8px pad = the pane's 16px text
-                    // gutter, so the scope label sits flush over the stats
-                    // strip below.
-                    .pl(px(8.0))
-                    // Clipped: a long base-ref name must truncate inside the
-                    // controls, never paint under the buttons to the right.
-                    // Tabs scroll in the space left of the trailing controls;
-                    // expand + pane toggle sit at the far right beside them.
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .overflow_hidden()
-                            .child(controls),
-                    )
-                    .child(header_icon_button(
-                        "expand-changes",
-                        icons::EXPAND_ARROWS,
-                        &theme,
-                        cx.entity_id(),
-                        cx.listener(|this, _, _, cx| this.toggle_right_pane_expand(cx)),
-                    ))
-                    .children(pane_panel_toggle)
-                    .into_any_element(),
-            )
+            let zone = div()
+                .h_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .overflow_hidden()
+                // Window-control clearance lives inside the zone now.
+                .pr(px(pr))
+                // 8 + the trigger's own 8px pad = the pane's 16px text
+                // gutter, so the scope label sits flush over the stats
+                // strip below.
+                .pl(px(8.0))
+                // Clipped: a long base-ref name must truncate inside the
+                // controls, never paint under the buttons to the right.
+                // Tabs scroll in the space left of the trailing controls;
+                // expand + pane toggle sit at the far right beside them.
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .overflow_hidden()
+                        .child(controls),
+                )
+                .child(header_icon_button(
+                    "expand-changes",
+                    icons::EXPAND_ARROWS,
+                    &theme,
+                    cx.entity_id(),
+                    cx.listener(|this, _, _, cx| this.toggle_right_pane_expand(cx)),
+                ))
+                .children(pane_panel_toggle);
+            Some(if takeover {
+                zone.flex_1().min_w_0().into_any_element()
+            } else {
+                zone.flex_none()
+                    .w(px((right_now + 9.0).min(avail).max(0.0)))
+                    .into_any_element()
+            })
         } else {
             None
         };
@@ -419,6 +411,7 @@ impl Shell {
                 el.child(
                     div()
                         .min_w_0()
+                        .overflow_hidden()
                         .flex()
                         .flex_row()
                         .items_center()
@@ -454,8 +447,8 @@ impl Shell {
                                 .child(title),
                         ),
                 )
+                .child(div().flex_1().min_w_0())
             })
-            .child(div().flex_1())
             .children(left_of_pane_actions)
             .children(trailing)
             .children(trailing_overview)

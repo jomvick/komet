@@ -78,7 +78,7 @@ pub type RequestPermissionFn = Box<
 pub struct RunControls {
     /// The run sends questions and awaits answers (blocks the agent, mirrors komet).
     pub request_input: RequestInputFn,
-    /// Permission bridge (Paseo `respondToPermission`): the run asks "may I
+    /// Permission bridge: the run asks "may I
     /// run this tool/command", the host surfaces `PermissionRequested`, parks
     /// the resolver, and the user's decision comes back as the choice. A
     /// dropped receiver (run died) degrades to Deny on the harness side.

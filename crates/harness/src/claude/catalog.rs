@@ -1,6 +1,6 @@
 //! Model catalog + effort mapping for Claude Code, ported from komet's
 //! `packages/harness/src/claude.ts` (which itself mirrors Claude Code's own
-//! picker via t3code's catalog).
+//! picker).
 //!
 //! The TS harness discovers models at runtime through the SDK's
 //! `supportedModels()` control request and then OVERLAYS these static effort
@@ -176,7 +176,7 @@ fn model(
 }
 
 /// Read models configured in Claude CLI settings files (~/.claude/settings.json, ~/.claude/settings.local.json)
-/// and environment variables (ANTHROPIC_MODEL, etc.), mirroring Paseo's `getClaudeModelsWithSettings`.
+/// and environment variables (ANTHROPIC_MODEL, etc.).
 pub fn read_claude_settings_models() -> Vec<Model> {
     let mut custom = Vec::new();
 

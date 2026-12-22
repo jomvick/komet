@@ -2424,7 +2424,7 @@ impl Render for ExtensionsPage {
                                 .child(if is_filtered {
                                     "No Komet-installed skills match the current filters."
                                 } else {
-                                    "No skills installed in Komet yet. Use Add skill above to install one for Komet-launched agents."
+                                    "No skills installed in Komet yet. Use Add skill above to store one locally."
                                 })
                                 .into_any_element()
                         })

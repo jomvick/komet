@@ -28,6 +28,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -78,6 +79,15 @@ pub const CHIP_GAP: f32 = 0.0;
 const CHIPS_TOP_PAD: f32 = 2.0;
 const TOOL_ACTIVITY_HEADER_HEIGHT: f32 = 30.0;
 const TOOL_ACTION_INDENT: f32 = 12.0;
+
+fn is_workspace_relative_tool_path(path: &str) -> bool {
+    !path.is_empty()
+        && !Path::new(path).is_absolute()
+        && !path.contains(['\\', ':', '\0'])
+        && path.split('/').all(|component| {
+            !matches!(component, "." | "..") && !component.eq_ignore_ascii_case(".git")
+        })
+}
 const TOOL_ACTION_BRANCH: f32 = 10.0;
 const DETAIL_PANEL_GAP: f32 = 4.0;
 /// How long a user fold toggle keeps its height tween armed: the RESIZE
@@ -2558,6 +2568,8 @@ pub struct Transcript {
     prompt_edit: Option<PromptEdit>,
     /// Transcript attachment being viewed full-size (click a user thumbnail).
     attachment_preview: Option<crate::attachments::PreviewImage>,
+    pending_attachment_preview: Option<String>,
+    attachment_preview_focus_pending: bool,
     /// Focused while the lightbox is open so Escape reaches it.
     attachment_preview_focus: gpui::FocusHandle,
     /// In-flight ReadAttachmentChunk loads, keyed `(deviceId, path)` — one per
@@ -2571,10 +2583,9 @@ pub struct Transcript {
     /// Deliberately NOT cleared on chat switch: refs are chat-qualified and a
     /// fetched blob stays valid.
     blob_details: HashMap<SharedString, BlobFetch>,
-    /// Live reasoning text (issue #31): accumulated `WatchReasoning` deltas
-    /// for the selected chat, shown while the turn is Working. Local only —
-    /// never written to the doc, cleared on Done / chat switch / unmount.
-    reasoning_text: String,
+    /// Whether this turn has emitted reasoning. The provider text is never
+    /// retained or shown; the transcript only displays a generic activity row.
+    reasoning_active: bool,
     /// Ephemeral tool output per running tool (`WatchActivity`), keyed by the
     /// doc part id. The engine already coalesced it into one tail per tool, so
     /// a frame REPLACES the previous value. Rendered only inside an open chip
@@ -2604,10 +2615,6 @@ pub struct Transcript {
     /// The chat the live-output watch belongs to (`None` = no watch running).
     activity_chat: Option<String>,
     activity_task: Option<Task<()>>,
-    /// Live reasoning starts compact so a verbose provider stream never
-    /// displaces the answer the user is waiting for. The user can expand it
-    /// for the current run; it resets when the stream ends or the chat moves.
-    reasoning_expanded: bool,
     /// The chat the live reasoning belongs to (`None` = no watch running).
     reasoning_chat: Option<String>,
     /// The live reasoning subscription task. Dropped on chat switch, which
@@ -2642,6 +2649,8 @@ pub enum TranscriptEvent {
     OpenWorkspaceFile {
         path: String,
         line: Option<u32>,
+        /// A side transcript can belong to a different chat than the selected one.
+        chat_id: Option<String>,
     },
     /// A spawn chip's badge was clicked: open that subagent's transcript in the
     /// right pane. The chat and host device ride along because a tab is bound to
@@ -2688,27 +2697,6 @@ enum JournalDetail {
         request: Arc<ToolDetail>,
         response: Arc<ToolDetail>,
     },
-}
-
-/// The latest reasoning lines are the useful status during a streaming turn.
-/// Keeping this pure lets the disclosure stay cheap even when the provider has
-/// emitted a long diagnostic stream.
-fn reasoning_preview(text: &str, max_lines: usize) -> Option<String> {
-    if max_lines == 0 {
-        return None;
-    }
-    let mut lines: Vec<_> = text
-        .lines()
-        .rev()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .take(max_lines)
-        .collect();
-    if lines.is_empty() {
-        return None;
-    }
-    lines.reverse();
-    Some(lines.join("\n"))
 }
 
 /// Whether a journal-detail state renders its own section in an open chip.
@@ -2791,11 +2779,13 @@ impl Transcript {
             composer: None,
             prompt_edit: None,
             attachment_preview: None,
+            pending_attachment_preview: None,
+            attachment_preview_focus_pending: false,
             attachment_preview_focus: cx.focus_handle(),
             attachment_loads: HashMap::new(),
             attachment_retries: HashMap::new(),
             blob_details: HashMap::new(),
-            reasoning_text: String::new(),
+            reasoning_active: false,
             tool_progress: HashMap::new(),
             shell_tails: Vec::new(),
             subagent_live: HashMap::new(),
@@ -2803,7 +2793,6 @@ impl Transcript {
             working_orb,
             activity_chat: None,
             activity_task: None,
-            reasoning_expanded: false,
             reasoning_chat: None,
             reasoning_task: None,
             journal_details: HashMap::new(),
@@ -2819,9 +2808,14 @@ impl Transcript {
 
     fn workspace_file_handler(&self, cx: &Context<Self>) -> render::WorkspaceFileHandler {
         let transcript = cx.weak_entity();
+        let chat_id = self.chat_id.clone();
         Rc::new(move |path, line, cx| {
             let _ = transcript.update(cx, |_this, cx| {
-                cx.emit(TranscriptEvent::OpenWorkspaceFile { path, line });
+                cx.emit(TranscriptEvent::OpenWorkspaceFile {
+                    path,
+                    line,
+                    chat_id: chat_id.clone(),
+                });
                 cx.notify();
             });
         })
@@ -4208,8 +4202,7 @@ impl Transcript {
     fn stop_reasoning(&mut self) {
         self.reasoning_task = None;
         self.reasoning_chat = None;
-        self.reasoning_text.clear();
-        self.reasoning_expanded = false;
+        self.reasoning_active = false;
     }
 
     /// Start the live reasoning watch (issue #31) when the selected chat is
@@ -4218,7 +4211,7 @@ impl Transcript {
     /// watch, and never subscribes for a finished chat.
     fn maybe_start_reasoning(&mut self, cx: &mut Context<Self>) {
         let Some(chat_id) = self.chat_id.clone() else {
-            if !self.reasoning_text.is_empty() || self.reasoning_task.is_some() {
+            if self.reasoning_active || self.reasoning_task.is_some() {
                 self.stop_reasoning();
             }
             return;
@@ -4229,7 +4222,7 @@ impl Transcript {
             .indicator_for(&chat_id, chrono::Utc::now())
             == crate::state::Indicator::Working;
         if !working {
-            if !self.reasoning_text.is_empty() || self.reasoning_task.is_some() {
+            if self.reasoning_active || self.reasoning_task.is_some() {
                 self.stop_reasoning();
                 cx.notify();
             }
@@ -4249,7 +4242,7 @@ impl Transcript {
         };
         self.reasoning_task = None;
         self.reasoning_chat = Some(chat_id.clone());
-        self.reasoning_text.clear();
+        self.reasoning_active = false;
         let task = cx.spawn(async move |this, cx| {
             const RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
             loop {
@@ -4287,8 +4280,12 @@ impl Transcript {
                             if this.reasoning_chat.as_deref() != Some(chat_id.as_str()) {
                                 return false;
                             }
-                            if let Some(text) = value.get("text").and_then(|t| t.as_str()) {
-                                this.reasoning_text.push_str(text);
+                            if value
+                                .get("text")
+                                .and_then(|text| text.as_str())
+                                .is_some_and(|text| !text.is_empty())
+                            {
+                                this.reasoning_active = true;
                                 cx.notify();
                             }
                             true
@@ -4550,7 +4547,12 @@ impl Transcript {
     fn attachment_device_ids(&self, cx: &Context<Self>) -> Vec<String> {
         let state = self.state.read(cx);
         let mut ids = Vec::new();
-        if let Some(chat) = state.selected_chat_row() {
+        let chat = self
+            .chat_id
+            .as_deref()
+            .and_then(|chat_id| state.chats.iter().find(|chat| chat.id == chat_id))
+            .or_else(|| state.selected_chat_row());
+        if let Some(chat) = chat {
             ids.push(chat.device_id.clone());
         }
         if let Some(local) = state.local_device_id.clone()
@@ -4628,11 +4630,62 @@ impl Transcript {
                 transcript
                     .attachment_loads
                     .remove(&(device_id.clone(), path.clone()));
+                if transcript.pending_attachment_preview.as_deref() == Some(path.as_str())
+                    && let crate::attachments::AttachmentSnapshot::Loaded(image) =
+                        crate::attachments::attachment_snapshot(&device_id, &path)
+                {
+                    transcript.attachment_preview = Some(crate::attachments::PreviewImage {
+                        name: image.name,
+                        image: image.image,
+                    });
+                    transcript.pending_attachment_preview = None;
+                    transcript.attachment_preview_focus_pending = true;
+                }
                 cx.notify();
             })
             .ok();
         });
         self.attachment_loads.insert(key, task);
+    }
+
+    fn open_attachment_preview(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_image_attachment(path) {
+            return;
+        }
+
+        let devices = self.attachment_device_ids(cx);
+        match self.attachment_state(&devices, path, cx) {
+            crate::attachments::AttachmentSnapshot::Loaded(image) => {
+                self.attachment_preview = Some(crate::attachments::PreviewImage {
+                    name: image.name,
+                    image: image.image,
+                });
+                self.pending_attachment_preview = None;
+                window.focus(&self.attachment_preview_focus, cx);
+            }
+            crate::attachments::AttachmentSnapshot::Loading => {
+                self.pending_attachment_preview = Some(path.to_string());
+            }
+            crate::attachments::AttachmentSnapshot::Error { retry_in }
+                if retry_in != Duration::MAX =>
+            {
+                self.pending_attachment_preview = Some(path.to_string());
+            }
+            crate::attachments::AttachmentSnapshot::Error { .. } => {}
+        }
+        cx.notify();
+    }
+
+    fn has_image_attachment(&self, path: &str) -> bool {
+        self.rows.iter().any(|row| {
+            matches!(
+                &row.kind,
+                RowKind::User { attachments, .. }
+                    if attachments.iter().any(|attachment| {
+                        attachment.is_image && attachment.path == path
+                    })
+            )
+        })
     }
 
     /// One wake-up per errored source: after the backoff elapses, a notify
@@ -4884,34 +4937,24 @@ impl Transcript {
         )
     }
 
-    /// Live reasoning block (issue #31), styled as a compact activity row.
-    /// The latest line acts as the live summary; expanding reveals the complete
-    /// provider stream without putting it in a heavy card.
+    /// Show activity without exposing the provider's private reasoning text.
     fn render_reasoning_block(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let expanded = self.reasoning_expanded;
-        let visible_text = reasoning_preview(&self.reasoning_text, 1)?;
+        if !self.reasoning_active {
+            return None;
+        }
         let theme = Theme::of(cx).clone();
-        let full_text = expanded.then(|| self.reasoning_text.clone());
         Some(
             div()
                 .w_full()
                 .flex()
-                .flex_col()
                 .child(
                     div()
-                        .id("reasoning-toggle")
                         .h(px(TOOL_ACTIVITY_HEADER_HEIGHT))
                         .px(px(4.0))
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap(px(9.0))
-                        .cursor_pointer()
-                        .hover(|el| el.text_color(theme.text))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.reasoning_expanded = !this.reasoning_expanded;
-                            cx.notify();
-                        }))
                         .child(
                             crate::icons::icon(crate::icons::THINKING)
                                 .size(px(14.0))
@@ -4921,33 +4964,11 @@ impl Transcript {
                             div()
                                 .min_w_0()
                                 .flex_1()
-                                .truncate()
                                 .text_size(px(10.5))
                                 .text_color(theme.text_muted)
-                                .child(SharedString::from(visible_text)),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_size(px(11.0))
-                                .text_color(theme.text_faint)
-                                .child(SharedString::from(if expanded { "▾" } else { "▸" })),
+                                .child(SharedString::from("Thinking…")),
                         ),
                 )
-                .when_some(full_text, |el, text| {
-                    el.child(
-                        div()
-                            .ml(px(10.0))
-                            .pl(px(13.0))
-                            .pb(px(8.0))
-                            .border_l_1()
-                            .border_color(crate::theme::hairline(0.08))
-                            .text_size(px(12.0))
-                            .line_height(px(18.0))
-                            .text_color(theme.text_muted)
-                            .child(SharedString::from(text)),
-                    )
-                })
                 .into_any_element(),
         )
     }
@@ -6297,9 +6318,20 @@ impl Transcript {
                             } => Some(path.clone()),
                             _ => None,
                         }?;
+                        let openable = is_workspace_relative_tool_path(&path);
+                        let is_image_attachment = self.has_image_attachment(&path);
                         let open_handler = self.workspace_file_handler(cx);
                         let (file_icon, file_tint) = crate::icons::file_icon_for_path(&path);
                         let label = path.rsplit('/').next().unwrap_or(&path).to_string();
+                        let (file_text, file_wash, file_border) = if openable {
+                            (
+                                theme.file_ref_text,
+                                theme.file_ref_wash,
+                                theme.file_ref_text.opacity(0.28),
+                            )
+                        } else {
+                            (theme.text_muted, theme.input_bg, theme.border)
+                        };
                         Some(
                             div()
                                 .id(SharedString::from(format!("{key}-file-open")))
@@ -6311,21 +6343,29 @@ impl Transcript {
                                 .py(px(1.5))
                                 .rounded(px(5.0))
                                 .border_1()
-                                .border_color(theme.accent.opacity(0.28))
-                                .bg(theme.accent.opacity(0.10))
+                                .border_color(file_border)
+                                .bg(file_wash)
                                 .text_size(px(10.5))
                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme.accent)
-                                .cursor_pointer()
-                                .hover(|s| s.bg(theme.accent.opacity(0.18)))
-                                .on_click(move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    open_handler(path.clone(), None, cx);
+                                .text_color(file_text)
+                                .when(openable, |el| {
+                                    el.cursor_pointer().hover(|s| s.bg(file_text.opacity(0.18)))
                                 })
+                                .when(is_image_attachment, |el| {
+                                    el.cursor_pointer().hover(|s| s.bg(theme.surface_raised))
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    if openable {
+                                        open_handler(path.clone(), None, cx);
+                                    } else if is_image_attachment {
+                                        this.open_attachment_preview(&path, window, cx);
+                                    }
+                                }))
                                 .child(
                                     crate::icons::icon(file_icon)
                                         .size(px(11.0))
-                                        .text_color(file_tint.unwrap_or(theme.accent)),
+                                        .text_color(file_tint.unwrap_or(file_text)),
                                 )
                                 .child(SharedString::from(label))
                                 .into_any_element(),
@@ -6571,7 +6611,7 @@ impl Transcript {
 
 /// A sent message's text with its file-mention chips. The same recipe as the
 /// markdown renderer's inline code (`flat_text_element`): chip ranges shape in
-/// the mono font at accent-derived `code_text`, [`StyledText`] supplies wrapped glyph
+/// the mono font at monochrome `code_text`, [`StyledText`] supplies wrapped glyph
 /// geometry through its layout handle, and a canvas paints the rounded
 /// `code_wash` *beneath* the glyphs — so chips wrap, clip, and scroll exactly
 /// like the text they decorate.
@@ -7700,6 +7740,10 @@ fn entry_fingerprint(entry: &SessionMessageEntry, pending: bool) -> u64 {
 impl Render for Transcript {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _child = crate::perf::child_frame(crate::perf::ChildView::Transcript);
+        if self.attachment_preview_focus_pending && self.attachment_preview.is_some() {
+            self.attachment_preview_focus_pending = false;
+            window.focus(&self.attachment_preview_focus, cx);
+        }
         // Live row ids let `perf` prune counters of rows that disappeared;
         // skipped entirely when the window-stats knob is off.
         if crate::perf::rows_enabled() {
@@ -7776,6 +7820,7 @@ impl Render for Transcript {
                 move |_, cx| {
                     weak.update(cx, |this, cx| {
                         this.attachment_preview = None;
+                        this.pending_attachment_preview = None;
                         cx.notify();
                     })
                     .ok();
@@ -7790,6 +7835,21 @@ impl Render for Transcript {
 mod tests {
     use super::*;
     use komet_doc::MessagePart;
+
+    #[test]
+    fn only_safe_workspace_paths_are_openable_from_tool_chips() {
+        for path in [
+            "/home/user/.komet/uploads/image.png",
+            "../outside.rs",
+            "src/../outside.rs",
+            ".git/config",
+            "C:/repo/src/main.rs",
+            "src\\main.rs",
+        ] {
+            assert!(!is_workspace_relative_tool_path(path), "{path}");
+        }
+        assert!(is_workspace_relative_tool_path("crates/ui/src/main.rs"));
+    }
 
     // ---- streaming parse wiring (the transcript side, not the parser) ----
 
@@ -9290,20 +9350,6 @@ mod tests {
             response: Arc::new(output_lines("ok", OUTPUT_DETAIL_MAX_LINES)),
         };
         assert!(journal_section_visible(Some(&ready)));
-    }
-
-    #[test]
-    fn reasoning_preview_keeps_the_latest_meaningful_lines_bounded() {
-        assert_eq!(
-            reasoning_preview("First line\nSecond line\nThird line", 2).as_deref(),
-            Some("Second line\nThird line")
-        );
-        assert_eq!(
-            reasoning_preview("First line\nSecond line\nThird line", 1).as_deref(),
-            Some("Third line")
-        );
-        assert_eq!(reasoning_preview("\n  \n", 2), None);
-        assert_eq!(reasoning_preview("A line", 0), None);
     }
 
     #[test]

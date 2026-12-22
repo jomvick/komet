@@ -709,7 +709,6 @@ mod tests {
         let mut settings = UiSettings::load(dir.path());
         settings.custom_themes.push(crate::settings::CustomTheme {
             name: "sky".into(),
-            accent_color: crate::settings::AccentColor::default(),
             preset: crate::settings::ThemePreset::Komet,
             wallpaper_path: Some(live.to_string_lossy().into_owned()),
             wallpaper_scope: WallpaperScope::default(),

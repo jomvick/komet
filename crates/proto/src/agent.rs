@@ -24,6 +24,8 @@ pub enum HarnessId {
     Cline,
     /// Qoder CLI, driven over ACP (`qoder --acp`).
     Qoder,
+    /// Perch agent, driven over ACP (`perch acp`).
+    Perch,
     Antigravity,
     Muse,
     Copilot,
@@ -38,7 +40,7 @@ impl HarnessId {
     /// Every production integration plus the test double, in display order.
     /// Exhaustive matrices (capabilities, golden tests) iterate this so a new
     /// variant cannot silently skip its explicit decision.
-    pub const ALL: [HarnessId; 15] = [
+    pub const ALL: [HarnessId; 16] = [
         HarnessId::ClaudeCode,
         HarnessId::Codex,
         HarnessId::Cursor,
@@ -49,6 +51,7 @@ impl HarnessId {
         HarnessId::Opencode,
         HarnessId::Cline,
         HarnessId::Qoder,
+        HarnessId::Perch,
         HarnessId::Antigravity,
         HarnessId::Muse,
         HarnessId::Copilot,
@@ -68,6 +71,7 @@ impl HarnessId {
             HarnessId::Opencode => "opencode",
             HarnessId::Cline => "cline",
             HarnessId::Qoder => "qoder",
+            HarnessId::Perch => "perch",
             HarnessId::Antigravity => "antigravity",
             HarnessId::Muse => "muse",
             HarnessId::Copilot => "copilot",
@@ -88,6 +92,7 @@ impl HarnessId {
             "opencode" | "open-code" => Some(HarnessId::Opencode),
             "cline" => Some(HarnessId::Cline),
             "qoder" => Some(HarnessId::Qoder),
+            "perch" => Some(HarnessId::Perch),
             "antigravity" | "agy" => Some(HarnessId::Antigravity),
             "muse" => Some(HarnessId::Muse),
             "copilot" | "github-copilot" => Some(HarnessId::Copilot),
@@ -109,6 +114,7 @@ impl HarnessId {
             HarnessId::Opencode => "OpenCode",
             HarnessId::Cline => "Cline",
             HarnessId::Qoder => "Qoder",
+            HarnessId::Perch => "Perch",
             HarnessId::Antigravity => "Antigravity CLI",
             HarnessId::Muse => "Muse",
             HarnessId::Copilot => "GitHub Copilot",
@@ -131,8 +137,29 @@ pub struct CustomAcpAgent {
     pub args: Vec<String>,
     #[serde(default)]
     pub env_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_list_command: Option<CustomAcpCommand>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_login_command: Option<CustomAcpCommand>,
     #[serde(default = "custom_agent_enabled")]
     pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomAcpCommand {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomAcpAccount {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub active: bool,
 }
 
 fn custom_agent_enabled() -> bool {
@@ -401,7 +428,7 @@ pub enum SandboxLevel {
 use std::path::PathBuf;
 
 /// Provider-native sandbox options riding [`RunRequest`] — one slot per
-/// harness family, mirroring Paseo's provider-options table. Exactly the
+/// harness family. Exactly the
 /// fields each harness natively understands; strict (`deny_unknown_fields`)
 /// so a typo'd option fails at the wire instead of silently no-op'ing on
 /// the agent side.
@@ -531,8 +558,7 @@ impl SandboxOptions {
     }
 }
 
-/// Codex sandbox table (Paseo `codex` provider options). Note Paseo's
-/// semantics: `approval_policy: "never"` only removes prompts — access is
+/// Codex sandbox table. Semantics: `approval_policy: "never"` only removes prompts — access is
 /// governed by `sandbox_mode`, never by the approval policy.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -552,13 +578,13 @@ pub struct CodexSandbox {
     pub writable_roots: Vec<PathBuf>,
     #[serde(default)]
     pub network_access: bool,
-    /// Paseo's `webSearch` enum (`disabled|cached|indexed|live`). Bool input is
+    /// `webSearch` enum (`disabled|cached|indexed|live`). Bool input is
     /// accepted for compatibility (`true` → `live`, `false` → `disabled`); the
     /// Codex wire only carries a bool, so anything non-`disabled` maps to
     /// `webSearch: true` (the CLI has no cached/indexed gradient).
     #[serde(default)]
     pub web_search: WebSearch,
-    /// Paseo's `features` object (`name → true|false|policy object`). An input
+    /// `features` object (`name → true|false|policy object`). An input
     /// array of names (`["shell"]`) deserializes to all-enabled entries; the
     /// mapper emits the object form so `network_proxy`-style policies survive.
     #[serde(default)]
@@ -575,7 +601,7 @@ pub struct CodexSandbox {
     pub shell_env_policy: Option<ShellEnvPolicy>,
 }
 
-/// Paseo `webSearch`: `"disabled" | "cached" | "indexed" | "live"`, with bool
+/// `webSearch`: `"disabled" | "cached" | "indexed" | "live"`, with bool
 /// compatibility (`true` → `live`, `false` → `disabled`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -616,7 +642,7 @@ impl<'de> Deserialize<'de> for WebSearch {
     }
 }
 
-/// Paseo `features`: map of feature name → `true | false | policy object`.
+/// `features`: map of feature name → `true | false | policy object`.
 /// Deserializes from an array of names (all enabled) for legacy/table inputs.
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
 pub struct CodexFeatures(pub BTreeMap<String, CodexFeature>);
@@ -666,13 +692,13 @@ impl<'de> Deserialize<'de> for CodexFeatures {
     }
 }
 
-/// Paseo feature value: `true | false | policy object`. Untagged so the wire
+/// Feature value: `true | false | policy object`. Untagged so the wire
 /// carries the bare bool or the bare policy object (no `{"Enabled": …}` wrap).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum CodexFeature {
     Enabled(bool),
-    /// Opaque policy object (e.g. Paseo's `network_proxy` routing policy) —
+    /// Opaque policy object (e.g. a `network_proxy` routing policy) —
     /// forwarded verbatim on the wire.
     Policy(serde_json::Value),
 }
@@ -691,9 +717,9 @@ pub enum SandboxMode {
 pub enum ApprovalPolicy {
     /// `"never"` removes prompts only; [`SandboxMode`] still gates access.
     Never,
-    /// Paseo `untrusted` — the agent proposes but does not run.
+    /// `untrusted` — the agent proposes but does not run.
     Untrusted,
-    /// Paseo `on-request` — prompts shown for confirmation.
+    /// `on-request` — prompts shown for confirmation.
     OnRequest,
     Granular {
         ask: Vec<String>,
@@ -752,7 +778,7 @@ impl<'de> Deserialize<'de> for ApprovalPolicy {
     }
 }
 
-/// Claude Code sandbox settings (Paseo `claude` provider options), mirroring
+/// Claude Code sandbox settings, mirroring
 /// Claude's `settings.permissions` surface.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -768,7 +794,7 @@ pub struct ClaudeSandbox {
     /// without prompting, while immediately denying file writes.
     #[serde(default)]
     pub automation_read_only: bool,
-    /// Paseo `enabled`: explicit sandbox on/off switch. `Some(false)` turns the
+    /// Explicit sandbox on/off switch. `Some(false)` turns the
     /// whole Claude sandbox translation OFF (no permission table, no settings
     /// sandbox) — the other fields become no-ops. Absent/`true` = enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -858,18 +884,18 @@ pub struct NetworkSandbox {
     pub allowed_hosts: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub denied_hosts: Vec<String>,
-    /// Paseo `strictAllowlist`: when true, hosts NOT in `allowed_hosts` are
+    /// `strictAllowlist`: when true, hosts NOT in `allowed_hosts` are
     /// denied (deny-by-default networking). Forwarded to the Claude settings
     /// sandbox `network.strictAllowlist` key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strict_allowlist: Option<bool>,
 }
 
-/// OpenCode permission table (Paseo `opencode` provider options).
+/// OpenCode permission table.
 ///
 /// `bash.patterns` is an ORDERED pattern map: matching walks insertion order
 /// and the LAST matching key wins, with a trailing `"*"` entry acting as
-/// fallback (`"*": "ask"` is Paseo's canonical default). Stored as
+/// fallback (`"*": "ask"` is the canonical default). Stored as
 /// `Vec<(String, Perm)>` rather than a std map so document order survives a
 /// wire round-trip — reordering would silently change semantics.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -2954,7 +2980,7 @@ mod tests {
 
     #[test]
     fn codex_web_search_enum_and_bool_compat() {
-        // Paseo enum strings.
+        // Enum strings.
         let cached: CodexSandbox = serde_json::from_str(r#"{"webSearch":"cached"}"#).unwrap();
         assert_eq!(cached.web_search, WebSearch::Cached);
         assert!(cached.web_search.wire_bool());

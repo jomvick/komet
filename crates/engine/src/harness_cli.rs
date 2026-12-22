@@ -350,6 +350,8 @@ fn install_source(harness: HarnessId) -> Option<InstallSource> {
         // The recommended install is Qoder's own script; the CLI's built-in
         // updater works for both script and npm installs.
         HarnessId::Qoder => InstallSource::SelfUpdate(&["update"]),
+        // Perch's installer and updater are not integrated in Komet.
+        HarnessId::Perch => return None,
         HarnessId::CustomAcp => return None,
         HarnessId::Mock => return None,
     })
@@ -387,6 +389,7 @@ fn executable(harness: HarnessId) -> &'static str {
         HarnessId::Copilot => "copilot",
         HarnessId::Cline => "cline",
         HarnessId::Qoder => "qoder",
+        HarnessId::Perch => "perch",
         HarnessId::CustomAcp => "custom ACP",
         HarnessId::Mock => "mock",
     }

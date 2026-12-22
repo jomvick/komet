@@ -16,8 +16,8 @@ use crate::constants::{COMPACTION_SUMMARY_MAX_BYTES, CompactionSummaryPolicy, MS
 /// non-empty line, nothing more. The per-part 4KB cap (c951c3e) bounded each
 /// part but not the session — chat 1b65e93d measured 917KB (85%) of a 1MB doc
 /// in capped outputs across 426 tool parts (docs/sync.md). Full outputs
-/// live in the optional output sidecar behind `output_ref`; t3code ships an 84-char
-/// summary, so 160 is generous.
+/// live in the optional output sidecar behind `output_ref`; a sub-100-char
+/// summary is typical elsewhere, so 160 is generous.
 pub const TOOL_OUTPUT_SUMMARY_MAX: usize = 160;
 
 /// The doc-resident form of a tool output (session document schema; the R2
@@ -291,7 +291,7 @@ pub enum MessagePart {
         permission_kind: komet_proto::PermissionKind,
         summary: String,
         choices: Vec<komet_proto::PermissionChoice>,
-        /// Provider-native dynamic actions (Paseo `AgentPermissionAction[]`);
+        /// Provider-native dynamic actions (`AgentPermissionAction[]`-shaped);
         /// empty → UI falls back to the fixed Deny/Allow(/AllowAlways) set.
         #[serde(default)]
         actions: Vec<komet_proto::AgentPermissionAction>,

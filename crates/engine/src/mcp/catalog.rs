@@ -321,13 +321,26 @@ impl McpCatalog {
             ToolDef {
                 name: "add_custom_acp_agent".into(),
                 title: "Add a custom ACP agent".into(),
-                description: "Add or update a local command that implements the Agent Client Protocol. Komet will show it in Settings after approval. Pass an executable and arguments separately; shell command strings are not interpreted. Environment variable NAMES may be listed, never their secret values. This change requires Komet user approval.".into(),
+                description: "Add or update a local command that implements the Agent Client Protocol. Komet will show it in Settings after approval. Pass an executable and arguments separately; shell command strings are not interpreted. Optional accountListCommand and accountLoginCommand objects configure local account discovery and sign-in. Environment variable NAMES may be listed, never their secret values. This change requires Komet user approval.".into(),
                 input_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
                         "id": {"type": "string"}, "name": {"type": "string"},
                         "command": {"type": "string"}, "args": {"type": "array", "items": {"type": "string"}},
-                        "envNames": {"type": "array", "items": {"type": "string"}}
+                        "envNames": {"type": "array", "items": {"type": "string"}},
+                        "accountListCommand": {"$ref": "#/$defs/customAcpCommand"},
+                        "accountLoginCommand": {"$ref": "#/$defs/customAcpCommand"}
+                    },
+                    "$defs": {
+                        "customAcpCommand": {
+                            "type": "object",
+                            "properties": {
+                                "command": {"type": "string"},
+                                "args": {"type": "array", "items": {"type": "string"}}
+                            },
+                            "required": ["command"],
+                            "additionalProperties": false
+                        }
                     },
                     "required": ["id", "name", "command"], "additionalProperties": false
                 }),
@@ -358,7 +371,7 @@ impl McpCatalog {
             ToolDef {
                 name: "komet.install_skill".into(),
                 title: "Install a Komet skill".into(),
-                description: "Install Markdown skill instructions into Komet's private skills directory. Komet-launched agents can use it; no Claude/Codex/OpenCode or other CLI config files are changed. Keep content under 128 KiB. This action requires Komet user approval.".into(),
+                description: "Store Markdown skill instructions in Komet's private skills directory. Skills are not included in agent prompts or copied to agent CLI config files. Keep content under 128 KiB. This action requires Komet user approval.".into(),
                 input_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -731,6 +744,26 @@ impl McpCatalog {
             }
             "list_spaces" => Ok(serde_json::json!({"spaces": self.host.list_spaces()})),
             "add_custom_acp_agent" => {
+                let account_list_command = input
+                    .get("accountListCommand")
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|error| {
+                        CatalogError::ExecutionFailed(format!(
+                            "invalid accountListCommand: {error}"
+                        ))
+                    })?;
+                let account_login_command = input
+                    .get("accountLoginCommand")
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|error| {
+                        CatalogError::ExecutionFailed(format!(
+                            "invalid accountLoginCommand: {error}"
+                        ))
+                    })?;
                 let agent = crate::custom_acp::CustomAcpAgent {
                     id: string_arg(&input, "id")?.trim().to_ascii_lowercase(),
                     name: string_arg(&input, "name")?.trim().to_owned(),
@@ -757,6 +790,8 @@ impl McpCatalog {
                                 .collect()
                         })
                         .unwrap_or_default(),
+                    account_list_command,
+                    account_login_command,
                     enabled: true,
                 };
                 let agents = self

@@ -12,9 +12,10 @@ impl Shell {
     /// Visible pane width for a docked (non-takeover) pane: the 70% cap from
     /// the drag path, and never enough to squeeze the main chat away.
     pub(super) fn fitted_pane_width(viewport: f32, sidebar: f32, stored: f32) -> f32 {
+        // `workspace` reserves 8px left + 8px right margin + 2px border (18px).
         let max = RIGHT_PANE_MAX
             .min(viewport * 0.7)
-            .min((viewport - sidebar - MAIN_COLUMN_MIN).max(RIGHT_PANE_MIN));
+            .min((viewport - sidebar - MAIN_COLUMN_MIN - 18.0).max(RIGHT_PANE_MIN));
         stored.clamp(RIGHT_PANE_MIN, max.max(RIGHT_PANE_MIN))
     }
 
@@ -38,11 +39,10 @@ impl Shell {
         if !self.right_pane_open(cx) {
             0.0
         } else if self.right_pane_expanded {
-            // Takeover: everything right of the sidebar; the conversation
-            // column (flex_1) collapses to zero behind it. Rides the sidebar's
-            // width tween so a sidebar toggle mid-takeover stays seamless.
+            // Takeover: everything right of the sidebar inside `workspace`
+            // (which has 8px left/right margins + 2px border = 18px).
             let sidebar_now = self.eval_tween(self.sidebar_tween, self.sidebar_target());
-            (self.viewport_width - sidebar_now).max(RIGHT_PANE_MIN)
+            (self.viewport_width - sidebar_now - 18.0).max(RIGHT_PANE_MIN)
         } else {
             // A pane that fit a wide window must give way when it shrinks:
             // cap it to 70% (same rule as the drag) and leave the main chat
@@ -261,6 +261,19 @@ impl Shell {
                                     }
                                 });
                             }
+                            BrowserSurfaceEvent::HandOffToAgent { url, title } => {
+                                let label = if title.trim().is_empty() {
+                                    url.clone()
+                                } else {
+                                    format!("{title} — {url}")
+                                };
+                                let prompt = format!(
+                                    "Look at what is currently displayed in the Komet browser ({label}) using your browser inspection tools (screenshot/snapshot) and respond to what you see."
+                                );
+                                this.composer.update(cx, |composer, cx| {
+                                    composer.submit_text(prompt, cx);
+                                });
+                            }
                             BrowserSurfaceEvent::CloseConfirmed => {
                                 this.complete_browser_close(&browser_key, cx);
                             }
@@ -415,7 +428,7 @@ impl Shell {
                 window,
                 move |this: &mut Self, _, event, window, cx| match event {
                     FilesEvent::OpenFile(path) => {
-                        this.add_file_surface(path.clone(), None, window, cx)
+                        this.add_file_surface(path.clone(), None, None, window, cx)
                     }
                     FilesEvent::TitleChanged => cx.notify(),
                     FilesEvent::FileRenamed { .. } => cx.notify(),
@@ -447,11 +460,13 @@ impl Shell {
         &mut self,
         path: String,
         line: Option<u32>,
+        chat_id: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let panel_key = self.panel_key(cx);
-        let lookup = (panel_key.clone(), path.clone());
+        let context_chat_id = chat_id.unwrap_or_else(|| panel_key.clone());
+        let lookup = (panel_key.clone(), context_chat_id.clone(), path.clone());
         if let Some(id) = self.file_surface_keys.get(&lookup).copied() {
             let surface = RightSurface::File(id);
             self.set_right_active(surface, cx);
@@ -469,7 +484,7 @@ impl Shell {
         let file = cx.new(|cx| {
             FilesSurface::new_editor(
                 self.state.clone(),
-                panel_key.clone(),
+                context_chat_id.clone(),
                 path.clone(),
                 self.settings.files_autosave_delay_ms,
                 self.settings.files_editor_font_size,
@@ -479,15 +494,27 @@ impl Shell {
             )
         });
         let event_panel_key = panel_key.clone();
+        let event_chat_id = context_chat_id.clone();
         let sub = cx.subscribe_in(
             &file,
             window,
             move |this: &mut Self, _, event, window, cx| match event {
-                FilesEvent::OpenFile(path) => this.add_file_surface(path.clone(), None, window, cx),
+                FilesEvent::OpenFile(path) => this.add_file_surface(
+                    path.clone(),
+                    None,
+                    Some(event_chat_id.clone()),
+                    window,
+                    cx,
+                ),
                 FilesEvent::TitleChanged => cx.notify(),
-                FilesEvent::FileRenamed { old_path, new_path } => {
-                    this.rename_file_surface(id, &event_panel_key, old_path, new_path, cx)
-                }
+                FilesEvent::FileRenamed { old_path, new_path } => this.rename_file_surface(
+                    id,
+                    &event_panel_key,
+                    &event_chat_id,
+                    old_path,
+                    new_path,
+                    cx,
+                ),
                 FilesEvent::WordWrapChanged(word_wrap) => {
                     this.set_files_word_wrap(*word_wrap, window, cx)
                 }
@@ -518,6 +545,7 @@ impl Shell {
         &mut self,
         id: u64,
         panel_key: &str,
+        chat_id: &str,
         old_path: &str,
         new_path: &str,
         cx: &mut Context<Self>,
@@ -526,10 +554,17 @@ impl Shell {
             return;
         }
         self.file_surface_paths.insert(id, new_path.to_string());
+        self.file_surface_keys.remove(&(
+            panel_key.to_string(),
+            chat_id.to_string(),
+            old_path.to_string(),
+        ));
         self.file_surface_keys
-            .remove(&(panel_key.to_string(), old_path.to_string()));
-        self.file_surface_keys
-            .entry((panel_key.to_string(), new_path.to_string()))
+            .entry((
+                panel_key.to_string(),
+                chat_id.to_string(),
+                new_path.to_string(),
+            ))
             .or_insert(id);
         cx.notify();
     }
@@ -1007,7 +1042,7 @@ impl Shell {
     /// an external browser. Reuses an existing tab for the same PR number.
     pub(super) fn open_pull_request_surface(
         &mut self,
-        surface_data: super::github::PullRequestSurface,
+        surface_data: super::overview::PullRequestSurface,
         cx: &mut Context<Self>,
     ) {
         self.open_right_pane(cx);

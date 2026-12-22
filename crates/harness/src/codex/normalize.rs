@@ -515,8 +515,8 @@ pub(crate) fn notification_thread_id(method: &str, params: &Value) -> Option<Str
 /// How a notification addressed to a REGISTERED child thread is handled.
 ///
 /// Exported and pure so the table can be asserted directly. The shape (and
-/// the fail-open default) is load-bearing: two shipped bugs in t3code's codex
-/// runtime came from a catch-all that swallowed everything a child emitted —
+/// the fail-open default) is load-bearing: two shipped bugs in this runtime
+/// came from a catch-all that swallowed everything a child emitted —
 /// a child's `error` vanished (the agent card stayed running forever) and a
 /// swallowed `serverRequest/resolved` left the parent's approvals stuck.
 ///

@@ -117,6 +117,14 @@ pub fn descriptor_enabled(descriptor: &HarnessDescriptor) -> bool {
         .unwrap_or_else(|| default_enabled().contains(&descriptor.id))
 }
 
+fn custom_acp_descriptor_enabled(
+    installed: bool,
+    has_enabled_agent: bool,
+    registry_enabled: bool,
+) -> bool {
+    installed && has_enabled_agent && registry_enabled
+}
+
 fn describe(harness: &dyn Harness) -> HarnessDescriptor {
     HarnessDescriptor {
         id: harness.id(),
@@ -573,6 +581,10 @@ impl HarnessRegistry {
     /// Catalog for `ListHarnesses` — never forces a lazy resolve.
     pub fn descriptors(&self) -> Vec<HarnessDescriptor> {
         let enabled = self.enabled_set();
+        let custom_agent_enabled = crate::custom_acp::CustomAcpStore::load_default()
+            .list()
+            .iter()
+            .any(|agent| agent.enabled);
         let slots = self.slots();
         self.order()
             .iter()
@@ -589,7 +601,15 @@ impl HarnessRegistry {
                     },
                     None => return None,
                 };
-                descriptor.enabled = Some(enabled.contains(id));
+                descriptor.enabled = Some(if *id == HarnessId::CustomAcp {
+                    custom_acp_descriptor_enabled(
+                        descriptor.installed,
+                        custom_agent_enabled,
+                        enabled.contains(id),
+                    )
+                } else {
+                    enabled.contains(id)
+                });
                 Some(descriptor)
             })
             .collect()
@@ -957,6 +977,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn custom_acp_is_offered_only_when_an_enabled_profile_exists() {
+        assert!(custom_acp_descriptor_enabled(true, true, true));
+        assert!(!custom_acp_descriptor_enabled(true, false, true));
+        assert!(!custom_acp_descriptor_enabled(false, true, true));
+        assert!(!custom_acp_descriptor_enabled(true, true, false));
+    }
+
+    #[test]
     fn lazy_slot_lists_without_resolving() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let registry = HarnessRegistry::new();
@@ -1043,6 +1071,7 @@ mod tests {
         );
         assert!(registry.resolve(HarnessId::Mock).is_ok());
         assert!(registry.resolve(HarnessId::ClaudeCode).is_ok());
+        assert!(registry.resolve(HarnessId::Perch).is_err());
         // A codex-configured chat resolves the right harness (construction is
         // cheap; CLI discovery is deferred to models()/run()).
         let codex = registry.resolve(HarnessId::Codex).unwrap();

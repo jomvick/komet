@@ -382,19 +382,6 @@ impl Shell {
     }
 
     pub(super) fn open_settings(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
-        // Recreate per visit: the page's ListHarnesses load re-probes which
-        // CLIs are installed, so installing one shows up on the next open. Not
-        // while a sign-in is running — the browser-wait poll lives on that page,
-        // and dropping it stopped the only thing that noticed the login landing,
-        // leaving the authorized account unsaved.
-        if section == SettingsSection::Providers
-            && !self
-                .providers_page
-                .as_ref()
-                .is_some_and(|page| page.read(cx).has_login_in_flight())
-        {
-            self.providers_page = None;
-        }
         if section != SettingsSection::General {
             self.pending_general_anchor = None;
         }
@@ -501,10 +488,13 @@ impl Shell {
     }
 
     fn settings_section_entered(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
-        if section == SettingsSection::Usage
-            && let Some(page) = &self.usage_page
-        {
-            page.update(cx, |page, cx| page.on_shown(cx));
+        if section == SettingsSection::Usage {
+            if let Some(page) = &self.usage_page {
+                page.update(cx, |page, cx| page.on_shown(cx));
+            }
+        } else if self.usage_page.is_none() && self.state.read(cx).engine().is_some() {
+            let state = self.state.clone();
+            self.usage_page = Some(cx.new(|cx| UsagePage::new(state, cx)));
         }
     }
 

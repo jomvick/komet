@@ -263,7 +263,7 @@ mod tests {
 
     #[test]
     fn preserves_pattern_order_and_last_match_semantics() {
-        // Paseo canonical default: "*" FIRST as fallback, more specific
+        // Canonical default: "*" FIRST as fallback, more specific
         // patterns after — the LAST match wins.
         let p = perms(
             vec![

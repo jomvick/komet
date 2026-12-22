@@ -69,6 +69,7 @@ pub fn interaction_surface(id: HarnessId) -> HarnessInteractionSurface {
         | HarnessId::Pi
         | HarnessId::Cline
         | HarnessId::Qoder
+        | HarnessId::Perch
         | HarnessId::CustomAcp => acp_surface(SubagentSurface::TaggedIfEmitted),
         HarnessId::Antigravity => HarnessInteractionSurface {
             // `ask_question` reaches the user as a visible notice only: `agy -p`
@@ -222,6 +223,18 @@ pub fn capabilities(id: HarnessId) -> HarnessCapabilities {
             usage: UsageCapability {
                 surface: UsageSurface::MeasuredOnly,
                 source: "Komet-measured turns (no quota endpoint, no counter)".into(),
+            },
+        },
+        HarnessId::Perch => HarnessCapabilities {
+            // Komet has no Perch account store, switching, or sign-in flow.
+            accounts: AccountMode::MonoAccount,
+            identity: IdentityCapability {
+                detection: IdentityDetection::NotExposed,
+                source: "No Perch account detection or login integration in Komet".into(),
+            },
+            usage: UsageCapability {
+                surface: UsageSurface::MeasuredOnly,
+                source: "Komet-measured turns (no quota endpoint or counter)".into(),
             },
         },
         HarnessId::Copilot => HarnessCapabilities {

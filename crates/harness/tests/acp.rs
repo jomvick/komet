@@ -28,6 +28,18 @@ fn fixture_path() -> PathBuf {
     path
 }
 
+#[cfg(unix)]
+fn no_models_fixture_path() -> PathBuf {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("custom-acp-empty-model-list.sh");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+        .expect("make fake ACP fixture executable");
+    path
+}
+
 fn harness() -> AcpHarness {
     AcpHarness::grok().with_executable(fixture_path())
 }
@@ -186,6 +198,8 @@ async fn checks_an_unsaved_custom_agent_and_returns_its_models() {
         command: fixture_path().to_string_lossy().into_owned(),
         args: Vec::new(),
         env_names: Vec::new(),
+        account_list_command: None,
+        account_login_command: None,
         enabled: true,
     };
 
@@ -197,6 +211,29 @@ async fn checks_an_unsaved_custom_agent_and_returns_its_models() {
         models.iter().any(|model| model.label == "Grok 4.5"),
         "the check should return the model advertised by ACP: {models:?}"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn custom_agent_without_model_discovery_uses_its_default_model() {
+    let agent = CustomAcpAgent {
+        id: "fake-custom-agent".into(),
+        name: "Fake ACP".into(),
+        command: no_models_fixture_path().to_string_lossy().into_owned(),
+        args: Vec::new(),
+        env_names: Vec::new(),
+        account_list_command: None,
+        account_login_command: None,
+        enabled: true,
+    };
+
+    let models = AcpHarness::check_custom_agent(&agent)
+        .await
+        .expect("an ACP agent with no advertised model list should use its default");
+
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].id, "default");
+    assert_eq!(models[0].label, "Default");
 }
 
 async fn run_to_end(
@@ -462,7 +499,7 @@ async fn question_shaped_requests_bridge_to_the_input_panel() {
 
 #[tokio::test]
 async fn permission_requests_block_on_the_permission_bridge() {
-    // Paseo parity: a real tool permission (allow/reject kinds) is NEVER
+    // A real tool permission (allow/reject kinds) is NEVER
     // auto-accepted — it blocks on the engine's permission bridge and the
     // bridge's choice (here AllowAlways) is translated to the matching
     // allow_always optionId on the wire.

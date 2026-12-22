@@ -109,56 +109,6 @@ where
     Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
-/// Accent color used by the installed UI palette. Indigo is the shipped default.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum AccentColor {
-    #[default]
-    Indigo,
-    Blue,
-    Violet,
-    Teal,
-    Green,
-    Orange,
-    Rose,
-}
-
-impl AccentColor {
-    pub const ALL: [Self; 7] = [
-        Self::Indigo,
-        Self::Blue,
-        Self::Violet,
-        Self::Teal,
-        Self::Green,
-        Self::Orange,
-        Self::Rose,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Indigo => "Indigo",
-            Self::Blue => "Blue",
-            Self::Violet => "Violet",
-            Self::Teal => "Teal",
-            Self::Green => "Green",
-            Self::Orange => "Orange",
-            Self::Rose => "Rose",
-        }
-    }
-
-    pub fn hue(self) -> f32 {
-        match self {
-            Self::Indigo => 0.68,
-            Self::Blue => 0.59,
-            Self::Violet => 0.78,
-            Self::Teal => 0.48,
-            Self::Green => 0.38,
-            Self::Orange => 0.08,
-            Self::Rose => 0.96,
-        }
-    }
-}
-
 /// Original Komet palettes organized around familiar editor-theme moods.
 /// Labels are references for discovery; every Komet palette is authored here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -195,8 +145,8 @@ impl ThemePreset {
     }
 }
 
-/// A look the user saved from the current accent, palette family and wallpaper,
-/// shown next to the built-in presets.
+/// A look the user saved from the current palette family and wallpaper, shown
+/// next to the built-in presets.
 ///
 /// The image is copied under `{data_dir}/themes/` and this theme owns that copy,
 /// so replacing or removing the live wallpaper never blanks a saved theme.
@@ -204,20 +154,11 @@ impl ThemePreset {
 #[serde(rename_all = "camelCase")]
 pub struct CustomTheme {
     pub name: String,
-    pub accent_color: AccentColor,
     pub preset: ThemePreset,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wallpaper_path: Option<String>,
     #[serde(default)]
     pub wallpaper_scope: wallpaper::WallpaperScope,
-}
-
-fn lenient_accent<'de, D>(deserializer: D) -> Result<AccentColor, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = serde_json::Value::deserialize(deserializer)?;
-    Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
 fn lenient_theme_preset<'de, D>(deserializer: D) -> Result<ThemePreset, D::Error>
@@ -320,13 +261,10 @@ pub struct UiSettings {
     /// Light/dark preference. Defaults to following the OS.
     #[serde(deserialize_with = "deserialize_appearance")]
     pub appearance: crate::appearance::AppearanceMode,
-    /// User-selected interface accent; defaults to the familiar indigo.
-    #[serde(deserialize_with = "lenient_accent")]
-    pub accent_color: AccentColor,
     /// Curated color-family preset, independent from light/dark mode.
     #[serde(deserialize_with = "lenient_theme_preset")]
     pub theme_preset: ThemePreset,
-    /// Looks saved from the current accent, palette family and wallpaper.
+    /// Looks saved from the current palette family and wallpaper.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub custom_themes: Vec<CustomTheme>,
     /// Name of the saved theme currently applied, for the picker's selection.
@@ -479,7 +417,6 @@ impl Default for UiSettings {
             terminal_scrollback_lines: TERMINAL_SCROLLBACK_DEFAULT,
             keymap: KeymapConfig::default(),
             appearance: crate::appearance::AppearanceMode::default(),
-            accent_color: AccentColor::default(),
             theme_preset: ThemePreset::default(),
             custom_themes: Vec::new(),
             active_custom_theme: None,
@@ -876,11 +813,9 @@ mod tests {
                 ..KeymapConfig::default()
             },
             appearance: crate::appearance::AppearanceMode::Light,
-            accent_color: AccentColor::Indigo,
             theme_preset: ThemePreset::TokyoNight,
             custom_themes: vec![CustomTheme {
                 name: "My theme".into(),
-                accent_color: AccentColor::Rose,
                 preset: ThemePreset::Dracula,
                 wallpaper_path: Some("/themes/aurora.webp".into()),
                 wallpaper_scope: wallpaper::WallpaperScope::Window,

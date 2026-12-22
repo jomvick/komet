@@ -3225,7 +3225,7 @@ impl ComposerInput {
         self.line_height = px(INPUT_LINE_HEIGHT);
 
         // Chips read as inline code: the markdown renderer's recipe (mono font
-        // + `code_text` violet) over the rounded `code_wash` painted beneath.
+        // + monochrome `code_text` over the rounded `code_wash` painted beneath.
         let (chip_font, chip_color) = {
             let theme = Theme::of(cx);
             (gpui::font(theme.font_mono.clone()), theme.code_text)
@@ -6775,8 +6775,8 @@ impl Composer {
         // drive native CLI sandbox flags, Cursor passes `sandbox` through the
         // shim into SDK params, Cline maps Full access natively via
         // `auto_approve` while ReadOnly/WorkspaceWrite ride the Komet-side
-        // ACP permission bridge, and Hermes/Pi/Qoder have no native sandbox
-        // so the bridge IS their access control.
+        // ACP permission bridge, and Hermes/Pi/Qoder/Perch have no native
+        // sandbox so the bridge IS their access control.
         let harness_supports_sandbox = resolved.harness.as_ref().is_none_or(|h| {
             !matches!(
                 h,
@@ -6787,6 +6787,7 @@ impl Composer {
                     | komet_proto::HarnessId::Antigravity
                     | komet_proto::HarnessId::Cline
                     | komet_proto::HarnessId::Qoder
+                    | komet_proto::HarnessId::Perch
             )
         });
         let sandbox_options = if harness_supports_sandbox {
@@ -6873,7 +6874,7 @@ impl Composer {
                 }
 
                 // Resolve the working directory: existing chats keep theirs;
-                // new chats run per the checkout plan (t3code env-mode): the
+                // new chats run per the checkout plan: the
                 // space's folder as-is, an EXISTING worktree of the picked ref
                 // (a plain cwd override — multiple sessions share one
                 // worktree), or a fresh isolated worktree created off the
@@ -7166,6 +7167,7 @@ impl Composer {
                     | komet_proto::HarnessId::Antigravity
                     | komet_proto::HarnessId::Cline
                     | komet_proto::HarnessId::Qoder
+                    | komet_proto::HarnessId::Perch
             )
         });
         let sandbox_options = if harness_supports_sandbox {
@@ -7636,8 +7638,8 @@ impl Composer {
         decision: komet_proto::PermissionChoice,
         cx: &mut Context<Self>,
     ) {
-        // AllowAlways(Pattern/Chat) must MUTATE the sandbox table (Paseo
-        // updatedPermissions), not just answer once: chat-scope always-allow
+        // AllowAlways(Pattern/Chat) must MUTATE the sandbox table
+        // (updatedPermissions), not just answer once: chat-scope always-allow
         // lifts the session's bash fallback for OpenCode and auto-approves
         // Codex.
         let updated = match &decision {
@@ -8037,7 +8039,7 @@ impl Composer {
             .into_any_element()
     }
 
-    /// Paseo `PermissionRequestCard` (agent-stream/view.tsx): a surface card —
+    /// A surface card —
     /// title, muted description, tool-input detail, then a row of provider
     /// actions (fallback: Deny danger + Allow primary). Allow-always rides as
     /// an extra secondary action and persists via `updated_permissions`.
@@ -8059,7 +8061,7 @@ impl Composer {
         let countdown =
             permission_countdown_label(chrono::Utc::now().timestamp_millis(), expires_at);
 
-        // Title / description split, Paseo-style: the kind names WHAT runs,
+        // Title / description split: the kind names WHAT runs,
         // the summary stays the one-line ask.
         let detail_line = match &kind {
             komet_proto::PermissionKind::Command { cmdline } => Some(cmdline.clone()),
@@ -8067,7 +8069,7 @@ impl Composer {
             _ => None,
         };
 
-        // Provider-native actions win (Paseo: `request.actions` when
+        // Provider-native actions win (`request.actions` when
         // non-empty); otherwise derive from the fixed choice set.
         let mut resolved_actions: Vec<(String, String, bool)> = Vec::new(); // (id, label, is_allow)
         if !actions.is_empty() {
@@ -8246,7 +8248,7 @@ impl Composer {
                 ),
         );
 
-        // Detail (command / path), Paseo ToolCallDetailsContent analog.
+        // Detail (command / path) — the tool-call details analog.
         // Monospace: this is code/a path, not prose. Each line is a fixed-
         // height truncated row so a multi-line argv cannot blow the card.
         if let Some(detail) = &detail_line {
@@ -8362,7 +8364,7 @@ impl Composer {
                                 .hover(|s| s.opacity(0.85))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     // AllowAlways(Pattern/Chat) must MUTATE the
-                                    // sandbox table (Paseo updatedPermissions),
+                                    // sandbox table (updatedPermissions),
                                     // not just answer once. Chat-scope always-
                                     // allow lifts the session's bash fallback to
                                     // allow for OpenCode and auto-approves Codex.
@@ -8674,14 +8676,53 @@ impl Render for Composer {
         let container = container.when_some(prompt_queue_summary(queue_len), |el, label| {
             el.child(
                 div()
+                    .id("composer-prompt-queue")
                     .mt(px(6.0))
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.surface_raised.opacity(0.45))
+                    .px(px(8.0))
+                    .py(px(6.0))
                     .child(
                         div()
-                            .px(px(12.0))
-                            .text_size(px(11.0))
-                            .line_height(px(15.0))
-                            .text_color(theme.text_muted)
-                            .child(label),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px(px(4.0))
+                            .pb(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.text)
+                                    .child("Prompt queue"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(theme.text_muted)
+                                            .child(label),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("composer-queue-clear")
+                                            .cursor_pointer()
+                                            .text_size(px(10.5))
+                                            .text_color(theme.text_faint)
+                                            .hover(|s| s.text_color(theme.danger))
+                                            .child("Clear")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.prompt_queue.clear();
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
                     )
                     .child(queue_rows),
             )

@@ -73,7 +73,7 @@ use crate::transcript::{
     Transcript, TranscriptEvent,
 };
 
-mod github;
+mod overview;
 mod spaces;
 mod tabs;
 
@@ -237,10 +237,11 @@ pub(super) struct DropConfirm {
 pub struct Shell {
     state: Entity<AppState>,
     transcript: Entity<Transcript>,
-    /// A file link clicked from an agent response. Rendering owns the window,
-    /// so the subscription stores the intent until it can open and focus the
-    /// corresponding editor surface on this frame.
-    pending_workspace_file: Option<(String, Option<u32>)>,
+    /// A file link clicked from an agent response, with its source chat so
+    /// secondary transcripts open files in the correct workspace.
+    /// Rendering owns the window, so the subscription stores the intent until
+    /// it can open and focus the corresponding editor surface on this frame.
+    pending_workspace_file: Option<(String, Option<u32>, Option<String>)>,
     composer: Entity<Composer>,
     automation_return: Option<(String, String)>,
     global_search_open: bool,
@@ -263,14 +264,13 @@ pub struct Shell {
     /// the transcript's bottom clearance, and the jump pill's anchor (the
     /// same one-frame lag every fade here rides).
     bottom_stack: std::rc::Rc<std::cell::Cell<f32>>,
-    /// The sidebar's archived accordion (t3code Sidebar): OPEN by default
+    /// The sidebar's archived accordion: OPEN by default
     /// (user request), session-transient. `archived_shown` pages the
     /// expanded list ("Show more" reveals another page).
     pub(super) archived_open: bool,
     pub(super) archived_shown: usize,
     /// Archived slim row under the pointer — swaps its time label for the
-    /// Unarchive affordance and restores the dimmed harness mark (t3code's
-    /// settled-row hover).
+    /// Unarchive affordance and restores the dimmed harness mark (settled-row hover).
     pub(super) archived_hover: Option<String>,
     /// "All projects" grouped view: space IDs whose folder is expanded.
     /// Absent = collapsed (the default on first launch); persisted in
@@ -295,7 +295,7 @@ pub struct Shell {
     right_plus: popover::Popup<()>,
     /// Titlebar GitHub control: its dropdown + the checkout's status.
     github_menu: popover::Popup<()>,
-    github: github::GitHubHeader,
+    github: overview::GitHubHeader,
     /// Diff surfaces by id — each tab its own [`Changes`] viewer with its own
     /// scope/base pick and diff watch (multiple diff panels, user request).
     diffs: std::collections::HashMap<u64, Entity<Changes>>,
@@ -321,7 +321,7 @@ pub struct Shell {
     subagent_subs: std::collections::HashMap<u64, Subscription>,
     subagent_seq: u64,
     /// Pull request detail surfaces opened from Overview PR links.
-    pull_requests: std::collections::HashMap<u64, github::PullRequestSurface>,
+    pull_requests: std::collections::HashMap<u64, overview::PullRequestSurface>,
     pr_seq: u64,
     /// One Servo browser surface per chat/panel key. Dropping the entity stops
     /// its RPC client and terminates the child browser engine.
@@ -333,11 +333,11 @@ pub struct Shell {
     /// its file watcher and every in-flight workspace request.
     files: std::collections::HashMap<String, Entity<FilesSurface>>,
     files_subs: std::collections::HashMap<String, Subscription>,
-    /// One independent editor/tree per opened workspace file. IDs are global
-    /// while the lookup key keeps a file tab scoped to its chat panel.
+    /// One independent editor/tree per opened workspace file. IDs are global;
+    /// lookup keys include both the chat panel and its workspace context.
     file_surfaces: std::collections::HashMap<u64, Entity<FilesSurface>>,
     file_surface_paths: std::collections::HashMap<u64, String>,
-    file_surface_keys: std::collections::HashMap<(String, String), u64>,
+    file_surface_keys: std::collections::HashMap<(String, String, String), u64>,
     file_surface_subs: std::collections::HashMap<u64, Subscription>,
     file_surface_seq: u64,
     pending_file_closes: std::collections::HashSet<RightSurface>,
@@ -426,7 +426,7 @@ pub struct Shell {
     /// The sidebar's workspace (device) switcher dropdown.
     devices_menu: popover::Popup<()>,
     /// Chat id whose STATUS CORNER is under the pointer — just that corner
-    /// swaps to the archive button (t3code's settle-on-hover); hovering the
+    /// swaps to the archive button (settle-on-hover); hovering the
     /// row body leaves the status readable.
     chat_status_hover: Option<String>,
     /// Scroll position of the sidebar lists region (drives its edge fades).
@@ -599,8 +599,12 @@ impl Shell {
         let transcript_events = cx.subscribe(
             &transcript,
             |this: &mut Shell, _, event: &TranscriptEvent, cx| match event {
-                TranscriptEvent::OpenWorkspaceFile { path, line } => {
-                    this.pending_workspace_file = Some((path.clone(), *line));
+                TranscriptEvent::OpenWorkspaceFile {
+                    path,
+                    line,
+                    chat_id,
+                } => {
+                    this.pending_workspace_file = Some((path.clone(), *line, chat_id.clone()));
                     cx.notify();
                 }
                 TranscriptEvent::OpenSubagent {
@@ -796,7 +800,7 @@ impl Shell {
             right_terminal_event_sub: None,
             right_plus: popover::Popup::default(),
             github_menu: popover::Popup::default(),
-            github: github::GitHubHeader::default(),
+            github: overview::GitHubHeader::default(),
             diffs: std::collections::HashMap::new(),
             diff_subs: std::collections::HashMap::new(),
             diff_seq: 0,
@@ -2001,11 +2005,11 @@ impl Render for Shell {
         // `crate::perf`). Inactive windows are throttled to ~30 fps by gpui, so
         // their intervals are excluded rather than scored as missed.
         let _frame = crate::perf::frame(window.is_window_active());
-        if let Some((path, line)) = self.pending_workspace_file.take() {
+        if let Some((path, line, chat_id)) = self.pending_workspace_file.take() {
             if !self.right_pane_open(cx) {
                 self.toggle_right_pane(cx);
             }
-            self.add_file_surface(path, line, window, cx);
+            self.add_file_surface(path, line, chat_id, window, cx);
         }
         if self.window_close_pending && self.all_file_edits_flushed(cx) {
             self.window_close_pending = false;

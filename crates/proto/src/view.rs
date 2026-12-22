@@ -634,7 +634,7 @@ pub mod dot {
 // Checkout selection (new sessions)
 // ---------------------------------------------------------------------------
 
-/// Where a new session runs (t3code's env-mode: `local | worktree`).
+/// Where a new session runs (`local | worktree`).
 ///
 /// "Current worktree" is deliberately **not** a third mode — it is `Local` when
 /// the picked ref already happens to be materialized as a worktree, in which
@@ -679,7 +679,7 @@ pub fn checkout_plan(kind: CheckoutKind, picked: Option<&crate::RepoRef>) -> Che
     }
 }
 
-/// Label of the checkout-kind trigger (t3code `resolveEnvModeLabel`).
+/// Label of the checkout-kind trigger.
 pub fn checkout_label(kind: CheckoutKind, picked: Option<&crate::RepoRef>) -> &'static str {
     match kind {
         CheckoutKind::NewWorktree => "New worktree",

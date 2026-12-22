@@ -1183,7 +1183,7 @@ impl Repos {
     }
 
     /// Switch the checkout at `cwd` (a main folder OR a linked worktree) to
-    /// `ref_name` — the t3code `switchRef` port: an existing local branch is
+    /// `ref_name` — an existing local branch is
     /// checked out directly; a remote-only branch gets a local tracking
     /// branch (`checkout --track origin/<ref>`). A dirty tree or a branch
     /// already checked out in another worktree fails with git's own message.

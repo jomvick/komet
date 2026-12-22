@@ -513,9 +513,7 @@ pub struct FlatText {
     pub file_ranges: Vec<Range<usize>>,
 }
 
-/// Inline-code tint (round 9): the original is neutral (chat-view.tsx mdTheme
-/// Inline-code text follows the selected UI accent, with a tone chosen for the
-/// current appearance so it remains readable on the message surface.
+/// Inline code is monochrome; only indexed file links use the indigo tokens.
 pub fn inline_code_text(theme: &Theme) -> Hsla {
     theme.code_text
 }
@@ -576,11 +574,13 @@ fn flatten_runs_weighted(runs: &[InlineRun], theme: &Theme, base_weight: FontWei
             .link
             .as_deref()
             .is_some_and(|url| url.starts_with(super::parser::WORKSPACE_FILE_SCHEME));
-        // Inline code reads as the selected accent (see `inline_code_text`);
-        // indexed workspace file pills and links take Komet's accent color;
-        // everything else stays the monochrome foreground.
+        // Keep indigo exclusive to indexed workspace file references.
         let color = if is_file_link || is_link {
-            theme.accent
+            if is_file_link {
+                theme.file_ref_text
+            } else {
+                theme.accent
+            }
         } else if run.style.code {
             inline_code_text(theme)
         } else {
@@ -716,8 +716,8 @@ fn flat_text_element(
     let file_ranges = flat.file_ranges.clone();
     let flat_text = flat.text.clone();
     let wash = inline_code_wash(theme);
-    let file_wash = theme.accent.opacity(0.11);
-    let file_border = theme.accent.opacity(0.28);
+    let file_wash = theme.file_ref_wash;
+    let file_border = theme.file_ref_text.opacity(0.28);
     let sel_wash = selection_wash(theme);
     let underlay = canvas(
         |_, _, _| (),
@@ -1340,7 +1340,7 @@ mod tests {
         );
         // Adjacent code runs merge into ONE wash box; separated ones don't.
         assert_eq!(flat.code_ranges, vec![4..9, 14..17]);
-        // Code text is the violet tint; the square run background is gone
+        // Inline code is monochrome; the square run background is gone
         // (the rounded wash is painted by the canvas underlay instead).
         assert_eq!(flat.runs[1].color, inline_code_text(&theme));
         assert_eq!(flat.runs[1].background_color, None);
@@ -1358,6 +1358,28 @@ mod tests {
             token_color(HighlightKind::Keyword, &theme)
         );
         assert_ne!(token_color(HighlightKind::Comment, &theme), theme.text);
+    }
+
+    #[test]
+    fn indexed_file_links_keep_the_indigo_module_tint() {
+        let theme = Theme::dark();
+        let flat = flatten_runs(
+            &[InlineRun {
+                text: "src/theme.rs".into(),
+                style: InlineStyle {
+                    code: true,
+                    link: Some(format!(
+                        "{}src/theme.rs",
+                        super::super::parser::WORKSPACE_FILE_SCHEME
+                    )),
+                    ..Default::default()
+                },
+            }],
+            &theme,
+            false,
+        );
+        assert_eq!(flat.runs[0].color, theme.file_ref_text);
+        assert_eq!(flat.file_ranges, vec![0..12]);
     }
 
     #[test]

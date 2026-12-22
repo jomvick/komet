@@ -1,4 +1,4 @@
-//! Permission bridge end-to-end (Paseo parity, plan Task 4):
+//! Permission bridge end-to-end:
 //!
 //! - `ask_blocks_until_permit`: a harness blocked on
 //!   `RunControls.request_permission` parks the run with a `Permission`

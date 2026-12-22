@@ -17,7 +17,7 @@
 //! - syntax highlight reuses the markdown tokenizer per diff line, computed
 //!   time-sliced on the background executor and applied as paint-only run
 //!   colors (layout never changes);
-//! - scopes (t3code parity): *Working tree* rides the watch stream; *Branch
+//! - scopes: *Working tree* rides the watch stream; *Branch
 //!   changes* (vs a selectable base ref, default branch preselected) and
 //!   *Latest turn* fetch one-shot `GetCheckoutDiff` captures, refreshed when
 //!   the watch checksum says the tree moved.
@@ -503,7 +503,7 @@ pub fn uncommitted_label(count: usize) -> String {
     }
 }
 
-/// What the pane diffs against (t3code's scope dropdown).
+/// What the pane diffs against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DiffScope {
     /// Uncommitted changes vs HEAD — the live watch stream.
@@ -1774,7 +1774,7 @@ impl Changes {
     }
 
     /// Collapse every file section, or expand them all when everything is
-    /// already shut (the toolbar's fold button, t3code parity). Steady-state
+    /// already shut (the toolbar's fold button). Steady-state
     /// writes — no per-row tween arming, the whole list just snaps. List
     /// splices run bottom-up over the OLD ranges (each is O(log n)), then
     /// the row model rebuilds wholesale; the scroll anchor rides the
@@ -2533,7 +2533,7 @@ impl Changes {
     }
 
     /// `{branch} → {base ⌄}` — which ref the branch scope compares against
-    /// (t3code's ref strip), inlined into the pane header. Branch scope only.
+    /// (the ref strip), inlined into the pane header. Branch scope only.
     fn render_ref_selector(&mut self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.scope != DiffScope::Branch {
             return None;

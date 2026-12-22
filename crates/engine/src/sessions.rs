@@ -1357,13 +1357,16 @@ impl SessionsEngine {
         &self,
         agent: crate::custom_acp::CustomAcpAgent,
     ) -> Result<Vec<crate::custom_acp::CustomAcpAgent>, String> {
+        let enabled = agent.enabled;
         let agents = crate::custom_acp::CustomAcpStore::load_default().save(agent)?;
         self.inner
             .registry
             .invalidate_models(komet_proto::HarnessId::CustomAcp);
-        self.inner
-            .registry
-            .set_enabled(komet_proto::HarnessId::CustomAcp, true)?;
+        if enabled {
+            self.inner
+                .registry
+                .set_enabled(komet_proto::HarnessId::CustomAcp, true)?;
+        }
         Ok(agents)
     }
 
@@ -1767,7 +1770,6 @@ impl SessionsEngine {
             Vec::new()
         };
         request.mcp = None;
-        inject_komet_skills_for_run(harness_id, &mut request.prompt);
         // Project-less chats store cwd `~` (the creating device can't know the
         // host's home); expand it here, on the host, where the run spawns.
         request.cwd = expand_home(&request.cwd);
@@ -2688,7 +2690,7 @@ impl SessionsEngine {
         Ok(true)
     }
 
-    /// Resolve a pending permission request (Paseo `respondToPermission`).
+    /// Resolve a pending permission request.
     /// Returns `false` when no such request is pending (unknown id, run
     /// already settled, or the decision raced a dead run).
     pub fn respond_permission(
@@ -4763,60 +4765,6 @@ async fn drive_run(
             }
         });
     }
-}
-
-/// Expose Komet-installed skills (`Origin::Komet` in `~/.komet/skills/`) to an
-/// agent only for this Komet-launched run — never writing to any agent CLI's
-/// own config directories.
-fn inject_komet_skills_for_run(harness_id: HarnessId, prompt: &mut String) {
-    let Some(home) = komet_harness::platform::home_dir() else {
-        return;
-    };
-    let skills_dir = komet_harness::ext::komet_skills_dir(&home);
-    let mut items = std::collections::BTreeMap::new();
-    komet_harness::ext::scan_komet_skills_at(&skills_dir, &mut items);
-    if items.is_empty() {
-        return;
-    }
-    let overlay_path = komet_harness::ext::default_overlay_path();
-    let overlay = komet_harness::ext::ExtOverlay::load(&overlay_path)
-        .unwrap_or_else(|_| komet_harness::ext::ExtOverlay::empty(&overlay_path));
-    let mut lines = Vec::new();
-    for item in items.into_values() {
-        if !item.available_to(harness_id) {
-            continue;
-        }
-        if overlay.decision(
-            komet_harness::ext::ExtKind::Skill,
-            komet_harness::ext::Origin::Komet,
-            harness_id,
-            &item.id,
-        ) == Some(false)
-        {
-            continue;
-        }
-        let skill_md = skills_dir.join(&item.id).join("SKILL.md");
-        let desc = item
-            .detail
-            .as_deref()
-            .filter(|d| !d.is_empty())
-            .unwrap_or("Komet-installed skill");
-        lines.push(format!(
-            "- {} ({}): {} — read {} when relevant",
-            item.name,
-            item.id,
-            desc,
-            skill_md.display()
-        ));
-    }
-    if lines.is_empty() {
-        return;
-    }
-    let block = format!(
-        "<komet-skills>\nKomet-installed skills available for this session:\n{}\n</komet-skills>\n\n",
-        lines.join("\n")
-    );
-    prompt.insert_str(0, &block);
 }
 
 #[cfg(test)]

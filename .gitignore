@@ -25,3 +25,6 @@ crates/harness/tests/fixtures/fake-acp-*.sh
 .hoplite/
 .freebuff/
 .aider*
+
+# Perch agent local state
+.perch/

@@ -23,7 +23,7 @@ use gpui_base::slider::{
 use crate::appearance::{self, AppearanceMode, AppearanceState};
 use crate::composer::{ComposerInput, ComposerInputEvent};
 use crate::icons::icon;
-use crate::settings::{AccentColor, CustomTheme, ThemePreset, UiSettings, wallpaper, widgets};
+use crate::settings::{CustomTheme, ThemePreset, UiSettings, wallpaper, widgets};
 use crate::theme::Theme;
 
 pub struct AppearancePage {
@@ -121,7 +121,7 @@ impl AppearancePage {
         cx.notify();
     }
 
-    /// Save the current accent, palette family and wallpaper as a named theme.
+    /// Save the current palette family and wallpaper as a named theme.
     /// The image is copied under `{data_dir}/themes/`, so the saved theme keeps
     /// it even after the live wallpaper is replaced or removed.
     fn save_theme(&mut self, cx: &mut Context<Self>) {
@@ -162,7 +162,6 @@ impl AppearancePage {
         };
         let saved = CustomTheme {
             name: name.clone(),
-            accent_color: appearance::accent_color(cx),
             preset: appearance::theme_preset(cx),
             wallpaper_path: image.map(|path| path.to_string_lossy().into_owned()),
             wallpaper_scope: wallpaper::scope(cx),
@@ -770,7 +769,6 @@ impl Render for AppearancePage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx).clone();
         let current = appearance::mode(cx);
-        let current_accent = appearance::accent_color(cx);
         let current_preset = appearance::theme_preset(cx);
         let wallpaper_path = wallpaper::path(cx);
         let has_wallpaper = wallpaper_path.is_some();
@@ -795,7 +793,7 @@ impl Render for AppearancePage {
         let preset_cards: Vec<AnyElement> = ThemePreset::ALL
             .into_iter()
             .map(|preset| {
-                let palette = Theme::preview_for(theme.appearance, preset, current_accent);
+                let palette = Theme::preview_for(theme.appearance, preset);
                 widgets::option_card(
                     &theme,
                     preset.label(),
@@ -835,8 +833,7 @@ impl Render for AppearancePage {
                 .into_iter()
                 .enumerate()
                 .map(|(index, saved)| {
-                    let palette =
-                        Theme::preview_for(theme.appearance, saved.preset, saved.accent_color);
+                    let palette = Theme::preview_for(theme.appearance, saved.preset);
                     let image = saved
                         .wallpaper_path
                         .as_deref()
@@ -1090,48 +1087,6 @@ impl Render for AppearancePage {
                             .child(widgets::field_label(&theme, "Mode"))
                             .child(widgets::option_card_row().children(cards)),
                     )
-                    .when(!self.embedded, |column| {
-                        column.child(
-                            div()
-                            .mt(px(24.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(12.0))
-                            .child(widgets::field_label(&theme, "Accentuation"))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(10.0))
-                                    .children(AccentColor::ALL.into_iter().map(|color| {
-                                        let selected = color == current_accent;
-                                        let swatch = gpui::hsla(color.hue(), 0.78, 0.56, 1.0);
-                                        div()
-                                            .id(SharedString::from(format!("accent-{}", color.label().to_lowercase())))
-                                            .size(px(30.0))
-                                            .rounded_full()
-                                            .border_2()
-                                            .border_color(if selected { theme.text } else { theme.border })
-                                            .bg(swatch)
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .when(selected, |el| el.child(
-                                                div()
-                                                    .text_size(px(13.0))
-                                                    .font_weight(gpui::FontWeight::BOLD)
-                                                    .text_color(theme.on_accent)
-                                                    .child("✓"),
-                                            ))
-                                            .on_click(cx.listener(move |_, _, _, cx| {
-                                                appearance::set_accent_color(color, cx);
-                                                appearance::set_active_custom(None, cx);
-                                                cx.notify();
-                                            }))
-                                    })),
-                            )
-                    )
                     .child(
                         div()
                             .mt(px(24.0))
@@ -1191,7 +1146,6 @@ impl Render for AppearancePage {
                                     div().mt(px(2.0)).text_size(px(12.0)).text_color(theme.danger_muted).child(error))))
                             ,
                     )
-                    })
                     .child(
                         div()
                             .mt(px(24.0))
@@ -1238,7 +1192,7 @@ impl Render for AppearancePage {
                                 div()
                                     .text_size(px(12.0))
                                     .text_color(theme.text_muted)
-                                    .child("Your saved themes include their palette, accent, and wallpaper."),
+                                    .child("Your saved themes include their palette and wallpaper."),
                             )
                             .when(self.saving_theme, |el| {
                                 el.child(self.render_theme_save_row(&theme, cx))
@@ -1314,8 +1268,8 @@ mod tests {
             for b in &ThemePreset::ALL[index + 1..] {
                 for appearance in [Appearance::Dark, Appearance::Light] {
                     let (a, b) = (
-                        Theme::preview_for(appearance, *a, AccentColor::Indigo),
-                        Theme::preview_for(appearance, *b, AccentColor::Indigo),
+                        Theme::preview_for(appearance, *a),
+                        Theme::preview_for(appearance, *b),
                     );
                     let distinct = (a.bg.h - b.bg.h).abs() > 0.01
                         || (a.bg.s - b.bg.s).abs() > 0.005
