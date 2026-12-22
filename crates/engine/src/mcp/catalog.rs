@@ -680,13 +680,11 @@ impl McpCatalog {
                 name.to_ascii_lowercase().as_str(),
                 "composio_composio_multi_execute_tool" | "composio_multi_execute_tool"
             )
+            && !composio_batch_allowed(&input, allowed_slugs)
         {
-            if !composio_batch_allowed(&input, allowed_slugs) {
-                return Err(CatalogError::ExecutionFailed(
-                    "Composio multi-execute includes a tool not authorized for this automation"
-                        .into(),
-                ));
-            }
+            return Err(CatalogError::ExecutionFailed(
+                "Composio multi-execute includes a tool not authorized for this automation".into(),
+            ));
         }
         // Outils browser : un seul chemin — le pont vers la surface visible.
         if tool.name.starts_with("browser_") {
@@ -1759,19 +1757,20 @@ mod tests {
             .await
             .expect("create automation");
         let id = result["id"].as_str().expect("automation id");
-        let saved = host.saved.lock().unwrap();
-        assert_eq!(saved.len(), 1);
-        assert_eq!(saved[0].id, id);
-        assert_eq!(
-            saved[0].owner_environment_id,
-            crate::environments::LOCAL_ENV_ID
-        );
-        assert_eq!(
-            saved[0].targets[0].environment_id,
-            crate::environments::LOCAL_ENV_ID
-        );
-        assert_eq!(saved[0].mode, AutomationMode::Edit);
-        drop(saved);
+        {
+            let saved = host.saved.lock().unwrap();
+            assert_eq!(saved.len(), 1);
+            assert_eq!(saved[0].id, id);
+            assert_eq!(
+                saved[0].owner_environment_id,
+                crate::environments::LOCAL_ENV_ID
+            );
+            assert_eq!(
+                saved[0].targets[0].environment_id,
+                crate::environments::LOCAL_ENV_ID
+            );
+            assert_eq!(saved[0].mode, AutomationMode::Edit);
+        }
 
         let listed = catalog
             .execute("komet.list_automations", serde_json::json!({}))

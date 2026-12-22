@@ -640,8 +640,7 @@ impl UsageStore {
                 (None, None, None)
             };
 
-        let mut quota_samples: HashMap<String, Vec<(DateTime<Utc>, Vec<AgentUsageWindow>)>> =
-            HashMap::new();
+        let mut quota_samples: QuotaSamples = HashMap::new();
         if !quota_buckets.is_empty() {
             self.for_each::<QuotaSample>(QUOTA_FILE, |sample| {
                 let bucket = sample.bucket();
@@ -748,8 +747,10 @@ pub struct UsageReportData {
     pub rate_limits_day: Option<HashMap<HarnessId, u64>>,
     pub rate_limits_week: Option<HashMap<HarnessId, u64>>,
     pub rate_limits_month: Option<HashMap<HarnessId, u64>>,
-    pub quota_samples: HashMap<String, Vec<(DateTime<Utc>, Vec<AgentUsageWindow>)>>,
+    pub quota_samples: QuotaSamples,
 }
+
+pub type QuotaSamples = HashMap<String, Vec<(DateTime<Utc>, Vec<AgentUsageWindow>)>>;
 
 #[derive(Default)]
 struct DetailAcc {

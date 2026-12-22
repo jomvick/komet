@@ -1972,7 +1972,7 @@ fn parse_gh_review_comments(json: &[u8]) -> Vec<GitHubReviewComment> {
         let mut chars = value.chars();
         let mut truncated: String = chars.by_ref().take(limit).collect();
         if chars.next().is_some() {
-            truncated.push_str("…");
+            truncated.push('…');
         }
         truncated
     }

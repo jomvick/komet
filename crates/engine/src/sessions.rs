@@ -1385,6 +1385,7 @@ impl SessionsEngine {
     /// Per-run localhost Komet MCP. Bind failure is visible then the run
     /// continues without internal tools — the agent's own MCP config is
     /// unaffected.
+    #[allow(clippy::too_many_arguments)] // engine assembly seam, not a public API
     async fn start_internal_mcp(
         &self,
         chat_id: &str,
