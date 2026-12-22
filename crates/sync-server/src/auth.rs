@@ -337,7 +337,7 @@ mod tests {
         let mut revoked_b = session_b.revoked().unwrap();
 
         assert!(auth.revoke(&client_a.id).unwrap());
-        assert_eq!(*revoked_a.borrow_and_update(), true);
+        assert!(*revoked_a.borrow_and_update());
         assert!(!*revoked_b.borrow_and_update());
         assert!(auth.authorize(&token_a).is_none());
         assert_eq!(
