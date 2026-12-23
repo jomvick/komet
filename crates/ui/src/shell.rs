@@ -276,9 +276,6 @@ pub struct Shell {
     /// Absent = collapsed (the default on first launch); persisted in
     /// `UiSettings::expanded_spaces` and pruned with the spaces.
     pub(super) expanded_spaces: std::collections::HashSet<String>,
-    /// Last selected session per project, kept visible when its project is
-    /// collapsed even after another session becomes active.
-    pub(super) collapsed_space_sessions: std::collections::HashMap<String, String>,
     /// Space/filter keys whose session list has been expanded past the 5-row cap.
     pub(super) show_all_sessions: std::collections::HashSet<String>,
     /// Lazy panes: no entity (and no RPC) until first opened.
@@ -910,7 +907,6 @@ impl Shell {
             boot,
             data_dir,
             expanded_spaces: settings.expanded_spaces.clone(),
-            collapsed_space_sessions: std::collections::HashMap::new(),
             show_all_sessions: std::collections::HashSet::new(),
             settings,
             panels: SessionPanels::default(),

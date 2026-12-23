@@ -611,9 +611,6 @@ pub enum RowKind {
         cause: Option<komet_proto::RunCause>,
         exit_code: Option<i32>,
     },
-    /// A settled non-completion note. Persisted message status drives it, so
-    /// "Interrompu" survives a restart even when no Error chip exists.
-    Interrupted { label: SharedString },
     /// A mid-chat model switch, recorded by the engine as a `System` entry
     /// the moment `setChatConfig` lands (zcode's permanent "Model switched
     /// A → B" divider — visible from the switch, not deferred to the next
@@ -864,7 +861,6 @@ fn row_kind_tag(kind: &RowKind) -> &'static str {
         RowKind::QuestionRow { .. } => "question",
         RowKind::PermissionRow { .. } => "permission",
         RowKind::ErrorChip { .. } => "error",
-        RowKind::Interrupted { .. } => "interrupted",
         RowKind::AgentSwitch { .. } => "agent_switch",
         RowKind::ModelSwitch { .. } => "model_switch",
         RowKind::Compaction { .. } => "compaction",
@@ -1554,21 +1550,6 @@ pub fn rows_for_entry(
         &mut group_ix,
         group_last_part_ix,
     );
-
-    // The final state stays visible after reload: message status is persisted
-    // in the doc, so an interrupted turn does not silently look complete.
-    if entry.status == Some(MessageStatus::Aborted) {
-        rows.push(Row {
-            id: format!("{}#interrupted", entry.id).into(),
-            version: 1,
-            turn_start: false,
-            kind: RowKind::Interrupted {
-                label: "Interrompu".into(),
-            },
-            entry_id: entry_id.clone(),
-            timestamp: None,
-        });
-    }
 
     if let Some(first) = rows.first_mut() {
         first.turn_start = true;
@@ -5411,72 +5392,6 @@ impl Transcript {
             } => self.render_error_chip(
                 &row.id, message, kind, detail, *retryable, *cause, *exit_code, &theme, cx,
             ),
-            RowKind::Interrupted { label } => div()
-                .w_full()
-                .min_h(px(48.0))
-                .px(px(10.0))
-                .py(px(7.0))
-                .rounded(px(9.0))
-                .border_1()
-                .border_color(theme.warning.opacity(0.16))
-                .bg(theme.warning.opacity(0.05))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(9.0))
-                .child(
-                    div()
-                        .size(px(22.0))
-                        .rounded(px(6.0))
-                        .bg(theme.warning.opacity(0.11))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            crate::icons::icon(crate::icons::STOP)
-                                .size(px(12.0))
-                                .text_color(theme.warning_muted),
-                        ),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme.warning_muted)
-                                .child(label.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(theme.text_muted)
-                                .child("Resend the last prompt to continue."),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("interrupted-retry")
-                        .flex_none()
-                        .px(px(8.0))
-                        .py(px(5.0))
-                        .rounded(px(6.0))
-                        .bg(crate::theme::wash(0.07))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(crate::theme::wash(0.13)))
-                        .text_size(px(11.0))
-                        .text_color(theme.text)
-                        .on_click(|_, window: &mut Window, cx: &mut App| {
-                            window.dispatch_action(Box::new(ErrorRetryTurn), cx);
-                        })
-                        .child("Retry last prompt"),
-                )
-                .into_any_element(),
             RowKind::AgentSwitch { switch } => Self::switch_line(switch, &theme),
             RowKind::ModelSwitch {
                 from_model,

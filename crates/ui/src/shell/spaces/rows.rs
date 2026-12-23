@@ -1446,17 +1446,6 @@ impl Shell {
         };
 
         let selected = self.state.read(cx).selected_chat.clone();
-        if let Some(selected_id) = selected.as_deref()
-            && let Some(group) = groups.iter().find(|group| {
-                group
-                    .sessions
-                    .iter()
-                    .any(|(_, chat, _, _)| chat.id == selected_id)
-            })
-        {
-            self.collapsed_space_sessions
-                .insert(group.id.clone(), selected_id.to_string());
-        }
         let mut elements: Vec<AnyElement> = Vec::new();
 
         if !self.settings.project_tree_expanded {
@@ -1494,83 +1483,57 @@ impl Shell {
             elements.push(header);
 
             if is_collapsed {
-                let pinned_session = self
-                    .collapsed_space_sessions
-                    .get(&group.id)
-                    .map(String::as_str);
-                if let Some((status, chat, folder, branch)) = group
-                    .sessions
-                    .into_iter()
-                    .find(|(_, chat, _, _)| pinned_session == Some(chat.id.as_str()))
-                {
-                    elements.push(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .pb(px(4.0))
-                            .child(self.render_grouped_session_row(
-                                status,
-                                chat,
-                                folder,
-                                branch,
-                                selected.as_deref(),
-                                now,
-                                theme,
-                                window,
-                                cx,
-                            ))
-                            .into_any_element(),
-                    );
-                }
+                // A collapsed project shows its header only: no session rows,
+                // not even the selected one. Pinning the active session here
+                // made the collapse look like it did nothing.
+                continue;
+            }
+            if group.sessions.is_empty() {
+                // Placeholder: "No conversations yet"
+                elements.push(
+                    div()
+                        .px(px(Theme::SPACE_SM + 6.0))
+                        .pb(px(4.0))
+                        .text_size(px(12.0))
+                        .text_color(theme.text_faint)
+                        .child(SharedString::from("No conversations yet"))
+                        .into_any_element(),
+                );
             } else {
-                if group.sessions.is_empty() {
-                    // Placeholder: "No conversations yet"
-                    elements.push(
-                        div()
-                            .px(px(Theme::SPACE_SM + 6.0))
-                            .pb(px(4.0))
-                            .text_size(px(12.0))
-                            .text_color(theme.text_faint)
-                            .child(SharedString::from("No conversations yet"))
-                            .into_any_element(),
-                    );
+                let group_id = group.id.clone();
+                let total = group.sessions.len();
+                let expanded = self.show_all_sessions.contains(&group_id);
+                let visible = if expanded {
+                    total
                 } else {
-                    let group_id = group.id.clone();
-                    let total = group.sessions.len();
-                    let expanded = self.show_all_sessions.contains(&group_id);
-                    let visible = if expanded {
-                        total
-                    } else {
-                        MAX_VISIBLE_SESSIONS
-                    };
-                    let mut rows_div = div().flex().flex_col().gap(px(2.0)).pb(px(4.0));
-                    for (status, chat, folder, branch) in group.sessions.into_iter().take(visible) {
-                        let element = self.render_grouped_session_row(
-                            status,
-                            chat,
-                            folder,
-                            branch,
-                            selected.as_deref(),
-                            now,
-                            theme,
-                            window,
-                            cx,
-                        );
-                        rows_div = rows_div.child(element);
-                    }
-                    if total > MAX_VISIBLE_SESSIONS {
-                        rows_div = rows_div.child(self.render_show_more_sessions_row(
-                            group_id,
-                            total - MAX_VISIBLE_SESSIONS,
-                            expanded,
-                            true,
-                            theme,
-                            cx,
-                        ));
-                    }
-                    elements.push(rows_div.into_any_element());
+                    MAX_VISIBLE_SESSIONS
+                };
+                let mut rows_div = div().flex().flex_col().gap(px(2.0)).pb(px(4.0));
+                for (status, chat, folder, branch) in group.sessions.into_iter().take(visible) {
+                    let element = self.render_grouped_session_row(
+                        status,
+                        chat,
+                        folder,
+                        branch,
+                        selected.as_deref(),
+                        now,
+                        theme,
+                        window,
+                        cx,
+                    );
+                    rows_div = rows_div.child(element);
                 }
+                if total > MAX_VISIBLE_SESSIONS {
+                    rows_div = rows_div.child(self.render_show_more_sessions_row(
+                        group_id,
+                        total - MAX_VISIBLE_SESSIONS,
+                        expanded,
+                        true,
+                        theme,
+                        cx,
+                    ));
+                }
+                elements.push(rows_div.into_any_element());
             }
         }
 
