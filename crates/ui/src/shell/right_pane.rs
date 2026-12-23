@@ -1160,14 +1160,14 @@ mod tests {
 
     #[test]
     fn pane_gives_way_when_the_window_shrinks() {
-        // 900 - 256 sidebar - 360 main = 284 → never below RIGHT_PANE_MIN.
+        // Leave 360px for chat and 18px for workspace chrome; the pane then
+        // hits its minimum width.
         assert_eq!(
             Shell::fitted_pane_width(900.0, 256.0, 800.0),
             RIGHT_PANE_MIN
         );
-        // Enough room for 70% but not for a 1000px pane: the main column's
-        // minimum is the tighter cap.
-        assert_eq!(Shell::fitted_pane_width(1400.0, 256.0, 1000.0), 784.0);
+        // 1400 - 256 sidebar - 360 chat - 18 chrome = 766.
+        assert_eq!(Shell::fitted_pane_width(1400.0, 256.0, 1000.0), 766.0);
         // A collapsed sidebar hands the space back to the pane.
         assert_eq!(Shell::fitted_pane_width(900.0, 0.0, 420.0), 420.0);
     }
