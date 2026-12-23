@@ -605,6 +605,9 @@ impl Actor {
             ServerFrame::Error { code, message } => {
                 self.stats.rejected.fetch_add(1, Relaxed);
                 tracing::warn!(code, message, "registry: server rejected a frame");
+                if code == "persistence_failed" {
+                    return false;
+                }
             }
         }
         true
@@ -713,6 +716,36 @@ mod session_end_tests {
             lock(&doc).take_pushable().len(),
             1,
             "the interrupted batch must be pushable on the new connection"
+        );
+    }
+
+    #[test]
+    fn persistence_error_releases_in_flight_batch_for_replay() {
+        let doc = Arc::new(Mutex::new(RegistryDoc::new("dev-a")));
+        {
+            let mut d = lock(&doc);
+            d.upsert_device(&Device {
+                id: "dev-a".into(),
+                name: "A".into(),
+                platform: "linux".into(),
+                last_seen_at: None,
+                created_at: None,
+                version: None,
+            })
+            .expect("local write");
+            assert_eq!(d.take_pushable().len(), 1);
+        }
+
+        let (mut actor, _) = actor(doc.clone());
+        assert!(
+            !actor
+                .handle_frame(r#"{"t":"error","code":"persistence_failed","message":"not saved"}"#)
+        );
+        actor.on_session_end(SessionEnd::Reconnect);
+        assert_eq!(
+            lock(&doc).take_pushable().len(),
+            1,
+            "an unacked failed batch must be retried after reconnect"
         );
     }
 }

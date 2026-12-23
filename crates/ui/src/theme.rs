@@ -701,12 +701,12 @@ impl Theme {
     pub fn dark() -> Self {
         Self {
             appearance: Appearance::Dark,
-            bg: rgb8(0x13, 0x13, 0x16), // soft charcoal workspace canvas
-            surface: rgb8(0x18, 0x18, 0x1c), // sidebar / shell chrome
-            surface_raised: rgb8(0x26, 0x26, 0x2e), // elevated control plate
-            surface_card: rgb8(0x1a, 0x1a, 0x20), // bento card surface
-            surface_dialog: rgb8(0x20, 0x20, 0x26), // elevated popover / dialog
-            surface_overlay: rgb8(0x20, 0x20, 0x26),
+            bg: grey(25),                  // main panel — sampled #191919
+            surface: grey(31),             // shell / sidebar — sampled #1f1f1f
+            surface_raised: neutral(0.27), // elevated control plate
+            surface_card: grey(26),
+            surface_dialog: grey(29),
+            surface_overlay: grey(32),
             element_hover: hsla(0.0, 0.0, 0.92, 0.09),
             element_active: hsla(0.0, 0.0, 0.92, 0.14),
             border: hsla(0.0, 0.0, 1.0, 0.08), // --color-border-subtle
@@ -1811,11 +1811,17 @@ mod tests {
                 t.solid,
                 t.on_solid,
             ] {
+                let rgb = c.to_rgb();
+                let channel_spread = (rgb.r - rgb.g)
+                    .abs()
+                    .max((rgb.g - rgb.b).abs())
+                    .max((rgb.b - rgb.r).abs());
+                // The light palette's OKLCH tint can map to ~0.052 in sRGB.
                 assert!(
-                    c.s <= 0.02,
-                    "{:?} neutral has chroma {:.3}",
+                    channel_spread <= 0.06,
+                    "{:?} neutral has RGB channel spread {:.3}",
                     t.appearance,
-                    c.s
+                    channel_spread
                 );
                 assert_eq!(c.a, 1.0, "{:?} neutral is translucent", t.appearance);
             }

@@ -611,9 +611,6 @@ pub enum RowKind {
         cause: Option<komet_proto::RunCause>,
         exit_code: Option<i32>,
     },
-    /// A settled non-completion note. Persisted message status drives it, so
-    /// "Interrompu" survives a restart even when no Error chip exists.
-    Interrupted { label: SharedString },
     /// A mid-chat model switch, recorded by the engine as a `System` entry
     /// the moment `setChatConfig` lands (zcode's permanent "Model switched
     /// A → B" divider — visible from the switch, not deferred to the next
@@ -864,7 +861,6 @@ fn row_kind_tag(kind: &RowKind) -> &'static str {
         RowKind::QuestionRow { .. } => "question",
         RowKind::PermissionRow { .. } => "permission",
         RowKind::ErrorChip { .. } => "error",
-        RowKind::Interrupted { .. } => "interrupted",
         RowKind::AgentSwitch { .. } => "agent_switch",
         RowKind::ModelSwitch { .. } => "model_switch",
         RowKind::Compaction { .. } => "compaction",
@@ -1554,21 +1550,6 @@ pub fn rows_for_entry(
         &mut group_ix,
         group_last_part_ix,
     );
-
-    // The final state stays visible after reload: message status is persisted
-    // in the doc, so an interrupted turn does not silently look complete.
-    if entry.status == Some(MessageStatus::Aborted) {
-        rows.push(Row {
-            id: format!("{}#interrupted", entry.id).into(),
-            version: 1,
-            turn_start: false,
-            kind: RowKind::Interrupted {
-                label: "Interrompu".into(),
-            },
-            entry_id: entry_id.clone(),
-            timestamp: None,
-        });
-    }
 
     if let Some(first) = rows.first_mut() {
         first.turn_start = true;
@@ -2561,6 +2542,7 @@ pub struct Transcript {
     /// User prompt whose Copy action is showing the check, cleared after ~1.2s.
     copied_prompt: Option<SharedString>,
     copied_prompt_clear: Option<Task<()>>,
+    context_menu: crate::popover::Popup<TranscriptContextMenu>,
     /// Composer that in-place Edit → Send queues through. Bound by the shell
     /// after both entities exist — `None` until then (and in unit tests).
     composer: Option<WeakEntity<crate::composer::Composer>>,
@@ -2641,6 +2623,11 @@ pub struct Transcript {
     blob_fetch_order: HashMap<SharedString, u64>,
     blob_fetch_counter: u64,
     _observe: Subscription,
+}
+
+struct TranscriptContextMenu {
+    position: gpui::Point<gpui::Pixels>,
+    selected_text: Option<String>,
 }
 
 /// Actions from an agent response that require shell-level navigation.
@@ -2776,6 +2763,7 @@ impl Transcript {
             copied_clear: None,
             copied_prompt: None,
             copied_prompt_clear: None,
+            context_menu: crate::popover::Popup::default(),
             composer: None,
             prompt_edit: None,
             attachment_preview: None,
@@ -5404,72 +5392,6 @@ impl Transcript {
             } => self.render_error_chip(
                 &row.id, message, kind, detail, *retryable, *cause, *exit_code, &theme, cx,
             ),
-            RowKind::Interrupted { label } => div()
-                .w_full()
-                .min_h(px(48.0))
-                .px(px(10.0))
-                .py(px(7.0))
-                .rounded(px(9.0))
-                .border_1()
-                .border_color(theme.warning.opacity(0.16))
-                .bg(theme.warning.opacity(0.05))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(9.0))
-                .child(
-                    div()
-                        .size(px(22.0))
-                        .rounded(px(6.0))
-                        .bg(theme.warning.opacity(0.11))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            crate::icons::icon(crate::icons::STOP)
-                                .size(px(12.0))
-                                .text_color(theme.warning_muted),
-                        ),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme.warning_muted)
-                                .child(label.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(theme.text_muted)
-                                .child("Resend the last prompt to continue."),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("interrupted-retry")
-                        .flex_none()
-                        .px(px(8.0))
-                        .py(px(5.0))
-                        .rounded(px(6.0))
-                        .bg(crate::theme::wash(0.07))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(crate::theme::wash(0.13)))
-                        .text_size(px(11.0))
-                        .text_color(theme.text)
-                        .on_click(|_, window: &mut Window, cx: &mut App| {
-                            window.dispatch_action(Box::new(ErrorRetryTurn), cx);
-                        })
-                        .child("Retry last prompt"),
-                )
-                .into_any_element(),
             RowKind::AgentSwitch { switch } => Self::switch_line(switch, &theme),
             RowKind::ModelSwitch {
                 from_model,
@@ -5764,7 +5686,24 @@ impl Transcript {
         let copy_id = SharedString::from(format!("prompt-copy-{}", row_id));
         let copy_row = row_id.clone();
         let copy_entity = cx.weak_entity();
+        let shared_text = clipboard.clone();
         let copy_text = clipboard;
+        let share = self.composer.as_ref().map(|composer| {
+            let composer = composer.clone();
+            prompt_icon_button(
+                SharedString::from(format!("prompt-share-{}", row_id)),
+                crate::icons::REPLY,
+                false,
+                theme,
+                move |_, window, cx| {
+                    composer
+                        .update(cx, |composer, cx| {
+                            composer.quote_transcript_text(&shared_text, window, cx);
+                        })
+                        .ok();
+                },
+            )
+        });
         let edit = edit_source.map(|source| {
             let edit_id = SharedString::from(format!("prompt-edit-{}", row_id));
             let edit_row = row_id.clone();
@@ -5818,6 +5757,7 @@ impl Transcript {
                         .ok();
                 },
             ))
+            .children(share)
     }
 
     /// Copy-button wiring for one row's code blocks ([`render::CopyUi`]):
@@ -5853,6 +5793,60 @@ impl Transcript {
                 .ok();
         });
         render::CopyUi { handler, copied_ix }
+    }
+
+    fn on_right_mouse_down(
+        &mut self,
+        event: &gpui::MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu.open(TranscriptContextMenu {
+            position: event.position,
+            selected_text: crate::markdown::selection::selected_text(),
+        });
+        cx.notify();
+    }
+
+    fn close_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.context_menu.begin_close() {
+            crate::popover::reap_popup(cx, |transcript: &mut Self| &mut transcript.context_menu);
+            cx.notify();
+        }
+    }
+
+    fn render_context_menu(&mut self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = self.context_menu.get()?;
+        let position = menu.position;
+        let selected_text = menu.selected_text.clone();
+        let closing = self.context_menu.closing_since();
+        let card = crate::popover::popover_card(theme)
+            .w(px(180.0))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_context_menu(cx)))
+            .flex()
+            .flex_col()
+            .child(
+                crate::popover::menu_row(theme, false, "transcript-context-copy", cx.entity_id())
+                    .id("transcript-context-copy")
+                    .when(selected_text.is_none(), |row| {
+                        row.opacity(0.38).cursor_default()
+                    })
+                    .when(selected_text.is_some(), |row| {
+                        row.on_click(cx.listener(move |this, _, _, cx| {
+                            this.close_context_menu(cx);
+                            if let Some(text) = &selected_text {
+                                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                            }
+                        }))
+                    })
+                    .child("Copy selected text"),
+            );
+        Some(crate::popover::menu_at(
+            "transcript-context-menu",
+            position,
+            card.into_any_element(),
+            closing,
+        ))
     }
 
     /// Request highlights for the code blocks of a tree. `only` limits to one
@@ -7791,6 +7785,8 @@ impl Render for Transcript {
             });
         }
         let rail = self.render_rail(cx);
+        let context_theme = Theme::of(cx).clone();
+        let context_menu = self.render_context_menu(&context_theme, cx);
         // The scroll-to-bottom pill is rendered by the SHELL (conversation
         // region overlay): it must float just above the composer and paint
         // OVER the bottom fade gradient, which is a later sibling of this
@@ -7799,6 +7795,7 @@ impl Render for Transcript {
             .relative()
             .size_full()
             .min_h_0()
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
             // FIRST child ⇒ paints first: clears the frame's markdown text-
             // selection registry before any row's text elements re-register
             // (document paint order = selection order; see markdown/render.rs).
@@ -7808,7 +7805,8 @@ impl Render for Transcript {
                     .size_full()
                     .with_sizing_behavior(gpui::ListSizingBehavior::Auto),
             )
-            .child(rail);
+            .child(rail)
+            .children(context_menu);
         // Full-size viewer for a clicked user-bubble thumbnail
         // (AttachmentPreviewDialog: bare lightbox, click closes).
         if let Some(preview) = self.attachment_preview.clone() {

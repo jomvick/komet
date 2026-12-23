@@ -169,7 +169,7 @@ impl AppState {
     /// First project on the composer's picked device (falling back through
     /// the local device, then any project at all — better a cross-device
     /// project than a surprise project-less canvas). Display order.
-    fn first_space_on_picked_device(&self) -> Option<String> {
+    pub(crate) fn first_space_on_picked_device(&self) -> Option<String> {
         let device = self
             .selected_device
             .as_deref()
