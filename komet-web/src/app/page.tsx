@@ -1,13 +1,13 @@
 import Nav from "@/components/Nav";
 import Hero from "@/components/Hero";
 import Features from "@/components/Features";
+import AgentsOrbit from "@/components/AgentsOrbit";
+import AgentSwitch from "@/components/AgentSwitch";
+import MemoryHandoff from "@/components/MemoryHandoff";
+import UsageTable from "@/components/UsageTable";
+import Topology from "@/components/Topology";
 import Downloads from "@/components/Downloads";
 import Vps from "@/components/Vps";
-import AgentsOrbit from "@/components/AgentsOrbit";
-import MemoryHandoff from "@/components/MemoryHandoff";
-import AgentSwitch from "@/components/AgentSwitch";
-import Topology from "@/components/Topology";
-import UsageTable from "@/components/UsageTable";
 import Faq from "@/components/Faq";
 import Changelog from "@/components/Changelog";
 import Footer from "@/components/Footer";
@@ -19,13 +19,13 @@ export default function Home() {
       <main>
         <Hero />
         <Features />
+        <AgentsOrbit />
+        <AgentSwitch />
+        <MemoryHandoff />
+        <UsageTable />
+        <Topology />
         <Downloads />
         <Vps />
-        <AgentsOrbit />
-        <MemoryHandoff />
-        <AgentSwitch />
-        <Topology />
-        <UsageTable />
         <Faq />
         <Changelog />
       </main>
@@ -33,4 +33,3 @@ export default function Home() {
     </>
   );
 }
-

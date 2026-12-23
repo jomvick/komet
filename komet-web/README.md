@@ -1,4 +1,4 @@
-# komet-site
+# komet-web
 
 Site vitrine du projet **komet** (contrôleur natif d'agents de code), construit avec :
 

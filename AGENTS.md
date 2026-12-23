@@ -69,4 +69,4 @@ the crate table in `ARCHITECTURE.md` §3 is authoritative.
 - `CONTRIBUTING.md`: no internal API freeze; prefer small PRs and discuss large refactors first.
 - Docs mix French and English — match the language of the file you edit.
 - The parent repo `AGENTS.md` (`../AGENTS.md`) mandates the Superpowers skill workflow
-  (brainstorm → plan → TDD → verify). `.clinerules/workflows/` holds the check/fmt/test/PR recipes.
+  (brainstorm → plan → TDD → verify).

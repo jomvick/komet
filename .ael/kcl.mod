@@ -8,4 +8,4 @@ ael = { path = ".gen/ael" }
 packs = { path = ".gen/packs" }
 
 [ael]
-ignore = ["komet-site/eslint.config.mjs"]
+ignore = ["komet-web/eslint.config.mjs"]

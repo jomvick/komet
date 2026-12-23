@@ -37,15 +37,34 @@ pub struct PooledBrowser {
 
 impl Drop for PooledBrowser {
     fn drop(&mut self) {
-        let Ok(mut pool) = POOL.lock() else {
-            return;
-        };
-        if let Some(entry) = pool.get_mut(&self.profile_key)
-            && release_ref(&mut entry.refs) == Refcount::Last
-        {
-            pool.remove(&self.profile_key);
-        }
+        release_browser_ref(&self.profile_key);
     }
+}
+
+/// Relâche une ref ; `true` si l'entrée a été retirée (dernière ref).
+fn release_browser_ref(profile_key: &str) -> bool {
+    let Ok(mut pool) = POOL.lock() else {
+        return false;
+    };
+    let Some(entry) = pool.get_mut(profile_key) else {
+        return false;
+    };
+    if release_ref(&mut entry.refs) == Refcount::Last {
+        pool.remove(profile_key);
+        true
+    } else {
+        false
+    }
+}
+
+/// Réserve une ref sous le verrou du pool avant de créer la page target :
+/// le dernier drop concurrent ne peut plus retirer l'entrée ni tuer Chrome
+/// pendant l'opération.
+fn reserve_existing_browser(profile_key: &str) -> Option<String> {
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = pool.get_mut(profile_key)?;
+    acquire_ref(&mut entry.refs);
+    Some(entry.browser_ws.clone())
 }
 
 pub fn acquire_browser(
@@ -54,21 +73,9 @@ pub fn acquire_browser(
     let _serial = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     // 1. Un Chrome vit déjà pour ce profil → on y ouvre notre page target.
-    let existing = POOL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(profile_key)
-        .map(|e| e.browser_ws.clone());
-    if let Some(browser_ws) = existing {
+    if let Some(browser_ws) = reserve_existing_browser(profile_key) {
         match create_page_target(&browser_ws) {
             Ok(page_ws) => {
-                if let Some(entry) = POOL
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get_mut(profile_key)
-                {
-                    acquire_ref(&mut entry.refs);
-                }
                 return Ok((
                     page_ws,
                     None,
@@ -77,11 +84,13 @@ pub fn acquire_browser(
                     },
                 ));
             }
-            // Chrome mort entre-temps : purge, on repart sur un spawn neuf.
-            Err(_) => {
-                POOL.lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(profile_key);
+            // Cible impossible à créer : on rend la ref réservée. Si d'autres
+            // surfaces vivent encore sur ce Chrome, on ne le tue pas ; sinon
+            // l'entrée est purgée et on repart sur un spawn neuf.
+            Err(error) => {
+                if !release_browser_ref(profile_key) {
+                    return Err(error);
+                }
             }
         }
     }
@@ -795,6 +804,42 @@ mod tests {
         assert_eq!(refs["p"], 1);
         assert_eq!(release_ref(refs.get_mut("p").unwrap()), Refcount::Last);
         assert_eq!(refs["p"], 0, "dernière release = 0 ref (le pool kill)");
+    }
+
+    #[test]
+    fn reserved_ref_keeps_shared_browser_alive_across_last_drop() {
+        let key = format!("reserve-test-{}", std::process::id());
+        let insert = |refs| {
+            let (kill, _kill_rx) = mpsc::channel();
+            POOL.lock().unwrap().insert(
+                key.clone(),
+                PoolEntry {
+                    refs,
+                    browser_ws: "ws://127.0.0.1:1/devtools/browser/test".into(),
+                    _kill: kill,
+                },
+            );
+        };
+
+        // L'ancienne surface drop pendant create_page_target : la ref réservée
+        // garde l'entrée (et le Chrome) en vie.
+        insert(1);
+        assert_eq!(
+            reserve_existing_browser(&key).as_deref(),
+            Some("ws://127.0.0.1:1/devtools/browser/test")
+        );
+        assert!(!release_browser_ref(&key));
+        assert_eq!(POOL.lock().unwrap().get(&key).map(|e| e.refs), Some(1));
+        assert!(release_browser_ref(&key));
+
+        // Échec de create_page_target avec une autre surface vivante : la ref
+        // réservée est rendue sans tuer le Chrome partagé.
+        insert(1);
+        assert!(reserve_existing_browser(&key).is_some());
+        assert!(!release_browser_ref(&key));
+        assert_eq!(POOL.lock().unwrap().get(&key).map(|e| e.refs), Some(1));
+        assert!(release_browser_ref(&key));
+        assert!(!POOL.lock().unwrap().contains_key(&key));
     }
 
     #[test]

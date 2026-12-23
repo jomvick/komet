@@ -400,7 +400,7 @@ impl.Bind(ref.component("komet_rpc").operation("dispatch_rpc")) {
 }
 
 impl.Bind(ref.component("site")) {
-    owns = [impl.glob("komet-site/**")]
+    owns = [impl.glob("komet-web/**")]
 }
 
 impl.Bind(ref.component("tooling")) {

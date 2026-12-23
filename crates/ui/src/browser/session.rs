@@ -379,6 +379,7 @@ pub(crate) fn run_client(
     // au démarrage de chaque session et mis à jour par SetDownloadDir où
     // qu'il arrive (session active, surface garée, attente d'échec).
     let mut download_dir = download_dir;
+    let mut reconnect_attempts = 0u32;
     loop {
         // Chrome partagé du pool (keeper thread) ; la lease rendue au bout de
         // la session décrémente le refcount — à 0 le pool tue le process.
@@ -387,7 +388,8 @@ pub(crate) fn run_client(
                 if let Some(warning) = warning {
                     push_event(&events, wake, BrowserEvent::Warning(warning));
                 }
-                run_session(
+                let session_started = Instant::now();
+                let result = run_session(
                     &commands,
                     &events,
                     wake,
@@ -395,14 +397,25 @@ pub(crate) fn run_client(
                     &mut current_url,
                     &page_ws,
                     &mut download_dir,
-                )
+                );
+                if session_started.elapsed() >= Duration::from_secs(10) {
+                    reconnect_attempts = 0;
+                }
+                result
             }
             Err(error) => Err(error),
         };
         match result {
             Ok(SessionResult::Shutdown) => break,
-            Ok(SessionResult::Retry) => {}
+            Ok(SessionResult::Retry) => reconnect_attempts = 0,
             Err(error) => {
+                if is_browser_transport_error(&error) && reconnect_attempts < 5 {
+                    let delay = Duration::from_millis(100 << reconnect_attempts);
+                    reconnect_attempts += 1;
+                    push_event(&events, wake, BrowserEvent::Loading(true));
+                    thread::sleep(delay);
+                    continue;
+                }
                 push_event(&events, wake, BrowserEvent::Failed(error));
                 loop {
                     match commands.recv_timeout(Duration::from_secs(30)) {
@@ -410,9 +423,13 @@ pub(crate) fn run_client(
                         // comme Réessayer (sinon la surface reste morte)
                         Ok(BrowserCommand::Navigate(url)) => {
                             current_url = url;
+                            reconnect_attempts = 0;
                             break;
                         }
-                        Ok(BrowserCommand::Retry) => break,
+                        Ok(BrowserCommand::Retry) => {
+                            reconnect_attempts = 0;
+                            break;
+                        }
                         // changement de dossier pendant l'échec : retenu
                         // pour la session suivante
                         Ok(BrowserCommand::SetDownloadDir(path)) => {
@@ -428,6 +445,18 @@ pub(crate) fn run_client(
     }
 }
 
+fn is_browser_transport_error(error: &str) -> bool {
+    error.starts_with("Le navigateur s'est arrêté de façon inattendue")
+        || error.contains("WebSocket protocol error:")
+        || error.contains("Connection reset")
+        || error.contains("Connection refused")
+        || error.contains("Broken pipe")
+        || error.contains("Connection closed")
+        || error.contains("AlreadyClosed")
+        || error.contains("Failed to connect to browser WebSocket")
+        || error.contains("Could not create page target on shared browser")
+}
+
 fn run_session(
     commands: &Receiver<BrowserCommand>,
     events: &mpsc::SyncSender<BrowserEvent>,
@@ -437,7 +466,8 @@ fn run_session(
     page_ws_url: &str,
     download_dir: &mut PathBuf,
 ) -> Result<SessionResult, String> {
-    let (mut socket, _response) = ws_connect(page_ws_url).map_err(|e| e.to_string())?;
+    let (mut socket, _response) = ws_connect(page_ws_url)
+        .map_err(|e| format!("Le navigateur s'est arrêté de façon inattendue ({e})."))?;
     // id de la cible CDP (pour Target.closeTarget à la fermeture de la surface)
     let target_id = page_ws_url.rsplit('/').next().unwrap_or("").to_owned();
 
@@ -1596,7 +1626,11 @@ fn run_session(
                 Ok(Message::Ping(payload)) => {
                     let _ = socket.send(Message::Pong(payload));
                 }
-                Ok(Message::Close(_)) => return Ok(SessionResult::Shutdown),
+                Ok(Message::Close(_)) => {
+                    return Err(
+                        "Le navigateur a fermé la connexion CDP de façon inattendue.".to_owned(),
+                    );
+                }
                 Err(tungstenite::Error::Io(e))
                     if e.kind() == std::io::ErrorKind::WouldBlock
                         || e.kind() == std::io::ErrorKind::TimedOut =>
@@ -1822,6 +1856,23 @@ mod tests {
                 .expect("a real navigation error is reported");
         assert!(message.contains("http://localhost:3000/"));
         assert!(message.contains("lance ton serveur"));
+    }
+
+    #[test]
+    fn browser_transport_disconnects_are_recoverable() {
+        assert!(is_browser_transport_error(
+            "Le navigateur s'est arrêté de façon inattendue (WebSocket protocol error: Connection reset without closing handshake)"
+        ));
+        assert!(is_browser_transport_error(
+            "WebSocket protocol error: Connection reset without closing handshake"
+        ));
+        assert!(is_browser_transport_error(
+            "Failed to connect to browser WebSocket at ws://127.0.0.1:1234/devtools/browser/id"
+        ));
+        assert!(!is_browser_transport_error("net::ERR_CONNECTION_REFUSED"));
+        assert!(!is_browser_transport_error(
+            "La page a planté (processus de rendu arrêté)."
+        ));
     }
 
     #[test]

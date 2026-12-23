@@ -14,7 +14,7 @@
   - `dist/Komet.png` (355 Ko, majuscule) — doublon non référencé par aucun script trouvé ; à vérifier puis nettoyer.
   - `dist/komet_logo.svg` — vectoriel, probablement pour la doc/le site ; pas de source vectorielle du nouveau design disponible, donc hors scope de régénération automatique (voir Task 4).
 - **`.deb` et `.rpm` n'existent PAS actuellement** dans ce repo — ni script local (`scripts/` n'a que tarball + AppImage pour Linux), ni job CI (`.github/workflows/release.yml` ne construit que tarball Linux, AppImage, dmg macOS, zip/exe Windows). Ta demande les mentionne comme "déjà en place" — ce n'est pas le cas ; je le traite comme une **Task optionnelle séparée** (Task 5) plutôt que de faire semblant qu'ils existent.
-- Le site web (`komet-site/public/*`) a ses propres copies (`komet.png`, `komet-logo.svg`, `favicon.ico`) — hors du périmètre "exécutables" demandé, noté en Task 6 comme suivi optionnel.
+- Le site web (`komet-web/public/*`) a ses propres copies (`komet.png`, `komet-logo.svg`, `favicon.ico`) — hors du périmètre "exécutables" demandé, noté en Task 6 comme suivi optionnel.
 
 ## Décision technique clé : un seul master, deux variantes dérivées automatiquement
 
@@ -231,7 +231,7 @@ Je ne détaille pas ça plus avant en tâches — dis-moi si tu veux que j'en fa
 
 ### Task 6 (optionnelle, hors scope "exécutables"): Site web
 
-`komet-site/public/komet.png`, `komet-logo.svg`, `favicon.ico`, et `komet-site/src/app/favicon.ico` ont leurs propres copies, actuellement aussi sur l'ancien design. Même limitation qu'en Task 4 pour le SVG. Le PNG/favicon peuvent être régénérés avec le même script (`gen-icons.py` étendu) si tu veux que je l'inclue.
+`komet-web/public/komet.png`, `komet-logo.svg`, `favicon.ico`, et `komet-web/src/app/favicon.ico` ont leurs propres copies, actuellement aussi sur l'ancien design. Même limitation qu'en Task 4 pour le SVG. Le PNG/favicon peuvent être régénérés avec le même script (`gen-icons.py` étendu) si tu veux que je l'inclue.
 
 ---
 

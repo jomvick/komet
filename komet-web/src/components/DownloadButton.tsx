@@ -57,7 +57,16 @@ function CaretIcon() {
   );
 }
 
-export default function DownloadButton({ label = "Download" }: { label?: string }) {
+export default function DownloadButton({
+  label = "Download",
+  pill = false,
+}: {
+  label?: string;
+  pill?: boolean;
+}) {
+  const radius = pill ? "rounded-full" : "rounded-lg";
+  const radiusL = pill ? "rounded-l-full" : "rounded-l-lg";
+  const radiusR = pill ? "rounded-r-full" : "rounded-r-lg";
   const [open, setOpen] = useState(false);
   // navigator only exists on the client — useSyncExternalStore keeps SSR/hydration safe.
   const detectedAsset = useSyncExternalStore(
@@ -150,7 +159,7 @@ export default function DownloadButton({ label = "Download" }: { label?: string 
       <div ref={ref} className="relative inline-flex">
         <a
           href={assetUrl(release.version, autoEntry.fullName)}
-          className="inline-flex items-center gap-1.5 rounded-l-lg bg-primary text-primary-foreground pl-4 pr-3 h-10 text-sm font-medium hover:opacity-80 transition-opacity"
+          className={`inline-flex items-center gap-1.5 ${radiusL} bg-primary text-primary-foreground pl-4 pr-3 h-10 text-sm font-medium hover:opacity-80 transition-opacity`}
         >
           <DownloadIcon />
           Download for {platformLabel(autoEntry.asset)}
@@ -160,7 +169,7 @@ export default function DownloadButton({ label = "Download" }: { label?: string 
           aria-expanded={open}
           aria-haspopup="menu"
           aria-label="Other platforms"
-          className="inline-flex items-center justify-center rounded-r-lg bg-primary text-primary-foreground px-2.5 h-10 hover:opacity-80 transition-opacity border-l border-primary-foreground/20"
+          className={`inline-flex items-center justify-center ${radiusR} bg-primary text-primary-foreground px-2.5 h-10 hover:opacity-80 transition-opacity border-l border-primary-foreground/20`}
         >
           <CaretIcon />
         </button>
@@ -175,7 +184,7 @@ export default function DownloadButton({ label = "Download" }: { label?: string 
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
         aria-haspopup="menu"
-        className="inline-flex items-center gap-1.5 rounded-lg bg-primary text-primary-foreground px-4 h-10 text-sm font-medium hover:opacity-80 transition-opacity"
+        className={`inline-flex items-center gap-1.5 ${radius} bg-primary text-primary-foreground px-5 h-10 text-sm font-medium hover:opacity-80 transition-opacity`}
       >
         <DownloadIcon />
         {label}

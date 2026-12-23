@@ -7,7 +7,7 @@ Outputs:
 - dist/windows/komet.ico: multi-resolution ICO (16, 24, 32, 48, 64, 128, 256) with alpha channel
 - dist/icons/hicolor/<size>x<size>/apps/komet.png: standard FreeDesktop icon hierarchy
 - dist/komet_logo.svg: SVG wrapper (data-URI PNG) of the official squircle logo
-- komet-site/public/komet-logo.svg: same SVG wrapper for the marketing site
+- komet-web/public/komet-logo.svg: same SVG wrapper for the marketing site
 
 Usage:
   python3 scripts/gen-icons.py
@@ -131,7 +131,7 @@ def main():
 
     # 5. Logo SVGs (data-URI wrappers deriving from the master logo.png)
     svg_text = generate_logo_svg(squircle)
-    for svg_rel in ["dist/komet_logo.svg", "komet-site/public/komet-logo.svg"]:
+    for svg_rel in ["dist/komet_logo.svg", "komet-web/public/komet-logo.svg"]:
         svg_path = os.path.join(ROOT, svg_rel)
         with open(svg_path, "w", encoding="utf-8") as fh:
             fh.write(svg_text)

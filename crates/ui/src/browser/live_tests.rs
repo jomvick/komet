@@ -1,5 +1,5 @@
 //! Tests de non-régression de la surface navigateur contre un vrai Chrome
-//! headless (couleurs, thème, repos, HiDPI, crash, panneaux partagés).
+//! headless (couleurs, thème, repos, HiDPI, crash, reconnexion, panneaux partagés).
 //! Ignorés par défaut : ils lancent le navigateur trouvé par
 //! `find_browser_executable`.
 //!
@@ -126,13 +126,13 @@ impl Panel {
 
     /// Attend la frame PNG de repos (page immobile).
     fn settle(&self) -> Frame {
-        let (frames, errors) = self.collect(Duration::from_secs(4));
+        let (frames, errors) = self.collect(Duration::from_secs(8));
         assert!(errors.is_empty(), "session failed: {errors:?}");
         frames
             .into_iter()
             .rev()
             .find(Frame::is_settle)
-            .expect("no idle PNG frame within 4 s")
+            .expect("no idle PNG frame within 8 s")
     }
 }
 
@@ -246,8 +246,62 @@ fn live_two_panels_on_one_profile_keep_rendering() {
     );
 }
 
+#[test]
+#[ignore = "launches a real Chromium"]
+fn live_browser_exit_reconnects_without_manual_retry() {
+    let _live = live();
+    let first = Panel::open("browser-exit", SCHEME_PAGE);
+    let (initial_frames, initial_errors) = first.collect(Duration::from_secs(8));
+    assert!(
+        initial_errors.is_empty(),
+        "initial session failed: {initial_errors:?}"
+    );
+    assert!(!initial_frames.is_empty(), "initial browser did not render");
+    let second = Panel::open("browser-exit", SCHEME_PAGE);
+    let (second_frames, second_errors) = second.collect(Duration::from_secs(8));
+    assert!(
+        second_errors.is_empty(),
+        "second session failed: {second_errors:?}"
+    );
+    assert!(
+        !second_frames.is_empty(),
+        "second browser surface did not render"
+    );
+
+    let browser = own_browser_pid().expect("test Chromium process");
+    // SAFETY: this PID is the Chromium browser child owned by this test process.
+    assert_eq!(unsafe { libc::kill(browser, libc::SIGKILL) }, 0);
+
+    for (name, panel) in [("first", &first), ("second", &second)] {
+        let (frames, errors) = panel.collect(Duration::from_secs(8));
+        assert!(
+            errors.is_empty(),
+            "{name} recovery surfaced an error: {errors:?}"
+        );
+        assert!(
+            !frames.is_empty(),
+            "{name} surface did not render after restart"
+        );
+    }
+}
+
 /// Renderers Chrome descendant de ce process de test.
 fn own_renderers() -> Vec<i32> {
+    own_chrome_processes()
+        .into_iter()
+        .filter(|(_, args)| args.contains("--type=renderer"))
+        .map(|(pid, _)| pid)
+        .collect()
+}
+
+fn own_browser_pid() -> Option<i32> {
+    own_chrome_processes()
+        .into_iter()
+        .find(|(_, args)| args.contains("--remote-debugging-port=0") && !args.contains("--type="))
+        .map(|(pid, _)| pid)
+}
+
+fn own_chrome_processes() -> Vec<(i32, String)> {
     let out = std::process::Command::new("ps")
         .args(["-eo", "pid=,ppid=,args="])
         .output()
@@ -269,7 +323,7 @@ fn own_renderers() -> Vec<i32> {
         i += 1;
     }
     rows.into_iter()
-        .filter(|r| tree.contains(&r.0) && r.2.contains("--type=renderer"))
-        .map(|r| r.0)
+        .filter(|r| tree.contains(&r.0))
+        .map(|r| (r.0, r.2))
         .collect()
 }

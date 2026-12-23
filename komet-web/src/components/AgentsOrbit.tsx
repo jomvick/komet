@@ -42,20 +42,23 @@ const nodes = agents.map((agent, i) => {
   const a = (i / agents.length) * Math.PI * 2 - Math.PI / 2;
   const cos = Math.cos(a);
   const sin = Math.sin(a);
+  // Round to 3 decimals: the server and the browser format these floats
+  // differently in the SVG attributes, which trips a hydration mismatch.
+  const r = (n: number) => Math.round(n * 1000) / 1000;
   return {
     ...agent,
-    x: 50 + RADIUS * cos,
-    y: 50 + RADIUS * sin,
-    x1: 50 + 15 * cos,
-    y1: 50 + 15 * sin,
-    x2: 50 + (RADIUS - 8) * cos,
-    y2: 50 + (RADIUS - 8) * sin,
+    x: r(50 + RADIUS * cos),
+    y: r(50 + RADIUS * sin),
+    x1: r(50 + 15 * cos),
+    y1: r(50 + 15 * sin),
+    x2: r(50 + (RADIUS - 8) * cos),
+    y2: r(50 + (RADIUS - 8) * sin),
   };
 });
 
 export default function AgentsOrbit() {
   return (
-    <section className="overflow-hidden px-5 py-20 md:px-10 md:py-28">
+    <section id="agents" className="overflow-hidden px-5 py-20 md:px-10 md:py-28 scroll-mt-16">
       <div className="relative grid items-center gap-14 lg:grid-cols-2">
         {/* Orbit — komet at the centre, the agents it drives around it */}
         <motion.div
