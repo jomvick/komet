@@ -460,6 +460,29 @@ impl UsageStore {
         latest
     }
 
+    /// Newest persisted quota windows per `(agent, account)` bucket, gathered
+    /// in a single pass — for callers that need last-known usage for many
+    /// accounts at once (account badges) without probing any provider.
+    pub fn latest_quota_windows(
+        &self,
+        buckets: &HashSet<String>,
+    ) -> HashMap<String, Vec<AgentUsageWindow>> {
+        let mut latest: HashMap<String, (i64, Vec<AgentUsageWindow>)> = HashMap::new();
+        self.for_each::<QuotaSample>(QUOTA_FILE, |sample| {
+            let key = sample.bucket();
+            if !buckets.contains(&key) {
+                return;
+            }
+            if latest.get(&key).is_none_or(|(ts, _)| sample.ts > *ts) {
+                latest.insert(key, (sample.ts, sample.windows.clone()));
+            }
+        });
+        latest
+            .into_iter()
+            .map(|(key, (_, windows))| (key, windows))
+            .collect()
+    }
+
     /// Newest-first quota samples for one `(agent, account)` bucket.
     pub fn quota_samples(
         &self,
