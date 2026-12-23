@@ -22,12 +22,13 @@ use tokio_tungstenite::tungstenite::handshake::server::{
 };
 
 use komet_doc::SessionCommandPayload;
-use komet_engine::{EngineCore, HarnessRegistry};
+use komet_engine::{Auth, AuthConfig, EngineCore, HarnessRegistry};
 use komet_harness::{Harness, HarnessError, RunControls};
 use komet_proto::{
     AgentEvent, DoneStatus, HarnessId, Model, ReasoningLevel, RunRequest, SandboxLevel,
     SteeringMode,
 };
+use komet_rpc::device_room::{HOST_OFFLINE, RELAY_KIND};
 use komet_rpc::{
     DeviceFrameHeader, LinkCache, LinkCacheConfig, StaticToken, decode_device_frame,
     encode_device_frame, methods,
@@ -81,9 +82,9 @@ async fn fake_device_room() -> (String, tokio::task::JoinHandle<()>) {
                 {
                     let mut st = state.lock().expect("lock");
                     if is_host {
-                        st.host = Some(tx);
+                        st.host = Some(tx.clone());
                     } else {
-                        st.clients.insert(conn_id.clone(), tx);
+                        st.clients.insert(conn_id.clone(), tx.clone());
                     }
                 }
                 let writer = tokio::spawn(async move {
@@ -112,6 +113,12 @@ async fn fake_device_room() -> (String, tokio::task::JoinHandle<()>) {
                         let mut routed = DeviceFrameHeader::new(header.s, header.k);
                         routed.from = Some(conn_id.clone());
                         let _ = host.send(encode_device_frame(&routed, &payload).expect("encode"));
+                    } else {
+                        let header = DeviceFrameHeader::new(header.s, RELAY_KIND);
+                        let payload = serde_json::json!({"error": HOST_OFFLINE}).to_string();
+                        let _ = tx.send(
+                            encode_device_frame(&header, payload.as_bytes()).expect("encode"),
+                        );
                     }
                 }
                 writer.abort();
@@ -186,7 +193,12 @@ fn registry() -> Arc<HarnessRegistry> {
 fn assemble(dir: &std::path::Path, device_id: &str) -> EngineCore {
     std::fs::create_dir_all(dir).expect("create data dir");
     std::fs::write(dir.join("device-id"), device_id).expect("write device id");
-    EngineCore::assemble(dir, registry(), HarnessId::Mock, None).expect("engine assembles")
+    let core =
+        EngineCore::assemble(dir, registry(), HarnessId::Mock, None).expect("engine assembles");
+    let mut auth = AuthConfig::new();
+    auth.sync_token = Some("test-user".into());
+    core.set_auth(Auth::new(auth));
+    core
 }
 
 // ---------------------------------------------------------------------------
