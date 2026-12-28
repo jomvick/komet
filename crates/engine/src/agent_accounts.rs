@@ -9111,6 +9111,50 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_os = "linux"))]
+    #[tokio::test]
+    async fn antigravity_file_selection_survives_engine_restart() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let config = cursor_test_config(root.path());
+        let accounts = AgentAccounts::new(config.clone());
+        let account_key = "selected@example.com";
+        let id = slot_id_for(HarnessId::Antigravity, account_key);
+        accounts
+            .write_slot(&Slot {
+                id: id.clone(),
+                harness: HarnessId::Antigravity,
+                account_key: account_key.into(),
+                profile: SlotProfile {
+                    email: account_key.into(),
+                    display_name: None,
+                    organization: None,
+                    plan: None,
+                    auth_kind: AgentAuthKind::Oauth,
+                },
+                credentials: serde_json::json!({
+                    "email": account_key,
+                    "access_token": "test-token",
+                }),
+                claude_config: None,
+                saved_at: now_ms(),
+                created_at: None,
+            })
+            .expect("save account");
+
+        accounts
+            .activate(HarnessId::Antigravity, &id)
+            .await
+            .expect("activate account");
+
+        let restored = AgentAccounts::new(config)
+            .list(UsageMode::Offline)
+            .await
+            .expect("reload accounts after restart");
+        assert!(restored.accounts.iter().any(|account| {
+            account.harness == HarnessId::Antigravity && account.id == id && account.active
+        }));
+    }
+
     #[test]
     fn quota_probe_failure_is_scoped_to_harness_and_account() {
         let root = tempfile::tempdir().expect("tempdir");

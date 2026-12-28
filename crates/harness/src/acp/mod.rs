@@ -6774,7 +6774,7 @@ mod tests {
                 "currentValue": "swe-1-7-medium",
                 "options": [
                     { "value": "swe-1-7-medium", "name": "SWE-1.7 Medium" },
-                    { "value": "adaptive", "name": "Adaptive" }
+                    { "value": "adaptive", "name": "Adaptive (wire)" }
                 ]
             }]
         });
@@ -6791,7 +6791,7 @@ mod tests {
                 .iter()
                 .map(|model| model.label.as_str())
                 .collect::<Vec<_>>(),
-            ["SWE-1.7 Medium", "Adaptive"]
+            ["SWE-1.7 Medium", "Adaptive (wire)"]
         );
     }
 

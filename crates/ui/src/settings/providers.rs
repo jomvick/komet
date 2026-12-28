@@ -4793,7 +4793,7 @@ mod tests {
 
         // Unknown id: the function early-returns, no flags move.
         let mut snapshot = baseline.clone();
-        select_active_account(&mut snapshot, HarnessId::Codex, "missing");
+        select_active_account(&mut snapshot, HarnessId::Antigravity, "missing");
         assert_eq!(flags(&snapshot), flags(&baseline));
 
         // Foreign harness: matches no account either, flags stay put.
