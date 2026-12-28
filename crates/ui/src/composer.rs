@@ -2188,6 +2188,27 @@ impl ComposerInput {
         cx.notify();
     }
 
+    /// Append a transcript quote as one undoable edit while keeping the
+    /// existing draft's edit history intact.
+    pub fn append_transcript_quote(&mut self, quoted: &str, cx: &mut Context<Self>) {
+        self.invalidate_mention_tooltip();
+        let trimmed_end = self.content.trim_end().len();
+        let inserted = append_transcript_quote(&self.content, quoted);
+        let suffix = inserted[trimmed_end..].to_owned();
+        let replaced = trimmed_end..self.content.len();
+        self.record_edit(&replaced, &suffix);
+        self.content.replace_range(replaced.clone(), &suffix);
+        self.refresh_projection();
+        let cursor = replaced.start + suffix.len();
+        self.selected_range = cursor..cursor;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.follow_cursor = true;
+        self.reset_blink();
+        cx.emit(ComposerInputEvent::Edited);
+        cx.notify();
+    }
+
     /// Focus the field and select the whole content — the "focus the address
     /// bar" affordance (Ctrl+L / the browser empty-state row).
     pub fn focus_select_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4771,10 +4792,8 @@ impl Composer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let current = self.input.read(cx).text().to_owned();
-        let text = append_transcript_quote(&current, quoted);
         let focus = self.input.update(cx, |input, cx| {
-            input.set_text(text, cx);
+            input.append_transcript_quote(quoted, cx);
             input.focus_handle.clone()
         });
         window.focus(&focus, cx);

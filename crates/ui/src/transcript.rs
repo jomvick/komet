@@ -2543,6 +2543,9 @@ pub struct Transcript {
     copied_prompt: Option<SharedString>,
     copied_prompt_clear: Option<Task<()>>,
     context_menu: crate::popover::Popup<TranscriptContextMenu>,
+    context_menu_focus: gpui::FocusHandle,
+    context_menu_focus_pending: bool,
+    context_menu_previous_focus: Option<gpui::FocusHandle>,
     /// Composer that in-place Edit → Send queues through. Bound by the shell
     /// after both entities exist — `None` until then (and in unit tests).
     composer: Option<WeakEntity<crate::composer::Composer>>,
@@ -2764,6 +2767,9 @@ impl Transcript {
             copied_prompt: None,
             copied_prompt_clear: None,
             context_menu: crate::popover::Popup::default(),
+            context_menu_focus: cx.focus_handle(),
+            context_menu_focus_pending: false,
+            context_menu_previous_focus: None,
             composer: None,
             prompt_edit: None,
             attachment_preview: None,
@@ -5798,9 +5804,13 @@ impl Transcript {
     fn on_right_mouse_down(
         &mut self,
         event: &gpui::MouseDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.context_menu.is_open() {
+            self.context_menu_previous_focus = window.focused(cx);
+        }
+        self.context_menu_focus_pending = true;
         self.context_menu.open(TranscriptContextMenu {
             position: event.position,
             selected_text: crate::markdown::selection::selected_text(),
@@ -5808,10 +5818,26 @@ impl Transcript {
         cx.notify();
     }
 
-    fn close_context_menu(&mut self, cx: &mut Context<Self>) {
+    fn close_context_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.context_menu.begin_close() {
+            self.context_menu_focus_pending = false;
+            if let Some(focus) = self.context_menu_previous_focus.take() {
+                window.focus(&focus, cx);
+            }
             crate::popover::reap_popup(cx, |transcript: &mut Self| &mut transcript.context_menu);
             cx.notify();
+        }
+    }
+
+    fn context_menu_key_down(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.key == "escape" && self.context_menu.is_open() {
+            cx.stop_propagation();
+            self.close_context_menu(window, cx);
         }
     }
 
@@ -5822,7 +5848,11 @@ impl Transcript {
         let closing = self.context_menu.closing_since();
         let card = crate::popover::popover_card(theme)
             .w(px(180.0))
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_context_menu(cx)))
+            .track_focus(&self.context_menu_focus)
+            .on_key_down(cx.listener(Self::context_menu_key_down))
+            .on_mouse_down_out(
+                cx.listener(|this, _, window, cx| this.close_context_menu(window, cx)),
+            )
             .flex()
             .flex_col()
             .child(
@@ -5832,8 +5862,8 @@ impl Transcript {
                         row.opacity(0.38).cursor_default()
                     })
                     .when(selected_text.is_some(), |row| {
-                        row.on_click(cx.listener(move |this, _, _, cx| {
-                            this.close_context_menu(cx);
+                        row.on_click(cx.listener(move |this, _, window, cx| {
+                            this.close_context_menu(window, cx);
                             if let Some(text) = &selected_text {
                                 cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                             }
@@ -7734,6 +7764,10 @@ fn entry_fingerprint(entry: &SessionMessageEntry, pending: bool) -> u64 {
 impl Render for Transcript {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _child = crate::perf::child_frame(crate::perf::ChildView::Transcript);
+        if self.context_menu_focus_pending && self.context_menu.is_open() {
+            self.context_menu_focus_pending = false;
+            window.focus(&self.context_menu_focus, cx);
+        }
         if self.attachment_preview_focus_pending && self.attachment_preview.is_some() {
             self.attachment_preview_focus_pending = false;
             window.focus(&self.attachment_preview_focus, cx);
