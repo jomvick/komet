@@ -1,0 +1,78 @@
+use gpui::{Div, div, prelude::*, px};
+
+pub(crate) fn field(id: &'static str, width: f32, min_width: f32, max_width: f32) -> Div {
+    div()
+        .debug_selector(|| id.to_string())
+        .w(px(width))
+        .min_w(px(min_width))
+        .max_w(px(max_width))
+        .flex_1()
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{
+        Context, Render, TestAppContext, VisualTestContext, Window, div, prelude::*, px, size,
+    };
+
+    use super::field;
+
+    struct NarrowSearchLayout;
+
+    impl Render for NarrowSearchLayout {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(div().w(px(72.0)).h(px(24.0)))
+                        .child(div().w(px(72.0)).h(px(24.0)))
+                        .child(div().w(px(72.0)).h(px(24.0)))
+                        .child(div().w(px(72.0)).h(px(24.0)))
+                        .child(field("browser-search-field", 200.0, 96.0, 200.0).h(px(24.0)))
+                        .child(div().w(px(72.0)).h(px(24.0))),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(div().w(px(96.0)).h(px(30.0)))
+                        .child(div().w(px(64.0)).h(px(30.0)))
+                        .child(div().w(px(96.0)).h(px(30.0)))
+                        .child(field("providers-search-field", 190.0, 120.0, 190.0).h(px(30.0))),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn browser_and_providers_search_fields_fit_a_narrow_layout(cx: &mut TestAppContext) {
+        let window = cx.open_window(size(px(320.0), px(160.0)), |_, _| NarrowSearchLayout);
+        cx.run_until_parked();
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+
+        for (id, min_width, max_width) in [
+            ("browser-search-field", 96.0, 200.0),
+            ("providers-search-field", 120.0, 190.0),
+        ] {
+            let bounds = visual.debug_bounds(id).expect("search field was rendered");
+            assert!(bounds.size.width >= px(min_width), "{id}: {bounds:?}");
+            assert!(bounds.size.width <= px(max_width), "{id}: {bounds:?}");
+            assert!(bounds.right() <= px(320.0), "{id} is clipped: {bounds:?}");
+            assert!(
+                bounds.bottom() <= px(160.0),
+                "{id} is outside the window: {bounds:?}"
+            );
+        }
+    }
+}

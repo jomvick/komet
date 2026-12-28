@@ -1369,6 +1369,25 @@ impl Pickers {
         cx.notify();
     }
 
+    /// Set the agent/model for the next new session without changing an
+    /// existing chat's persisted configuration.
+    pub fn set_new_chat_model(
+        &mut self,
+        harness: HarnessId,
+        model: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.read(cx).selected_chat.is_some() {
+            return;
+        }
+        self.config.harness = Some(harness);
+        self.config.model = model;
+        self.config.reasoning = None;
+        self.config.model_options.clear();
+        self.ensure_models(harness, ModelsLoad::Fill, cx);
+        cx.notify();
+    }
+
     fn view_harness(&mut self, harness: HarnessId, cx: &mut Context<Self>) {
         self.model_rail = ModelRail::Harness;
         self.viewed_harness = Some(harness);
@@ -5002,6 +5021,31 @@ mod tests {
         // Idempotent over a clean list.
         let clean = vec![bare_model("titan-5", "Titan 5")];
         assert_eq!(normalize_model_rows(HarnessId::Codex, clean.clone()), clean);
+    }
+
+    #[test]
+    fn normalize_keeps_each_devin_model_available_to_the_picker() {
+        let models = normalize_model_rows(
+            HarnessId::Devin,
+            vec![
+                bare_model("swe-1-7-medium", "SWE-1.7 Medium"),
+                bare_model("adaptive", "Adaptive"),
+            ],
+        );
+        assert_eq!(
+            models
+                .iter()
+                .map(|model| model.id.as_str())
+                .collect::<Vec<_>>(),
+            ["swe-1-7-medium", "adaptive"]
+        );
+        assert_eq!(
+            models
+                .iter()
+                .map(|model| model.label.as_str())
+                .collect::<Vec<_>>(),
+            ["SWE-1.7 Medium", "Adaptive"]
+        );
     }
 
     #[test]

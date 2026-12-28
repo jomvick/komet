@@ -2723,9 +2723,10 @@ impl BrowserSurface {
                 // En-tête : onglets + recherche + Clear…
                 .child(
                     div()
-                        .h(px(36.0))
+                        .min_h(px(36.0))
                         .flex_none()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .gap(px(4.0))
                         .px(px(10.0))
@@ -2770,18 +2771,21 @@ impl BrowserSurface {
                         .child(div().flex_1())
                         .when(history_like, |el| {
                             el.child(
-                                div()
-                                    .id("browser-panel-search")
-                                    .w(px(200.0))
-                                    .h(px(24.0))
-                                    .rounded(px(6.0))
-                                    .border_1()
-                                    .border_color(theme.border)
-                                    .bg(crate::theme::ink(0.04))
-                                    .px(px(6.0))
-                                    .flex()
-                                    .items_center()
-                                    .child(search),
+                                crate::search_layout::field(
+                                    "browser-panel-search",
+                                    200.0,
+                                    96.0,
+                                    200.0,
+                                )
+                                .h(px(24.0))
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(theme.border)
+                                .bg(crate::theme::ink(0.04))
+                                .px(px(6.0))
+                                .flex()
+                                .items_center()
+                                .child(search),
                             )
                         })
                         .when(panel.tab == PanelTab::History, |el| {

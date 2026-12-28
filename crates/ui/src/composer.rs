@@ -4764,6 +4764,32 @@ impl Composer {
 
     /// Queue a prompt as a new turn (in-place prompt Edit → Send).
     pub fn submit_text(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
+        self.submit_text_with_mcp_option(text, false, None, cx);
+    }
+
+    /// Queue a prompt as a new turn with Komet Pilot's MCP tools enabled.
+    pub fn submit_text_with_mcp(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
+        self.submit_text_with_mcp_option(text, true, None, cx);
+    }
+
+    /// Queue a Komet Pilot prompt using the explicitly selected agent/model.
+    pub fn submit_text_with_mcp_and_model(
+        &mut self,
+        text: impl Into<String>,
+        harness: HarnessId,
+        model: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.submit_text_with_mcp_option(text, true, Some((harness, model)), cx);
+    }
+
+    fn submit_text_with_mcp_option(
+        &mut self,
+        text: impl Into<String>,
+        use_mcp: bool,
+        model_override: Option<(HarnessId, Option<String>)>,
+        cx: &mut Context<Self>,
+    ) {
         let text = text.into().trim().to_string();
         // A pending question no longer blocks the composer: steering (or
         // queueing) while the agent waits is exactly what the dock is for.
@@ -4775,7 +4801,7 @@ impl Composer {
         }
         // The text was handed in, not typed: a draft in the input is not its
         // owner, so the send must leave the input and its files alone.
-        self.send(text, false, false, false, cx);
+        self.send(text, false, false, use_mcp, model_override, cx);
     }
 
     pub fn stage_action_prompt(&mut self, prompt: impl Into<String>, cx: &mut Context<Self>) {
@@ -4804,7 +4830,7 @@ impl Composer {
     /// re-applies the sending/blocked guards.
     pub fn resubmit_last(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = self.last_sent.clone() {
-            self.send(text, false, false, self.last_sent_used_mcp, cx);
+            self.send(text, false, false, self.last_sent_used_mcp, None, cx);
         }
     }
 
@@ -6305,12 +6331,12 @@ impl Composer {
             _ if self.send_blocked(cx) => {}
             SendButtonMode::Queue => self.enqueue_prompt(text, false, use_mcp, cx),
             SendButtonMode::Send => {
-                self.send(text, false, true, use_mcp, cx);
+                self.send(text, false, true, use_mcp, None, cx);
                 self.use_mcp_next_prompt = false;
             }
             SendButtonMode::Steer if use_mcp => self.enqueue_prompt(text, false, use_mcp, cx),
             SendButtonMode::Steer => {
-                self.send(text, true, true, false, cx);
+                self.send(text, true, true, false, None, cx);
                 self.use_mcp_next_prompt = false;
             }
         }
@@ -6368,7 +6394,7 @@ impl Composer {
                 if self.run_live(cx) {
                     self.enqueue_prompt(prompt.to_owned(), false, true, cx);
                 } else {
-                    self.send(prompt.to_owned(), false, true, true, cx);
+                    self.send(prompt.to_owned(), false, true, true, None, cx);
                 }
                 self.refocus_input_pending = true;
                 true
@@ -6476,7 +6502,7 @@ impl Composer {
                     .or_default()
                     .extend(item.elements);
             }
-            self.send(item.text, item.steer, false, item.use_mcp, cx);
+            self.send(item.text, item.steer, false, item.use_mcp, None, cx);
         }
     }
 
@@ -6505,7 +6531,7 @@ impl Composer {
                 && !self.send_blocked(cx)
                 && self.state.read(cx).send_block_reason().is_none();
             if sendable {
-                self.send(queued.text, false, false, queued.use_mcp, cx);
+                self.send(queued.text, false, false, queued.use_mcp, None, cx);
             } else {
                 // Re-park without the input-clearing path: the text already
                 // left the input when it was queued, and the draft staged
@@ -6603,6 +6629,7 @@ impl Composer {
         steer: bool,
         from_input: bool,
         use_mcp: bool,
+        model_override: Option<(HarnessId, Option<String>)>,
         cx: &mut Context<Self>,
     ) {
         if !steer && !text.trim().is_empty() {
@@ -6660,6 +6687,12 @@ impl Composer {
             resolved.model = config.model.clone();
             resolved.reasoning = config.reasoning;
             resolved.model_options = config.model_options.clone();
+        }
+        if let Some((harness, model)) = model_override {
+            resolved.harness = Some(harness);
+            resolved.model = model;
+            resolved.reasoning = None;
+            resolved.model_options.clear();
         }
         let existing_cwd = side_chat
             .as_ref()

@@ -32,6 +32,11 @@ pub struct AutomationTemplate {
 }
 
 pub enum AutomationsEvent {
+    StartChatWithPrompt {
+        prompt: String,
+        harness: Option<HarnessId>,
+        model: Option<String>,
+    },
     OpenSession {
         chat_id: String,
         automation_id: String,
@@ -185,25 +190,6 @@ pub fn automation_form_valid(name: &str, instructions: &str, targets: &[String])
         && instructions.chars().count() <= AUTOMATION_INSTRUCTIONS_MAX_CHARS
         && targets.len() == 1
         && !targets[0].trim().is_empty()
-}
-
-fn automation_name_from_prompt(prompt: &str) -> String {
-    let first_line = prompt
-        .lines()
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or("");
-    let title = first_line
-        .split(['.', '?', '!'])
-        .next()
-        .unwrap_or("")
-        .trim()
-        .trim_matches(|character: char| matches!(character, ':' | ';' | ',' | '-'));
-    let title = if title.is_empty() {
-        "New automation"
-    } else {
-        title
-    };
-    title.chars().take(60).collect()
 }
 
 fn select_automation_project(selected: &mut Vec<String>, project_id: String) {
@@ -669,7 +655,7 @@ impl AutomationsPage {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let name_input = cx.new(|cx| ComposerInput::new("e.g. Morning project review", cx));
         let instructions_input =
-            cx.new(|cx| ComposerInput::new("Describe what Komet should automate…", cx));
+            cx.new(|cx| ComposerInput::new("Ask Komet about or describe an automation…", cx));
         let once_input = cx.new(|cx| ComposerInput::new("YYYY-MM-DD HH:MM (UTC)", cx));
         let timezone_input = cx.new(|cx| ComposerInput::new("IANA timezone (e.g. UTC)", cx));
         let debounce_input = cx.new(|cx| ComposerInput::new("Seconds (0–86400)", cx));
@@ -984,16 +970,22 @@ impl AutomationsPage {
             cx.notify();
             return;
         }
-        if self.selected_targets.len() != 1 {
-            self.error = Some("Choose a local project above the prompt first.".into());
-            cx.notify();
-            return;
-        }
-        let name = automation_name_from_prompt(&instructions);
-        self.name_input
-            .update(cx, |input, cx| input.set_text(name, cx));
-        self.editing_id = None;
-        self.save_automation(false, cx);
+        let prompt = self
+            .selected_targets
+            .first()
+            .map(|space_id| {
+                format!(
+                    "Use the local project '{}' as the automation target.",
+                    self.project_display_name(space_id)
+                )
+            })
+            .map(|context| format!("{context}\n\n{instructions}"))
+            .unwrap_or(instructions);
+        cx.emit(AutomationsEvent::StartChatWithPrompt {
+            prompt,
+            harness: self.harness,
+            model: self.model.clone(),
+        });
     }
 
     fn save_automation(&mut self, from_modal: bool, cx: &mut Context<Self>) {
@@ -2159,7 +2151,7 @@ impl AutomationsPage {
             .map(|space| space.display_name().to_string())
             .unwrap_or_else(|| {
                 if self.selected_targets.is_empty() {
-                    "Choose a project".to_string()
+                    "Target project (optional)".to_string()
                 } else {
                     "Project unavailable".to_string()
                 }
@@ -3088,8 +3080,7 @@ impl AutomationsPage {
     ) -> AnyElement {
         let can_pick_model = local_engine_available && self.harness.is_some();
         let has_prompt = !self.instructions_input.read(cx).text().trim().is_empty();
-        let has_project = self.selected_targets.len() == 1;
-        let can_submit = has_prompt && has_project && local_engine_available && !self.saving;
+        let can_submit = has_prompt && local_engine_available && !self.saving;
         let suggestions = automation_suggestions(self.suggestion_offset);
         let selected_project_name = self.selected_project_label();
         let selected_model_label = self.selected_model_label(local_engine_available);
@@ -3385,11 +3376,7 @@ impl AutomationsPage {
                                                             .items_center()
                                                             .gap(px(5.0))
                                                             .text_size(px(11.5))
-                                                            .text_color(if has_project {
-                                                                theme.text_muted
-                                                            } else {
-                                                                theme.text
-                                                            })
+                                                            .text_color(theme.text_muted)
                                                             .hover(|s| {
                                                                 s.bg(theme.surface_raised)
                                                                     .text_color(theme.text)
@@ -3429,7 +3416,7 @@ impl AutomationsPage {
                                             )
                                             ,
                                     )
-                                    // Right: model picker + submit button
+                                    // The selected model runs this prompt in a thread.
                                     .child(
                                         div()
                                             .flex()
@@ -3523,7 +3510,7 @@ impl AutomationsPage {
                                             .child(
                                                 div()
                                                     .id("automation-prompt-submit")
-                                                    .aria_label("Create automation from prompt")
+                                                    .aria_label("Ask Komet")
                                                     .role(gpui::Role::Button)
                                                     .size(px(28.0))
                                                     .flex_none()
@@ -5253,21 +5240,6 @@ mod tests {
             "Summarize changes.",
             &["space".into()]
         ));
-    }
-
-    #[test]
-    fn prompt_creates_bounded_name_from_first_sentence() {
-        assert_eq!(
-            automation_name_from_prompt("Summarize open bugs. Then list priorities."),
-            "Summarize open bugs"
-        );
-        assert_eq!(automation_name_from_prompt("   "), "New automation");
-        assert!(
-            automation_name_from_prompt(&"a".repeat(200))
-                .chars()
-                .count()
-                <= 60
-        );
     }
 
     #[test]
