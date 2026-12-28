@@ -2723,9 +2723,10 @@ impl BrowserSurface {
                 // En-tête : onglets + recherche + Clear…
                 .child(
                     div()
-                        .h(px(36.0))
+                        .min_h(px(36.0))
                         .flex_none()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .gap(px(4.0))
                         .px(px(10.0))
@@ -2773,6 +2774,9 @@ impl BrowserSurface {
                                 div()
                                     .id("browser-panel-search")
                                     .w(px(200.0))
+                                    .min_w(px(96.0))
+                                    .max_w(px(200.0))
+                                    .flex_1()
                                     .h(px(24.0))
                                     .rounded(px(6.0))
                                     .border_1()

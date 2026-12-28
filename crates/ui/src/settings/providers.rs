@@ -3685,6 +3685,8 @@ impl ProvidersPage {
         div()
             .flex()
             .flex_row()
+            .flex_wrap()
+            .min_w_0()
             .items_center()
             .gap(px(10.0))
             .child(
@@ -3722,6 +3724,9 @@ impl ProvidersPage {
             .child(
                 div()
                     .w(px(190.0))
+                    .min_w(px(120.0))
+                    .max_w(px(190.0))
+                    .flex_1()
                     .h(px(30.0))
                     .rounded(px(8.0))
                     .border_1()
@@ -4253,6 +4258,7 @@ impl Render for ProvidersPage {
                 div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(10.0))
                     .child(
@@ -4754,10 +4760,10 @@ mod tests {
     }
 
     #[test]
-    fn switching_moves_the_active_account() {
+    fn switching_moves_the_antigravity_active_account() {
         let account = |id: &str, active: bool| AgentAccount {
             id: id.into(),
-            harness: HarnessId::Codex,
+            harness: HarnessId::Antigravity,
             email: None,
             plan_label: None,
             active,
@@ -4778,7 +4784,7 @@ mod tests {
         };
 
         let mut snapshot = baseline.clone();
-        select_active_account(&mut snapshot, HarnessId::Codex, "selected");
+        select_active_account(&mut snapshot, HarnessId::Antigravity, "selected");
         assert_eq!(
             flags(&snapshot),
             [false, true],
@@ -4791,7 +4797,7 @@ mod tests {
         assert_eq!(flags(&snapshot), flags(&baseline));
 
         // Foreign harness: matches no account either, flags stay put.
-        select_active_account(&mut snapshot, HarnessId::ClaudeCode, "selected");
+        select_active_account(&mut snapshot, HarnessId::Codex, "selected");
         assert_eq!(flags(&snapshot), flags(&baseline));
     }
 

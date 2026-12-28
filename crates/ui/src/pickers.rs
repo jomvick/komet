@@ -5005,6 +5005,31 @@ mod tests {
     }
 
     #[test]
+    fn normalize_keeps_each_devin_model_available_to_the_picker() {
+        let models = normalize_model_rows(
+            HarnessId::Devin,
+            vec![
+                bare_model("swe-1-7-medium", "SWE-1.7 Medium"),
+                bare_model("adaptive", "Adaptive"),
+            ],
+        );
+        assert_eq!(
+            models
+                .iter()
+                .map(|model| model.id.as_str())
+                .collect::<Vec<_>>(),
+            ["swe-1-7-medium", "adaptive"]
+        );
+        assert_eq!(
+            models
+                .iter()
+                .map(|model| model.label.as_str())
+                .collect::<Vec<_>>(),
+            ["SWE-1.7 Medium", "Adaptive"]
+        );
+    }
+
+    #[test]
     fn normalize_collapses_duplicate_visible_rows_with_identical_capabilities() {
         let mut distinct_model = bare_model("auto-balanced", "Auto");
         distinct_model.reasoning_levels = vec![ReasoningLevel::High];

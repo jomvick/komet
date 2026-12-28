@@ -6764,6 +6764,38 @@ mod tests {
     }
 
     #[test]
+    fn devin_models_from_session_config_options_keep_all_wire_rows() {
+        let response = json!({
+            "sessionId": "devin-session",
+            "configOptions": [{
+                "id": "model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "swe-1-7-medium",
+                "options": [
+                    { "value": "swe-1-7-medium", "name": "SWE-1.7 Medium" },
+                    { "value": "adaptive", "name": "Adaptive" }
+                ]
+            }]
+        });
+        let models = models_from_session(&response, &(devin_spec().models)());
+        assert_eq!(
+            models
+                .iter()
+                .map(|model| model.id.as_str())
+                .collect::<Vec<_>>(),
+            ["swe-1-7-medium", "adaptive"]
+        );
+        assert_eq!(
+            models
+                .iter()
+                .map(|model| model.label.as_str())
+                .collect::<Vec<_>>(),
+            ["SWE-1.7 Medium", "Adaptive"]
+        );
+    }
+
+    #[test]
     fn model_1m_variants_collapse_into_a_context_window_trait() {
         let response = json!({
             "sessionId": "s-1",
