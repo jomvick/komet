@@ -34,6 +34,8 @@ pub struct AutomationTemplate {
 pub enum AutomationsEvent {
     StartChatWithPrompt {
         prompt: String,
+        harness: Option<HarnessId>,
+        model: Option<String>,
     },
     OpenSession {
         chat_id: String,
@@ -137,6 +139,25 @@ fn automation_field(theme: &Theme, input: AnyElement) -> gpui::Div {
         .text_size(px(13.0))
         .text_color(theme.text)
         .child(input)
+}
+
+fn anchored_above_end_opaque(id: impl Into<SharedString>, content: AnyElement) -> AnyElement {
+    div()
+        .absolute()
+        .top_0()
+        .right_0()
+        .size_0()
+        .child(
+            gpui::deferred(
+                gpui::anchored()
+                    .anchor(Anchor::BottomRight)
+                    .snap_to_window_with_margin(px(8.0))
+                    .child(div().id(id.into()).occlude().pb(px(6.0)).child(content)),
+            )
+            .priority(2)
+            .into_any_element(),
+        )
+        .into_any_element()
 }
 
 fn anchored_below_end_opaque(
@@ -954,12 +975,17 @@ impl AutomationsPage {
             .first()
             .map(|space_id| {
                 format!(
-                    "Use the local project '{}' as the automation target.\n\n{instructions}",
+                    "Use the local project '{}' as the automation target.",
                     self.project_display_name(space_id)
                 )
             })
+            .map(|context| format!("{context}\n\n{instructions}"))
             .unwrap_or(instructions);
-        cx.emit(AutomationsEvent::StartChatWithPrompt { prompt });
+        cx.emit(AutomationsEvent::StartChatWithPrompt {
+            prompt,
+            harness: self.harness,
+            model: self.model.clone(),
+        });
     }
 
     fn save_automation(&mut self, from_modal: bool, cx: &mut Context<Self>) {
@@ -3052,11 +3078,14 @@ impl AutomationsPage {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let can_pick_model = local_engine_available && self.harness.is_some();
         let has_prompt = !self.instructions_input.read(cx).text().trim().is_empty();
         let can_submit = has_prompt && local_engine_available && !self.saving;
         let suggestions = automation_suggestions(self.suggestion_offset);
         let selected_project_name = self.selected_project_label();
+        let selected_model_label = self.selected_model_label(local_engine_available);
         let project_menu = self.build_project_menu("automation-prompt-project", theme, cx);
+        let model_menu = self.build_model_menu("automation-prompt", theme, cx);
 
         div()
             .w_full()
@@ -3387,12 +3416,97 @@ impl AutomationsPage {
                                             )
                                             ,
                                     )
-                                    // Send the prompt through the normal chat composer.
+                                    // The selected model runs this prompt in a thread.
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
                                             .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .relative()
+                                                    .child(
+                                                        div()
+                                                            .id("automation-prompt-model")
+                                                            .role(gpui::Role::Button)
+                                                            .when(can_pick_model, |el| {
+                                                                el.cursor_pointer().hover(|s| {
+                                                                    s.bg(theme.surface_raised)
+                                                                })
+                                                            })
+                                                            .when(!can_pick_model, |el| {
+                                                                el.opacity(0.5)
+                                                            })
+                                                            .rounded(px(7.0))
+                                                            .px(px(8.0))
+                                                            .py(px(5.0))
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(5.0))
+                                                            .text_size(px(11.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(theme.text)
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    if can_pick_model {
+                                                                        let open =
+                                                                            !this.model_menu_open;
+                                                                        this.close_all_menus();
+                                                                        this.model_menu_open = open;
+                                                                        this.model_search_input
+                                                                            .update(
+                                                                                cx,
+                                                                                |input, cx| {
+                                                                                    input.set_text(
+                                                                                        "", cx,
+                                                                                    )
+                                                                                },
+                                                                            );
+                                                                        if this.models.is_empty() {
+                                                                            this.load_models(cx);
+                                                                        }
+                                                                        cx.notify();
+                                                                    }
+                                                                },
+                                                            ))
+                                                            .when_some(
+                                                                self.harness,
+                                                                |el, harness| {
+                                                                    el.child(
+                                                                        crate::icons::icon(
+                                                                            crate::pickers::harness_brand_icon(
+                                                                                harness,
+                                                                            )
+                                                                            .0,
+                                                                        )
+                                                                        .size(px(13.0))
+                                                                        .text_color(theme.accent),
+                                                                    )
+                                                                },
+                                                            )
+                                                            .child(selected_model_label)
+                                                            .when(can_pick_model, |el| {
+                                                                el.child(
+                                                                    crate::icons::icon(
+                                                                        crate::icons::ALT_ARROW_DOWN,
+                                                                    )
+                                                                    .size(px(10.0))
+                                                                    .text_color(theme.text_muted),
+                                                                )
+                                                            }),
+                                                    )
+                                                    .when(
+                                                        self.model_menu_open && can_pick_model,
+                                                        |trigger| {
+                                                            trigger.child(
+                                                                anchored_above_end_opaque(
+                                                                    "automation-prompt-model-popover",
+                                                                    model_menu.into_any_element(),
+                                                                ),
+                                                            )
+                                                        },
+                                                    ),
+                                            )
                                             .child(
                                                 div()
                                                     .id("automation-prompt-submit")

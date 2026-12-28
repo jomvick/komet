@@ -1369,6 +1369,25 @@ impl Pickers {
         cx.notify();
     }
 
+    /// Set the agent/model for the next new session without changing an
+    /// existing chat's persisted configuration.
+    pub fn set_new_chat_model(
+        &mut self,
+        harness: HarnessId,
+        model: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.read(cx).selected_chat.is_some() {
+            return;
+        }
+        self.config.harness = Some(harness);
+        self.config.model = model;
+        self.config.reasoning = None;
+        self.config.model_options.clear();
+        self.ensure_models(harness, ModelsLoad::Fill, cx);
+        cx.notify();
+    }
+
     fn view_harness(&mut self, harness: HarnessId, cx: &mut Context<Self>) {
         self.model_rail = ModelRail::Harness;
         self.viewed_harness = Some(harness);

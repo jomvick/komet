@@ -463,11 +463,27 @@ impl Shell {
             self.automations_sub = Some(cx.subscribe(
                 &page,
                 |this: &mut Shell, _, event: &AutomationsEvent, cx| match event {
-                    AutomationsEvent::StartChatWithPrompt { prompt } => {
+                    AutomationsEvent::StartChatWithPrompt {
+                        prompt,
+                        harness,
+                        model,
+                    } => {
                         this.automation_return = None;
                         this.open_new_thread(cx);
                         this.composer.update(cx, |composer, cx| {
-                            composer.submit_text_with_mcp(prompt.clone(), cx);
+                            if let Some(harness) = harness {
+                                composer.pickers().update(cx, |pickers, cx| {
+                                    pickers.set_new_chat_model(*harness, model.clone(), cx);
+                                });
+                                composer.submit_text_with_mcp_and_model(
+                                    prompt.clone(),
+                                    *harness,
+                                    model.clone(),
+                                    cx,
+                                );
+                            } else {
+                                composer.submit_text_with_mcp(prompt.clone(), cx);
+                            }
                         });
                     }
                     AutomationsEvent::OpenSession {
