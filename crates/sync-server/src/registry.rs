@@ -109,7 +109,11 @@ impl RegistryRoom {
 
     /// Merge one batch. Returns the `ack` and, when anything changed, the `rows`
     /// frame to broadcast (to every socket, the sender included).
-    pub fn push(&mut self, batch: &str, ops: &[RowOp]) -> (String, Option<String>) {
+    pub fn push(
+        &mut self,
+        batch: &str,
+        ops: &[RowOp],
+    ) -> rusqlite::Result<(String, Option<String>)> {
         let next_seq = self.seq + 1;
         let mut touched: Vec<RegistryRow> = Vec::new();
         let mut applied = 0u64;
@@ -131,10 +135,7 @@ impl RegistryRoom {
         let rows_frame = if applied > 0 {
             // Row + seq land together: a crash between them would hand a client a
             // `rows` frame for a sequence the next boot never reaches.
-            let persist = self.persist(next_seq, &touched);
-            if let Err(err) = persist {
-                tracing::error!(error = %err, "registry persistence failed");
-            }
+            self.persist(next_seq, &touched)?;
             self.seq = next_seq;
             for row in &touched {
                 self.rows
@@ -145,7 +146,7 @@ impl RegistryRoom {
             None
         };
         let ack = json!({ "t": "ack", "batch": batch, "seq": self.seq, "applied": applied });
-        (ack.to_string(), rows_frame)
+        Ok((ack.to_string(), rows_frame))
     }
 
     fn persist(&self, seq: u64, rows: &[RegistryRow]) -> rusqlite::Result<()> {
@@ -232,7 +233,7 @@ mod tests {
         assert_eq!(state["full"], true);
         assert_eq!(state["rows"].as_array().unwrap().len(), 0);
 
-        let (ack, rows_frame) = room.push("b1", &[op("chat", "c1", "1", "first")]);
+        let (ack, rows_frame) = room.push("b1", &[op("chat", "c1", "1", "first")]).unwrap();
         let rows_frame = rows_frame.expect("rows frame");
         let (pushed_seq, pushed_rows) = rows(&rows_frame);
         assert_eq!(pushed_rows.len(), 1);
@@ -252,7 +253,7 @@ mod tests {
         let path = dir.path().join("room.db");
         {
             let mut room = RegistryRoom::open(&path).unwrap();
-            room.push("b1", &[op("space", "s1", "1", "proj")]);
+            room.push("b1", &[op("space", "s1", "1", "proj")]).unwrap();
         }
         let room = RegistryRoom::open(&path).unwrap();
         let state: Value = serde_json::from_str(&room.state_frame(None)).unwrap();
@@ -265,8 +266,8 @@ mod tests {
     #[test]
     fn an_older_write_does_not_bump_the_sequence() {
         let (_dir, mut room) = room();
-        room.push("b1", &[op("chat", "c1", "2", "newer")]);
-        let (ack, rows) = room.push("b2", &[op("chat", "c1", "1", "older")]);
+        room.push("b1", &[op("chat", "c1", "2", "newer")]).unwrap();
+        let (ack, rows) = room.push("b2", &[op("chat", "c1", "1", "older")]).unwrap();
         let ack: Value = serde_json::from_str(&ack).unwrap();
         assert_eq!(ack["applied"], 0, "an LWW loser is not applied");
         assert_eq!(ack["seq"], 1);
@@ -278,7 +279,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("room.db");
         let mut room = RegistryRoom::open(&path).unwrap();
-        room.push("b1", &[op("chat", "c1", "1", "doomed")]);
+        room.push("b1", &[op("chat", "c1", "1", "doomed")]).unwrap();
         let delete = RowOp {
             kind: "chat".into(),
             id: "c1".into(),
@@ -287,13 +288,40 @@ mod tests {
             hlc: "2".into(),
             clocks: None,
         };
-        room.push("b2", &[delete]);
+        room.push("b2", &[delete]).unwrap();
         drop(room);
         let room = RegistryRoom::open(&path).unwrap();
         let state: Value = serde_json::from_str(&room.state_frame(None)).unwrap();
         let row: RegistryRow = serde_json::from_value(state["rows"][0].clone()).unwrap();
         assert!(row.deleted);
         assert_eq!(row.seq, 2);
+    }
+
+    #[test]
+    fn failed_persistence_does_not_publish_or_advance_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("room.db");
+        let mut room = RegistryRoom::open(&path).unwrap();
+        room.db
+            .execute_batch(
+                "CREATE TRIGGER reject_registry_write BEFORE INSERT ON registry_rows
+                 BEGIN SELECT RAISE(ABORT, 'injected persistence failure'); END;",
+            )
+            .unwrap();
+
+        assert!(
+            room.push("b1", &[op("chat", "c1", "1", "not-saved")])
+                .is_err()
+        );
+        let state: Value = serde_json::from_str(&room.state_frame(None)).unwrap();
+        assert_eq!(state["seq"], 0);
+        assert!(state["rows"].as_array().unwrap().is_empty());
+
+        drop(room);
+        let reopened = RegistryRoom::open(&path).unwrap();
+        let state: Value = serde_json::from_str(&reopened.state_frame(None)).unwrap();
+        assert_eq!(state["seq"], 0);
+        assert!(state["rows"].as_array().unwrap().is_empty());
     }
 
     #[test]

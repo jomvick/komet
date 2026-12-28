@@ -838,7 +838,16 @@ fn registry_frame(
                 Ok(ops) => ops,
                 Err(message) => return Some(registry::error_frame("invalid_op", &message)),
             };
-            let (ack, rows) = lock_registry(registry).push(&batch, &ops);
+            let (ack, rows) = match lock_registry(registry).push(&batch, &ops) {
+                Ok(result) => result,
+                Err(error) => {
+                    tracing::error!(error = %error, "registry persistence failed");
+                    return Some(registry::error_frame(
+                        "persistence_failed",
+                        "registry update could not be saved",
+                    ));
+                }
+            };
             if let Some(rows) = rows {
                 let _ = registry_tx.send(rows);
             }

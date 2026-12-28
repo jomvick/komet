@@ -4,9 +4,9 @@
 use super::*;
 
 impl Shell {
-    /// The "+" affordances: the native folder picker. Picking folders adds
-    /// them as projects and stays on the grouped project view — no redirect
-    /// into the new space (the way file managers behave).
+    /// The "+" affordances: the native folder picker. Picking a folder adds
+    /// it as a project and lands the canvas on it (new-session view, project
+    /// selected) so the user can start working immediately.
     pub(crate) fn open_project_folder_picker(&mut self, cx: &mut Context<Self>) {
         // Inside an environment workspace the OS picker would browse THIS
         // machine's filesystem — the project must live on the environment,
@@ -57,23 +57,26 @@ impl Shell {
         }));
     }
 
-    /// Create the space for `path` on `device`. Same (device, folder) already
-    /// having a space is a no-op — the user stays where they are either way.
+    /// Create the space for `path` on `device` and land the canvas on it.
+    /// Same (device, folder) already having a space skips the create but still
+    /// selects that project, so adding a folder always jumps to it.
     pub(crate) fn create_space_at(&mut self, device: Device, path: String, cx: &mut Context<Self>) {
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             return;
         };
         // Same (device, folder) already has a space → nothing to create; the
         // engine dedupes this case too (a createSpace for a duplicate pair
-        // no-ops), so creating would leave the minted id dangling.
-        if self
+        // no-ops), so creating would leave the minted id dangling. Still jump
+        // to the existing project.
+        if let Some(existing) = self
             .state
             .read(cx)
             .spaces
             .iter()
-            .any(|s| s.device_id == device.id && s.path == path)
+            .find(|s| s.device_id == device.id && s.path == path)
+            .map(|s| s.id.clone())
         {
-            cx.notify();
+            self.open_new_session_in(Some(existing), cx);
             return;
         }
         let space_id = uuid::Uuid::new_v4().to_string();
@@ -96,6 +99,12 @@ impl Shell {
             }
             cx.notify();
         });
+        // Land on the new project: new-session canvas, project selected, so
+        // the composer's project picker and the canvas both point at it. The
+        // sidebar filter is left alone on purpose: setting it would switch the
+        // sidebar to the flat filtered list, where project headers can't be
+        // collapsed.
+        self.open_new_session_in(Some(space_id.clone()), cx);
         let params = serde_json::json!({
             "op": "createSpace",
             "spaceId": space_id,
@@ -111,6 +120,12 @@ impl Shell {
                     // surface an inline error on the native-picker path.
                     shell.state.update(cx, |s, cx| {
                         s.spaces.retain(|space| space.id != space_id);
+                        // The canvas was aimed at this row: fall back to the
+                        // first project on the picked device instead of a
+                        // selection that no longer exists.
+                        if s.selected_space.as_deref() == Some(space_id.as_str()) {
+                            s.selected_space = s.first_space_on_picked_device();
+                        }
                         cx.notify();
                     });
                     tracing::warn!(error = %err, "createSpace failed");

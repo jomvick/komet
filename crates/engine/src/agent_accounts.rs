@@ -48,7 +48,7 @@
 //! mistaken for an expired token and rewrote the live keyring on every probe.
 
 use komet_harness::platform::NoConsole as _;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -1772,6 +1772,45 @@ impl AgentAccounts {
             for (idx, usage) in results {
                 if let Some(windows) = usage {
                     accounts[idx].usage_windows = windows;
+                }
+            }
+        }
+        // Last-known usage for every account still without windows: inactive
+        // logins are never probed (quotas describe the live CLI session) and a
+        // live probe can fail, but each successful probe is already persisted
+        // per account — replay the newest sample so badges show real measured
+        // usage instead of nothing. Local read only, never a network call.
+        {
+            let store = lock(&self.inner.usage_sink)
+                .as_ref()
+                .map(|(store, _)| store.clone());
+            if let Some(store) = store {
+                let buckets: HashSet<String> = accounts
+                    .iter()
+                    .filter(|account| account.usage_windows.is_empty())
+                    .filter_map(|account| {
+                        account
+                            .email
+                            .as_deref()
+                            .map(|email| format!("{}:{}", account.harness.as_str(), email))
+                    })
+                    .collect();
+                if !buckets.is_empty() {
+                    let persisted = store.latest_quota_windows(&buckets);
+                    for account in &mut accounts {
+                        if !account.usage_windows.is_empty() {
+                            continue;
+                        }
+                        let Some(email) = account.email.as_deref() else {
+                            continue;
+                        };
+                        let key = format!("{}:{}", account.harness.as_str(), email);
+                        if let Some(windows) = persisted.get(&key)
+                            && !windows.is_empty()
+                        {
+                            account.usage_windows = windows.clone();
+                        }
+                    }
                 }
             }
         }
@@ -10221,6 +10260,63 @@ mod tests {
             .await
             .expect("adopt probe");
         assert!(!adopted, "garbage secret must not be adopted as a login");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Account badges read `usage_windows` from `list()`: an inactive login is
+    /// never probed, so without the persisted-sample fallback its badge stays
+    /// empty forever even though real quota history exists on disk.
+    #[tokio::test]
+    async fn list_replays_persisted_quota_sample_for_unprobed_accounts() {
+        let root = std::env::temp_dir().join(format!(
+            "komet-quota-fallback-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let accounts = AgentAccounts::new(dedup_test_config(&root));
+        let store = Arc::new(crate::usage::UsageStore::open(&root.join("store")).unwrap());
+        accounts.set_usage_store(store.clone(), "device-1".into());
+
+        let slot = |id: &str, account_key: &str, email: &str| Slot {
+            id: id.into(),
+            harness: HarnessId::Antigravity,
+            account_key: account_key.into(),
+            profile: SlotProfile {
+                email: email.into(),
+                display_name: None,
+                organization: None,
+                plan: None,
+                auth_kind: AgentAuthKind::Oauth,
+            },
+            credentials: serde_json::json!({}),
+            claude_config: None,
+            saved_at: 1000,
+            created_at: None,
+        };
+        let measured = slot("aaaaaaaaaaaaaaaa", "k1", "agy@example.com");
+        let unmeasured = slot("bbbbbbbbbbbbbbbb", "k2", "other@example.com");
+        accounts.write_slot(&measured).unwrap();
+        accounts.write_slot(&unmeasured).unwrap();
+
+        let windows = vec![AgentUsageWindow {
+            label: "Gemini".into(),
+            used_fraction: 0.25,
+            resets_at: None,
+            display_value: None,
+            window_seconds: Some(604_800),
+        }];
+        accounts.record_quota_sample(HarnessId::Antigravity, &measured, &windows);
+
+        let snapshot = accounts.list(UsageMode::Offline).await.expect("list");
+        let by_email = |email: &str| {
+            snapshot
+                .accounts
+                .iter()
+                .find(|a| a.harness == HarnessId::Antigravity && a.email.as_deref() == Some(email))
+                .unwrap_or_else(|| panic!("missing account {email}: {snapshot:?}"))
+        };
+        assert_eq!(by_email("agy@example.com").usage_windows, windows);
+        assert!(by_email("other@example.com").usage_windows.is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

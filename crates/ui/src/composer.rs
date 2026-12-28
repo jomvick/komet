@@ -43,8 +43,7 @@ use crate::theme::Theme;
 // Constants + pure decision logic
 // ---------------------------------------------------------------------------
 
-/// Expanded-mode textarea vertical padding: `pt-4 pb-1` (komet composer.tsx
-/// line 578) = 16 + 4.
+/// Expanded-mode textarea vertical padding used by intrinsic-height math.
 pub const TEXTAREA_PAD_V: f32 = 14.0;
 pub const TEXTAREA_MIN: f32 = 54.0;
 pub const TEXTAREA_MAX: f32 = 240.0;
@@ -143,9 +142,8 @@ pub fn input_content_height(wrapped_lines: usize) -> f32 {
 }
 
 /// Total expanded composer height (border-box) for a content height: the
-/// textarea BOX (content + `pt-4 pb-1`) clamps to 76–260 exactly like the
-/// original's auto-grow effect, then the 46px actions row and the hairline
-/// ride on top. Range 124–308.
+/// textarea box clamps to 54–240px, then the 40px actions row and 2px border
+/// ride on top. Range 96–282.
 pub fn composer_total_height(content_height: f32) -> f32 {
     (content_height + TEXTAREA_PAD_V).clamp(TEXTAREA_MIN, TEXTAREA_MAX)
         + ACTIONS_ROW_HEIGHT
@@ -459,6 +457,15 @@ fn append_action_prompt(current: &str, prompt: String) -> String {
     } else {
         format!("{}\n\n{prompt}", current.trim_end())
     }
+}
+
+fn append_transcript_quote(current: &str, quoted: &str) -> String {
+    let quote = quoted
+        .split('\n')
+        .map(|line| format!("> {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    append_action_prompt(current, format!("Shared from transcript:\n{quote}\n\n"))
 }
 
 /// Start a state reason with a capital: the block reasons are lowercase status
@@ -2176,6 +2183,27 @@ impl ComposerInput {
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.last_edit = None;
+        self.reset_blink();
+        cx.emit(ComposerInputEvent::Edited);
+        cx.notify();
+    }
+
+    /// Append a transcript quote as one undoable edit while keeping the
+    /// existing draft's edit history intact.
+    pub fn append_transcript_quote(&mut self, quoted: &str, cx: &mut Context<Self>) {
+        self.invalidate_mention_tooltip();
+        let trimmed_end = self.content.trim_end().len();
+        let inserted = append_transcript_quote(&self.content, quoted);
+        let suffix = inserted[trimmed_end..].to_owned();
+        let replaced = trimmed_end..self.content.len();
+        self.record_edit(&replaced, &suffix);
+        self.content.replace_range(replaced.clone(), &suffix);
+        self.refresh_projection();
+        let cursor = replaced.start + suffix.len();
+        self.selected_range = cursor..cursor;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.follow_cursor = true;
         self.reset_blink();
         cx.emit(ComposerInputEvent::Edited);
         cx.notify();
@@ -4755,6 +4783,20 @@ impl Composer {
         self.input.update(cx, |input, cx| {
             input.set_text(append_action_prompt(input.text(), prompt), cx);
         });
+    }
+
+    /// Add a transcript excerpt to the draft as a quoted block and focus it.
+    pub fn quote_transcript_text(
+        &mut self,
+        quoted: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focus = self.input.update(cx, |input, cx| {
+            input.append_transcript_quote(quoted, cx);
+            input.focus_handle.clone()
+        });
+        window.focus(&focus, cx);
     }
 
     /// Resubmit the last full-turn prompt verbatim (the error chip's
@@ -8922,14 +8964,12 @@ impl Render for Composer {
         // and none of them fade — the full cluster stays visible throughout).
         let cluster_dy = morph_cluster_dy(morph_t);
         let body = if expanded {
-            // Expanded: textarea on top (`px-4 pb-1 pt-4`), actions row
-            // (`px-3 pb-2.5 pt-1`, h-8 chips → 46px) ABSOLUTE at the pill's
-            // stationary bottom — constant screen-y through the morph, with
-            // the 2.5px compact↔expanded centering delta gliding out. The
+            // Expanded: textarea on top, actions row absolute at the pill's
+            // stationary bottom — constant screen-y through the morph. The
             // text container is laid out at TARGET size (committed layout
             // never reflows mid-tween — the caret can't jump); its top pad
-            // eases 12→16 so the first line glides from its compact resting
-            // place. The whole control cluster stays at full alpha — chips,
+            // eases so the first line glides from its compact resting place.
+            // The whole control cluster stays at full alpha — chips,
             // attach and send are all (near-)stationary on the bottom anchor.
             let text_pt = morph_text_pad(morph_t);
             pill.h(px(pill_height))
@@ -9112,6 +9152,18 @@ mod tests {
         assert_eq!(
             append_action_prompt("  \n", "Commit these changes.".into()),
             "Commit these changes."
+        );
+    }
+
+    #[test]
+    fn transcript_quote_keeps_existing_draft_and_quotes_every_line() {
+        assert_eq!(
+            append_transcript_quote("Follow up", "first line\nsecond line"),
+            "Follow up\n\nShared from transcript:\n> first line\n> second line\n\n"
+        );
+        assert_eq!(
+            append_transcript_quote("", "one line"),
+            "Shared from transcript:\n> one line\n\n"
         );
     }
 
@@ -9662,18 +9714,16 @@ mod tests {
 
     #[test]
     fn auto_grow_math() {
-        // The source heights (komet composer.tsx line 235 clamp, composer-
-        // actions.tsx row, 1px hairlines): 76+46+2 empty … 260+46+2 capped.
-        assert_eq!(COMPOSER_MIN_HEIGHT, 124.0);
-        assert_eq!(COMPOSER_MAX_HEIGHT, 308.0);
-        // One line sits at the floor: the textarea BOX (content + `pt-4 pb-1`)
-        // clamps UP to 76 exactly like `Math.max(scrollHeight, 76)` — this is
-        // what makes the always-expanded new-chat composer 124px tall.
+        // The expanded textarea clamps to 54–240px, with a 40px actions row
+        // and 2px border.
+        assert_eq!(COMPOSER_MIN_HEIGHT, 96.0);
+        assert_eq!(COMPOSER_MAX_HEIGHT, 282.0);
+        // One line sits at the floor, making the new-chat composer 96px tall.
         assert_eq!(
             composer_total_height(input_content_height(1)),
             COMPOSER_MIN_HEIGHT
         );
-        // Growth is linear once the textarea box exceeds its 76px floor.
+        // Growth is linear once the textarea box exceeds its 54px floor.
         let h4 = composer_total_height(input_content_height(4));
         assert_eq!(
             h4,
