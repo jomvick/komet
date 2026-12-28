@@ -4764,6 +4764,20 @@ impl Composer {
 
     /// Queue a prompt as a new turn (in-place prompt Edit → Send).
     pub fn submit_text(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
+        self.submit_text_with_mcp_option(text, false, cx);
+    }
+
+    /// Queue a prompt as a new turn with Komet Pilot's MCP tools enabled.
+    pub fn submit_text_with_mcp(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
+        self.submit_text_with_mcp_option(text, true, cx);
+    }
+
+    fn submit_text_with_mcp_option(
+        &mut self,
+        text: impl Into<String>,
+        use_mcp: bool,
+        cx: &mut Context<Self>,
+    ) {
         let text = text.into().trim().to_string();
         // A pending question no longer blocks the composer: steering (or
         // queueing) while the agent waits is exactly what the dock is for.
@@ -4775,7 +4789,7 @@ impl Composer {
         }
         // The text was handed in, not typed: a draft in the input is not its
         // owner, so the send must leave the input and its files alone.
-        self.send(text, false, false, false, cx);
+        self.send(text, false, false, use_mcp, cx);
     }
 
     pub fn stage_action_prompt(&mut self, prompt: impl Into<String>, cx: &mut Context<Self>) {

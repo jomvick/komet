@@ -32,6 +32,9 @@ pub struct AutomationTemplate {
 }
 
 pub enum AutomationsEvent {
+    StartChatWithPrompt {
+        prompt: String,
+    },
     OpenSession {
         chat_id: String,
         automation_id: String,
@@ -136,25 +139,6 @@ fn automation_field(theme: &Theme, input: AnyElement) -> gpui::Div {
         .child(input)
 }
 
-fn anchored_above_end_opaque(id: impl Into<SharedString>, content: AnyElement) -> AnyElement {
-    div()
-        .absolute()
-        .top_0()
-        .right_0()
-        .size_0()
-        .child(
-            gpui::deferred(
-                gpui::anchored()
-                    .anchor(Anchor::BottomRight)
-                    .snap_to_window_with_margin(px(8.0))
-                    .child(div().id(id.into()).occlude().pb(px(6.0)).child(content)),
-            )
-            .priority(2)
-            .into_any_element(),
-        )
-        .into_any_element()
-}
-
 fn anchored_below_end_opaque(
     id: impl Into<SharedString>,
     content: AnyElement,
@@ -185,25 +169,6 @@ pub fn automation_form_valid(name: &str, instructions: &str, targets: &[String])
         && instructions.chars().count() <= AUTOMATION_INSTRUCTIONS_MAX_CHARS
         && targets.len() == 1
         && !targets[0].trim().is_empty()
-}
-
-fn automation_name_from_prompt(prompt: &str) -> String {
-    let first_line = prompt
-        .lines()
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or("");
-    let title = first_line
-        .split(['.', '?', '!'])
-        .next()
-        .unwrap_or("")
-        .trim()
-        .trim_matches(|character: char| matches!(character, ':' | ';' | ',' | '-'));
-    let title = if title.is_empty() {
-        "New automation"
-    } else {
-        title
-    };
-    title.chars().take(60).collect()
 }
 
 fn select_automation_project(selected: &mut Vec<String>, project_id: String) {
@@ -669,7 +634,7 @@ impl AutomationsPage {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let name_input = cx.new(|cx| ComposerInput::new("e.g. Morning project review", cx));
         let instructions_input =
-            cx.new(|cx| ComposerInput::new("Describe what Komet should automate…", cx));
+            cx.new(|cx| ComposerInput::new("Ask Komet about or describe an automation…", cx));
         let once_input = cx.new(|cx| ComposerInput::new("YYYY-MM-DD HH:MM (UTC)", cx));
         let timezone_input = cx.new(|cx| ComposerInput::new("IANA timezone (e.g. UTC)", cx));
         let debounce_input = cx.new(|cx| ComposerInput::new("Seconds (0–86400)", cx));
@@ -984,16 +949,17 @@ impl AutomationsPage {
             cx.notify();
             return;
         }
-        if self.selected_targets.len() != 1 {
-            self.error = Some("Choose a local project above the prompt first.".into());
-            cx.notify();
-            return;
-        }
-        let name = automation_name_from_prompt(&instructions);
-        self.name_input
-            .update(cx, |input, cx| input.set_text(name, cx));
-        self.editing_id = None;
-        self.save_automation(false, cx);
+        let prompt = self
+            .selected_targets
+            .first()
+            .map(|space_id| {
+                format!(
+                    "Use the local project '{}' as the automation target.\n\n{instructions}",
+                    self.project_display_name(space_id)
+                )
+            })
+            .unwrap_or(instructions);
+        cx.emit(AutomationsEvent::StartChatWithPrompt { prompt });
     }
 
     fn save_automation(&mut self, from_modal: bool, cx: &mut Context<Self>) {
@@ -2159,7 +2125,7 @@ impl AutomationsPage {
             .map(|space| space.display_name().to_string())
             .unwrap_or_else(|| {
                 if self.selected_targets.is_empty() {
-                    "Choose a project".to_string()
+                    "Target project (optional)".to_string()
                 } else {
                     "Project unavailable".to_string()
                 }
@@ -3086,15 +3052,11 @@ impl AutomationsPage {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let can_pick_model = local_engine_available && self.harness.is_some();
         let has_prompt = !self.instructions_input.read(cx).text().trim().is_empty();
-        let has_project = self.selected_targets.len() == 1;
-        let can_submit = has_prompt && has_project && local_engine_available && !self.saving;
+        let can_submit = has_prompt && local_engine_available && !self.saving;
         let suggestions = automation_suggestions(self.suggestion_offset);
         let selected_project_name = self.selected_project_label();
-        let selected_model_label = self.selected_model_label(local_engine_available);
         let project_menu = self.build_project_menu("automation-prompt-project", theme, cx);
-        let model_menu = self.build_model_menu("automation-prompt", theme, cx);
 
         div()
             .w_full()
@@ -3385,11 +3347,7 @@ impl AutomationsPage {
                                                             .items_center()
                                                             .gap(px(5.0))
                                                             .text_size(px(11.5))
-                                                            .text_color(if has_project {
-                                                                theme.text_muted
-                                                            } else {
-                                                                theme.text
-                                                            })
+                                                            .text_color(theme.text_muted)
                                                             .hover(|s| {
                                                                 s.bg(theme.surface_raised)
                                                                     .text_color(theme.text)
@@ -3429,7 +3387,7 @@ impl AutomationsPage {
                                             )
                                             ,
                                     )
-                                    // Right: model picker + submit button
+                                    // Send the prompt through the normal chat composer.
                                     .child(
                                         div()
                                             .flex()
@@ -3437,93 +3395,8 @@ impl AutomationsPage {
                                             .gap(px(4.0))
                                             .child(
                                                 div()
-                                                    .relative()
-                                                    .child(
-                                                        div()
-                                                            .id("automation-prompt-model")
-                                                            .role(gpui::Role::Button)
-                                                            .when(can_pick_model, |el| {
-                                                                el.cursor_pointer().hover(|s| {
-                                                                    s.bg(theme.surface_raised)
-                                                                })
-                                                            })
-                                                            .when(!can_pick_model, |el| {
-                                                                el.opacity(0.5)
-                                                            })
-                                                            .rounded(px(7.0))
-                                                            .px(px(8.0))
-                                                            .py(px(5.0))
-                                                            .flex()
-                                                            .items_center()
-                                                            .gap(px(5.0))
-                                                            .text_size(px(11.5))
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .text_color(theme.text)
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    if can_pick_model {
-                                                                        let open =
-                                                                            !this.model_menu_open;
-                                                                        this.close_all_menus();
-                                                                        this.model_menu_open = open;
-                                                                        this.model_search_input
-                                                                            .update(
-                                                                                cx,
-                                                                                |input, cx| {
-                                                                                    input.set_text(
-                                                                                        "", cx,
-                                                                                    )
-                                                                                },
-                                                                            );
-                                                                        if this.models.is_empty() {
-                                                                            this.load_models(cx);
-                                                                        }
-                                                                        cx.notify();
-                                                                    }
-                                                                },
-                                                            ))
-                                                            .when_some(
-                                                                self.harness,
-                                                                |el, harness| {
-                                                                    el.child(
-                                                                        crate::icons::icon(
-                                                                            crate::pickers::harness_brand_icon(
-                                                                                harness,
-                                                                            )
-                                                                            .0,
-                                                                        )
-                                                                        .size(px(13.0))
-                                                                        .text_color(theme.accent),
-                                                                    )
-                                                                },
-                                                            )
-                                                            .child(selected_model_label)
-                                                            .when(can_pick_model, |el| {
-                                                                el.child(
-                                                                    crate::icons::icon(
-                                                                        crate::icons::ALT_ARROW_DOWN,
-                                                                    )
-                                                                    .size(px(10.0))
-                                                                    .text_color(theme.text_muted),
-                                                                )
-                                                            }),
-                                                    )
-                                                    .when(
-                                                        self.model_menu_open && can_pick_model,
-                                                        |trigger| {
-                                                            trigger.child(
-                                                                anchored_above_end_opaque(
-                                                                    "automation-prompt-model-popover",
-                                                                    model_menu.into_any_element(),
-                                                                ),
-                                                            )
-                                                        },
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
                                                     .id("automation-prompt-submit")
-                                                    .aria_label("Create automation from prompt")
+                                                    .aria_label("Ask Komet")
                                                     .role(gpui::Role::Button)
                                                     .size(px(28.0))
                                                     .flex_none()
@@ -5253,21 +5126,6 @@ mod tests {
             "Summarize changes.",
             &["space".into()]
         ));
-    }
-
-    #[test]
-    fn prompt_creates_bounded_name_from_first_sentence() {
-        assert_eq!(
-            automation_name_from_prompt("Summarize open bugs. Then list priorities."),
-            "Summarize open bugs"
-        );
-        assert_eq!(automation_name_from_prompt("   "), "New automation");
-        assert!(
-            automation_name_from_prompt(&"a".repeat(200))
-                .chars()
-                .count()
-                <= 60
-        );
     }
 
     #[test]

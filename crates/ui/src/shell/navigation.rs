@@ -462,20 +462,28 @@ impl Shell {
             let page = cx.new(|cx| AutomationsPage::new(state, cx));
             self.automations_sub = Some(cx.subscribe(
                 &page,
-                |this: &mut Shell, _, event: &AutomationsEvent, cx| {
-                    let AutomationsEvent::OpenSession {
+                |this: &mut Shell, _, event: &AutomationsEvent, cx| match event {
+                    AutomationsEvent::StartChatWithPrompt { prompt } => {
+                        this.automation_return = None;
+                        this.open_new_thread(cx);
+                        this.composer.update(cx, |composer, cx| {
+                            composer.submit_text_with_mcp(prompt.clone(), cx);
+                        });
+                    }
+                    AutomationsEvent::OpenSession {
                         chat_id,
                         automation_id,
-                    } = event;
-                    this.automation_return = Some((chat_id.clone(), automation_id.clone()));
-                    this.route = Route::Chat;
-                    this.nav.push(NavEntry::Chat(chat_id.clone()));
-                    this.state.update(cx, |state, cx| {
-                        state.select_chat(Some(chat_id.clone()), cx);
-                    });
-                    this.close_user_menu(cx);
-                    this.close_chat_menu(cx);
-                    cx.notify();
+                    } => {
+                        this.automation_return = Some((chat_id.clone(), automation_id.clone()));
+                        this.route = Route::Chat;
+                        this.nav.push(NavEntry::Chat(chat_id.clone()));
+                        this.state.update(cx, |state, cx| {
+                            state.select_chat(Some(chat_id.clone()), cx);
+                        });
+                        this.close_user_menu(cx);
+                        this.close_chat_menu(cx);
+                        cx.notify();
+                    }
                 },
             ));
             page.update(cx, |page, cx| page.on_shown(cx));
