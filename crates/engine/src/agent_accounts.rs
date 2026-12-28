@@ -987,8 +987,15 @@ fn classify_probe_status(status: reqwest::StatusCode) -> Option<UsageProbeOutcom
     }
 }
 
+enum AntigravityKeyring {
+    System,
+    #[cfg(test)]
+    Memory(Arc<Mutex<Option<serde_json::Value>>>),
+}
+
 struct Inner {
     config: AgentAccountsConfig,
+    antigravity_keyring: AntigravityKeyring,
     http: reqwest::Client,
     flows: Mutex<HashMap<String, LoginFlow>>,
     /// `"{harness}:{accountKey}"` → cached usage windows.
@@ -1311,6 +1318,21 @@ pub struct AgentAccounts {
 
 impl AgentAccounts {
     pub fn new(config: AgentAccountsConfig) -> Self {
+        Self::new_with_keyring(config, AntigravityKeyring::System)
+    }
+
+    #[cfg(test)]
+    fn new_with_memory_antigravity_keyring(
+        config: AgentAccountsConfig,
+        keyring: Arc<Mutex<Option<serde_json::Value>>>,
+    ) -> Self {
+        Self::new_with_keyring(config, AntigravityKeyring::Memory(keyring))
+    }
+
+    fn new_with_keyring(
+        config: AgentAccountsConfig,
+        antigravity_keyring: AntigravityKeyring,
+    ) -> Self {
         // Startup sweep: a previous process that crashed mid-login leaves
         // `.login-<uuid>` throwaway CODEX_HOME dirs — each may hold live OAuth
         // tokens — with no owner to clean them. Reclaim them at boot.
@@ -1341,6 +1363,7 @@ impl AgentAccounts {
         Self {
             inner: Arc::new(Inner {
                 config,
+                antigravity_keyring,
                 http,
                 flows: Mutex::new(HashMap::new()),
                 usage_cache: Mutex::new(HashMap::new()),
@@ -2820,14 +2843,23 @@ impl AgentAccounts {
         // comparison fingerprint for in-flight login flows.
         let json = serde_json::to_string(&slot.credentials)
             .map_err(|e| EngineError::Other(format!("serialize antigravity auth: {e}")))?;
+        #[cfg(test)]
+        if let AntigravityKeyring::Memory(keyring) = &self.inner.antigravity_keyring {
+            *lock(keyring) = Some(slot.credentials.clone());
+            return Ok(());
+        }
         #[cfg(target_os = "linux")]
-        match secretservice::write_credentials(AGY_KEYRING_SERVICE, AGY_KEYRING_USER, &json).await {
-            Ok(()) => return Ok(()),
-            Err(err) => {
-                // No Secret Service daemon (headless server) or denied — fall
-                // back to the file store; `agy` reads the file when the keyring
-                // is unavailable (its own fallback path).
-                tracing::warn!(error = %err, "antigravity keyring write failed, falling back to file store");
+        if matches!(&self.inner.antigravity_keyring, AntigravityKeyring::System) {
+            match secretservice::write_credentials(AGY_KEYRING_SERVICE, AGY_KEYRING_USER, &json)
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    // No Secret Service daemon (headless server) or denied — fall
+                    // back to the file store; `agy` reads the file when the keyring
+                    // is unavailable (its own fallback path).
+                    tracing::warn!(error = %err, "antigravity keyring write failed, falling back to file store");
+                }
             }
         }
         std::fs::create_dir_all(&self.inner.config.antigravity_home)?;
@@ -5163,15 +5195,16 @@ impl AgentAccounts {
         Some((email, name))
     }
 
-    /// Read the live `agy` keyring secret, parsed. `None` = no item or unreadable.
-    #[cfg(not(target_os = "linux"))]
     async fn read_antigravity_keyring(&self) -> (Option<serde_json::Value>, Option<String>) {
+        #[cfg(test)]
+        if let AntigravityKeyring::Memory(keyring) = &self.inner.antigravity_keyring {
+            return (lock(keyring).clone(), None);
+        }
+        #[cfg(target_os = "linux")]
+        if matches!(&self.inner.antigravity_keyring, AntigravityKeyring::System) {
+            return secretservice::read_credentials(AGY_KEYRING_SERVICE, AGY_KEYRING_USER).await;
+        }
         (None, None)
-    }
-
-    #[cfg(target_os = "linux")]
-    async fn read_antigravity_keyring(&self) -> (Option<serde_json::Value>, Option<String>) {
-        secretservice::read_credentials(AGY_KEYRING_SERVICE, AGY_KEYRING_USER).await
     }
 
     /// Persist a detected login into its slot (refreshing stored tokens).
@@ -9111,12 +9144,13 @@ mod tests {
         }
     }
 
-    #[cfg(not(target_os = "linux"))]
     #[tokio::test]
-    async fn antigravity_file_selection_survives_engine_restart() {
+    async fn antigravity_active_selection_survives_engine_restart() {
         let root = tempfile::tempdir().expect("tempdir");
         let config = cursor_test_config(root.path());
-        let accounts = AgentAccounts::new(config.clone());
+        let keyring = Arc::new(Mutex::new(None));
+        let accounts =
+            AgentAccounts::new_with_memory_antigravity_keyring(config.clone(), keyring.clone());
         let account_key = "selected@example.com";
         let id = slot_id_for(HarnessId::Antigravity, account_key);
         accounts
@@ -9146,7 +9180,7 @@ mod tests {
             .await
             .expect("activate account");
 
-        let restored = AgentAccounts::new(config)
+        let restored = AgentAccounts::new_with_memory_antigravity_keyring(config, keyring)
             .list(UsageMode::Offline)
             .await
             .expect("reload accounts after restart");

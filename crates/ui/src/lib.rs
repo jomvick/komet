@@ -39,6 +39,7 @@ pub mod pickers;
 pub mod popover;
 pub mod rail;
 pub mod render_image;
+mod search_layout;
 pub mod settings;
 pub mod shell;
 pub mod sound;

@@ -3722,11 +3722,7 @@ impl ProvidersPage {
             )
             .child(self.render_device_switcher(theme, cx))
             .child(
-                div()
-                    .w(px(190.0))
-                    .min_w(px(120.0))
-                    .max_w(px(190.0))
-                    .flex_1()
+                crate::search_layout::field("providers-search", 190.0, 120.0, 190.0)
                     .h(px(30.0))
                     .rounded(px(8.0))
                     .border_1()

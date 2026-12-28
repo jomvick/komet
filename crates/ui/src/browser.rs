@@ -2771,21 +2771,21 @@ impl BrowserSurface {
                         .child(div().flex_1())
                         .when(history_like, |el| {
                             el.child(
-                                div()
-                                    .id("browser-panel-search")
-                                    .w(px(200.0))
-                                    .min_w(px(96.0))
-                                    .max_w(px(200.0))
-                                    .flex_1()
-                                    .h(px(24.0))
-                                    .rounded(px(6.0))
-                                    .border_1()
-                                    .border_color(theme.border)
-                                    .bg(crate::theme::ink(0.04))
-                                    .px(px(6.0))
-                                    .flex()
-                                    .items_center()
-                                    .child(search),
+                                crate::search_layout::field(
+                                    "browser-panel-search",
+                                    200.0,
+                                    96.0,
+                                    200.0,
+                                )
+                                .h(px(24.0))
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(theme.border)
+                                .bg(crate::theme::ink(0.04))
+                                .px(px(6.0))
+                                .flex()
+                                .items_center()
+                                .child(search),
                             )
                         })
                         .when(panel.tab == PanelTab::History, |el| {
