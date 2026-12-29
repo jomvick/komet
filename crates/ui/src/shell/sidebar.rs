@@ -61,6 +61,28 @@ pub(super) fn nest_session_rows<T>(
     output
 }
 
+/// Estimated height of one virtual subagent row (FLIP list + branch gutter).
+pub(super) const SUBAGENT_ROW_HEIGHT: f32 = 46.0;
+const SUBAGENT_GUTTER_CENTER_Y: f32 = SUBAGENT_ROW_HEIGHT / 2.0;
+
+/// Subagent rows to nest under `chat_id`: only the selected session owns the
+/// loaded transcript, so every other chat gets none. Each entry carries
+/// `is_last` so the branch gutter stops at the last elbow.
+pub(super) fn branch_rows<'a, T>(
+    selected_chat: Option<&str>,
+    chat_id: &str,
+    rows: &'a [T],
+) -> Vec<(&'a T, bool)> {
+    if selected_chat != Some(chat_id) {
+        return Vec::new();
+    }
+    let total = rows.len();
+    rows.iter()
+        .enumerate()
+        .map(|(index, row)| (row, index + 1 == total))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::nest_session_rows;
@@ -98,6 +120,20 @@ mod tests {
             nested.iter().map(|row| row.id).collect::<Vec<_>>(),
             vec!["other", "parent", "child", "orphan"]
         );
+    }
+
+    #[test]
+    fn branch_rows_only_nest_under_the_selected_chat() {
+        let rows = ["agent-a", "agent-b"];
+        let selected = super::branch_rows(Some("chat-1"), "chat-1", &rows);
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[0], (&"agent-a", false));
+        assert_eq!(selected[1], (&"agent-b", true));
+
+        assert!(super::branch_rows(Some("chat-2"), "chat-1", &rows).is_empty());
+        assert!(super::branch_rows(None, "chat-1", &rows).is_empty());
+        let empty: [&str; 0] = [];
+        assert!(super::branch_rows(Some("chat-1"), "chat-1", &empty).is_empty());
     }
 }
 
