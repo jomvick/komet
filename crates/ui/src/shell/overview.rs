@@ -1140,34 +1140,29 @@ impl Shell {
             .flex_col()
             .gap(px(2.0))
             .child(
-                popover::menu_row(
-                    theme,
-                    false,
-                    "overview-subagents-toggle",
-                    cx.entity_id(),
-                )
-                .id("overview-subagents-toggle")
-                .mx(px(4.0))
-                .mb(px(2.0))
-                .aria_expanded(open)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.github.subagents_collapsed = !this.github.subagents_collapsed;
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(10.0))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(theme.text_muted.opacity(0.6))
-                        .child(SharedString::from(popover::tracked_upper(&format!(
-                            "Subagents · {}",
-                            rows.len()
-                        )))),
-                )
-                .child(chevron(open, theme)),
+                popover::menu_row(theme, false, "overview-subagents-toggle", cx.entity_id())
+                    .id("overview-subagents-toggle")
+                    .mx(px(4.0))
+                    .mb(px(2.0))
+                    .aria_expanded(open)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.github.subagents_collapsed = !this.github.subagents_collapsed;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(10.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.text_muted.opacity(0.6))
+                            .child(SharedString::from(popover::tracked_upper(&format!(
+                                "Subagents · {}",
+                                rows.len()
+                            )))),
+                    )
+                    .child(chevron(open, theme)),
             );
         if self.github.subagents_collapsed {
             return section.into_any_element();

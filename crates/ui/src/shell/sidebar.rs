@@ -90,8 +90,12 @@ pub(super) fn sidebar_subagents_visible(
     status: ChatIndicator,
     rows: &[crate::transcript::SubagentRowData],
 ) -> bool {
-    matches!(status, ChatIndicator::Working | ChatIndicator::AwaitingInput)
-        || rows.iter().any(crate::transcript::SubagentRowData::is_running)
+    matches!(
+        status,
+        ChatIndicator::Working | ChatIndicator::AwaitingInput
+    ) || rows
+        .iter()
+        .any(crate::transcript::SubagentRowData::is_running)
 }
 
 /// Rest and hover backgrounds for a virtual subagent row: unselected rows
@@ -164,19 +168,17 @@ mod tests {
     #[test]
     fn sidebar_subagents_hide_once_the_session_is_done() {
         use komet_proto::ChatIndicator;
-        let row = |status: Option<komet_doc::SubagentStatus>| {
-            crate::transcript::SubagentRowData {
-                spawn: crate::subagent::SubagentSpawn {
-                    parent_tool_use_id: "s".into(),
-                    title: "scan".into(),
-                    model: None,
-                    status,
-                    duration_ms: None,
-                    tool_count: None,
-                },
-                live: None,
-                target_device_id: None,
-            }
+        let row = |status: Option<komet_doc::SubagentStatus>| crate::transcript::SubagentRowData {
+            spawn: crate::subagent::SubagentSpawn {
+                parent_tool_use_id: "s".into(),
+                title: "scan".into(),
+                model: None,
+                status,
+                duration_ms: None,
+                tool_count: None,
+            },
+            live: None,
+            target_device_id: None,
         };
         let done = vec![row(Some(komet_doc::SubagentStatus::Done))];
         assert!(!super::sidebar_subagents_visible(

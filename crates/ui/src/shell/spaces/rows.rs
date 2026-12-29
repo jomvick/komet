@@ -1153,19 +1153,15 @@ impl Shell {
                     super::branch_rows(selected.as_deref(), &row.chat.id, &subagents)
                 {
                     let is_selected =
-                        active_subagent
-                            .as_ref()
-                            .is_some_and(|(chat_id, spawn_id)| {
-                                chat_id == &row.chat.id
-                                    && spawn_id == &subagent.spawn.parent_tool_use_id
-                            });
+                        active_subagent.as_ref().is_some_and(|(chat_id, spawn_id)| {
+                            chat_id == &row.chat.id
+                                && spawn_id == &subagent.spawn.parent_tool_use_id
+                        });
                     let id = format!("sa:{}:{}", row.chat.id, subagent.spawn.parent_tool_use_id);
                     out.push((
                         id,
                         super::SUBAGENT_ROW_HEIGHT,
-                        self.render_subagent_sidebar_row(
-                            subagent, is_selected, is_last, theme, cx,
-                        ),
+                        self.render_subagent_sidebar_row(subagent, is_selected, is_last, theme, cx),
                     ));
                 }
             }
@@ -1516,12 +1512,10 @@ impl Shell {
                         super::branch_rows(selected.as_deref(), selected_id, &subagents)
                     {
                         let is_selected =
-                            active_subagent
-                                .as_ref()
-                                .is_some_and(|(chat_id, spawn_id)| {
-                                    chat_id == selected_id
-                                        && spawn_id == &subagent.spawn.parent_tool_use_id
-                                });
+                            active_subagent.as_ref().is_some_and(|(chat_id, spawn_id)| {
+                                chat_id == selected_id
+                                    && spawn_id == &subagent.spawn.parent_tool_use_id
+                            });
                         elements.push(self.render_subagent_sidebar_row(
                             subagent,
                             is_selected,
