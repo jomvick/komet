@@ -83,6 +83,20 @@ pub(super) fn branch_rows<'a, T>(
         .collect()
 }
 
+/// Rest and hover backgrounds for a virtual subagent row: unselected rows
+/// rest transparent and only brighten on hover, like session rows.
+pub(super) fn subagent_row_backgrounds(
+    selected: bool,
+    rest_bg: gpui::Hsla,
+    hover_bg: gpui::Hsla,
+) -> (gpui::Hsla, gpui::Hsla) {
+    if selected {
+        (rest_bg, rest_bg)
+    } else {
+        (rest_bg, hover_bg)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::nest_session_rows;
@@ -134,6 +148,18 @@ mod tests {
         assert!(super::branch_rows(None, "chat-1", &rows).is_empty());
         let empty: [&str; 0] = [];
         assert!(super::branch_rows(Some("chat-1"), "chat-1", &empty).is_empty());
+    }
+
+    #[test]
+    fn subagent_row_backgrounds_are_restful_when_unselected() {
+        let rest = gpui::hsla(0.0, 1.0, 0.5, 1.0);
+        let hover = gpui::hsla(0.6, 1.0, 0.5, 1.0);
+        let (bg, hover_bg) = super::subagent_row_backgrounds(false, rest, hover);
+        assert_eq!(bg, rest);
+        assert_eq!(hover_bg, hover);
+        let (bg, hover_bg) = super::subagent_row_backgrounds(true, rest, hover);
+        assert_eq!(bg, rest);
+        assert_eq!(hover_bg, rest);
     }
 }
 
@@ -193,7 +219,7 @@ impl Shell {
         } else {
             crate::theme::wash(0.0)
         };
-        let hover_bg = if selected { rest_bg } else { hover };
+        let (row_bg, hover_bg) = subagent_row_backgrounds(selected, rest_bg, hover);
         let rest_text = if selected { text } else { text.opacity(0.8) };
         let vertical_h = if is_last {
             SUBAGENT_GUTTER_CENTER_Y
@@ -253,7 +279,7 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
-                    .bg(if selected { rest_bg } else { hover_bg })
+                    .bg(row_bg)
                     .hover(|s| s.bg(hover_bg))
                     .text_color(rest_text)
                     .child(

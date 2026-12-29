@@ -137,7 +137,7 @@ impl Shell {
         }
 
         let mut rows = div().flex().flex_col().gap(px(2.0)).pb(px(Theme::SPACE_SM));
-        let subagents = self.transcript.read(cx).subagent_rows(cx);
+        let subagents = self.transcript.read(cx).subagent_rows_all(cx);
         let active_subagent = self.active_subagent(cx);
         for (status, chat) in threads.into_iter().take(visible) {
             let time_ago: SharedString =
@@ -173,9 +173,13 @@ impl Shell {
             let chat_id = chat.id.clone();
             for (subagent, is_last) in super::branch_rows(selected.as_deref(), &chat_id, &subagents)
             {
-                let is_selected = active_subagent.as_ref().is_some_and(|(active_chat, spawn_id)| {
-                    active_chat == &chat_id && spawn_id == &subagent.spawn.parent_tool_use_id
-                });
+                let is_selected =
+                    active_subagent
+                        .as_ref()
+                        .is_some_and(|(active_chat, spawn_id)| {
+                            active_chat == &chat_id
+                                && spawn_id == &subagent.spawn.parent_tool_use_id
+                        });
                 rows = rows.child(self.render_subagent_sidebar_row(
                     subagent,
                     is_selected,
@@ -1101,7 +1105,7 @@ impl Shell {
         } else {
             MAX_VISIBLE_SESSIONS
         };
-        let subagents = self.transcript.read(cx).subagent_rows(cx);
+        let subagents = self.transcript.read(cx).subagent_rows_all(cx);
         let active_subagent = self.active_subagent(cx);
         let mut out: Vec<(String, f32, AnyElement)> = Vec::new();
         for row in rows.into_iter().take(visible_limit) {
@@ -1141,14 +1145,13 @@ impl Shell {
                 cx,
             );
             out.push((format!("c:{}", row.chat.id), height, element));
-            for (subagent, is_last) in super::branch_rows(selected.as_deref(), &row.chat.id, &subagents) {
+            for (subagent, is_last) in
+                super::branch_rows(selected.as_deref(), &row.chat.id, &subagents)
+            {
                 let is_selected = active_subagent.as_ref().is_some_and(|(chat_id, spawn_id)| {
                     chat_id == &row.chat.id && spawn_id == &subagent.spawn.parent_tool_use_id
                 });
-                let id = format!(
-                    "sa:{}:{}",
-                    row.chat.id, subagent.spawn.parent_tool_use_id
-                );
+                let id = format!("sa:{}:{}", row.chat.id, subagent.spawn.parent_tool_use_id);
                 out.push((
                     id,
                     super::SUBAGENT_ROW_HEIGHT,
@@ -1475,7 +1478,7 @@ impl Shell {
         };
 
         let selected = self.state.read(cx).selected_chat.clone();
-        let subagents = self.transcript.read(cx).subagent_rows(cx);
+        let subagents = self.transcript.read(cx).subagent_rows_all(cx);
         let active_subagent = self.active_subagent(cx);
         let mut elements: Vec<AnyElement> = Vec::new();
 
@@ -1497,10 +1500,13 @@ impl Shell {
                     window,
                     cx,
                 ));
-                for (subagent, is_last) in super::branch_rows(selected.as_deref(), selected_id, &subagents) {
-                    let is_selected = active_subagent.as_ref().is_some_and(|(chat_id, spawn_id)| {
-                        chat_id == selected_id && spawn_id == &subagent.spawn.parent_tool_use_id
-                    });
+                for (subagent, is_last) in
+                    super::branch_rows(selected.as_deref(), selected_id, &subagents)
+                {
+                    let is_selected =
+                        active_subagent.as_ref().is_some_and(|(chat_id, spawn_id)| {
+                            chat_id == selected_id && spawn_id == &subagent.spawn.parent_tool_use_id
+                        });
                     elements.push(self.render_subagent_sidebar_row(
                         subagent,
                         is_selected,
@@ -1567,10 +1573,16 @@ impl Shell {
                         cx,
                     );
                     rows_div = rows_div.child(element);
-                    for (subagent, is_last) in super::branch_rows(selected.as_deref(), &chat_id, &subagents) {
-                        let is_selected = active_subagent.as_ref().is_some_and(|(active_chat, spawn_id)| {
-                            active_chat == &chat_id && spawn_id == &subagent.spawn.parent_tool_use_id
-                        });
+                    for (subagent, is_last) in
+                        super::branch_rows(selected.as_deref(), &chat_id, &subagents)
+                    {
+                        let is_selected =
+                            active_subagent
+                                .as_ref()
+                                .is_some_and(|(active_chat, spawn_id)| {
+                                    active_chat == &chat_id
+                                        && spawn_id == &subagent.spawn.parent_tool_use_id
+                                });
                         rows_div = rows_div.child(self.render_subagent_sidebar_row(
                             subagent,
                             is_selected,

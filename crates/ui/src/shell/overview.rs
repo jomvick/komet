@@ -1046,7 +1046,7 @@ impl Shell {
         }
 
         if self.state.read(cx).selected_chat.is_some() {
-            let rows = self.transcript.read(cx).subagent_rows(cx);
+            let rows = self.transcript.read(cx).subagent_rows_all(cx);
             body = body
                 .child(divider())
                 .child(self.render_overview_subagents(&rows, theme, cx));

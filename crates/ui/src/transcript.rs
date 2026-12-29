@@ -719,9 +719,8 @@ impl SubagentRowData {
     }
 }
 
-/// Spawn chips in doc order, deduped by part id (the last write wins), newest
-/// first and running before settled, capped at five (a popup, not a log).
-pub fn subagent_row_data(
+/// Spawn chips in doc order, deduped by part id (the last write wins).
+fn subagent_row_data_in_doc_order(
     rows: &[Row],
     live: &HashMap<SharedString, SubagentLive>,
 ) -> Vec<SubagentRowData> {
@@ -756,10 +755,29 @@ pub fn subagent_row_data(
             }
         }
     }
+    out
+}
+
+/// Spawn chips for the composer popup: newest first, running before settled,
+/// capped at five (a popup, not a log).
+pub fn subagent_row_data(
+    rows: &[Row],
+    live: &HashMap<SharedString, SubagentLive>,
+) -> Vec<SubagentRowData> {
+    let mut out = subagent_row_data_in_doc_order(rows, live);
     out.reverse();
     out.sort_by_key(|row| !row.is_running());
     out.truncate(5);
     out
+}
+
+/// Every spawn chip in doc order — the persistent sidebar tree and Overview
+/// list, where hiding spawns or reordering them as they settle would surprise.
+pub fn subagent_row_data_all(
+    rows: &[Row],
+    live: &HashMap<SharedString, SubagentLive>,
+) -> Vec<SubagentRowData> {
+    subagent_row_data_in_doc_order(rows, live)
 }
 
 /// The agent's shell commands, in transcript order, from the doc's tool rows
@@ -4329,8 +4347,21 @@ impl Transcript {
     /// Spawn chips for the composer's subagents popup, tagged with the chat's
     /// own device so a row opens the right feed.
     pub fn subagent_rows(&self, cx: &App) -> Vec<SubagentRowData> {
+        self.subagent_rows_with(cx, subagent_row_data)
+    }
+
+    /// Every subagent row, uncapped and in doc order (Overview + sidebar tree).
+    pub fn subagent_rows_all(&self, cx: &App) -> Vec<SubagentRowData> {
+        self.subagent_rows_with(cx, subagent_row_data_all)
+    }
+
+    fn subagent_rows_with(
+        &self,
+        cx: &App,
+        collect: fn(&[Row], &HashMap<SharedString, SubagentLive>) -> Vec<SubagentRowData>,
+    ) -> Vec<SubagentRowData> {
         let target = self.remote_host(cx).map(SharedString::from);
-        subagent_row_data(&self.rows, &self.subagent_live)
+        collect(&self.rows, &self.subagent_live)
             .into_iter()
             .map(|mut row| {
                 row.target_device_id = target.clone();
@@ -8517,6 +8548,43 @@ mod tests {
         assert_eq!(
             ids,
             vec!["spawn-6", "spawn-5", "spawn-4", "spawn-3", "spawn-2"]
+        );
+    }
+
+    #[test]
+    fn subagent_row_data_all_keeps_every_spawn_in_doc_order() {
+        let tools = (0..7)
+            .map(|ix| {
+                let status = if ix >= 5 {
+                    komet_doc::SubagentStatus::Running
+                } else {
+                    komet_doc::SubagentStatus::Done
+                };
+                spawn_tool_item(&format!("spawn-{ix}"), status)
+            })
+            .collect();
+        let row = Row {
+            id: "r".into(),
+            version: 0,
+            turn_start: false,
+            kind: RowKind::ToolGroup {
+                tools: Arc::new(tools),
+                summary: SharedString::from(""),
+                auto_open: false,
+            },
+            entry_id: "e".into(),
+            timestamp: None,
+        };
+        let out = subagent_row_data_all(&[row], &HashMap::new());
+        let ids: Vec<&str> = out
+            .iter()
+            .map(|row| row.spawn.parent_tool_use_id.as_ref())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "spawn-0", "spawn-1", "spawn-2", "spawn-3", "spawn-4", "spawn-5", "spawn-6"
+            ]
         );
     }
 
