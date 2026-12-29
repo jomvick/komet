@@ -138,6 +138,155 @@ mod tests {
 }
 
 impl Shell {
+    /// `(chat_id, spawn_id)` of the subagent currently shown by the right pane,
+    /// if its active surface is a subagent transcript. Used to highlight the
+    /// virtual tree row without a second selection state.
+    pub(super) fn active_subagent(&self, cx: &App) -> Option<(String, SharedString)> {
+        if !self.right_pane_open(cx) {
+            return None;
+        }
+        let RightSurface::Subagent(id) = self.resolved_right_active(cx) else {
+            return None;
+        };
+        let open = self.subagent_tabs.get(&id)?.read(cx).open();
+        Some((
+            open.chat_id.to_string(),
+            open.spawn.parent_tool_use_id.clone(),
+        ))
+    }
+
+    /// One virtual subagent row nested under its parent session: a drawn
+    /// branch gutter, status dot, title and live status line.
+    pub(super) fn render_subagent_sidebar_row(
+        &self,
+        row: &crate::transcript::SubagentRowData,
+        selected: bool,
+        is_last: bool,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use komet_doc::SubagentStatus;
+
+        let status = row
+            .spawn
+            .status
+            .or(row.live.as_ref().map(|live| live.status));
+        let tint = match status {
+            Some(SubagentStatus::Running) => theme.busy,
+            Some(SubagentStatus::Done) => theme.success,
+            Some(SubagentStatus::Failed) => theme.danger,
+            None => theme.text_muted,
+        };
+        let status_label = crate::subagent::subagent_status_label(
+            row.spawn.status,
+            row.live.as_ref(),
+            row.spawn.duration_ms,
+        )
+        .unwrap_or_default();
+        let title = row.spawn.title.clone();
+        let spawn_id = row.spawn.parent_tool_use_id.clone();
+        let click_row = row.clone();
+        let branch_color = theme.accent.opacity(0.45);
+        let (hover, text) = (theme.glass_hover(), theme.text);
+        let rest_bg = if selected {
+            crate::theme::wash(0.085)
+        } else {
+            crate::theme::wash(0.0)
+        };
+        let hover_bg = if selected { rest_bg } else { hover };
+        let rest_text = if selected { text } else { text.opacity(0.8) };
+        let vertical_h = if is_last {
+            SUBAGENT_GUTTER_CENTER_Y
+        } else {
+            SUBAGENT_ROW_HEIGHT
+        };
+
+        div()
+            .id(SharedString::from(format!("sidebar-subagent-{spawn_id}")))
+            .h(px(SUBAGENT_ROW_HEIGHT))
+            .flex()
+            .flex_row()
+            .items_center()
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.open_subagent_tab(&click_row, cx);
+            }))
+            .child(
+                div()
+                    .relative()
+                    .w(px(16.0))
+                    .h_full()
+                    .flex_none()
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(5.0))
+                            .top(px(0.0))
+                            .w(px(1.0))
+                            .h(px(vertical_h))
+                            .bg(branch_color),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(5.0))
+                            .top(px(SUBAGENT_GUTTER_CENTER_Y))
+                            .w(px(9.0))
+                            .h(px(1.0))
+                            .bg(branch_color),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(if selected {
+                        crate::theme::hairline(0.16)
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .px(px(Theme::SPACE_SM))
+                    .py(px(6.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .bg(if selected { rest_bg } else { hover_bg })
+                    .hover(|s| s.bg(hover_bg))
+                    .text_color(rest_text)
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(div().flex_none().size(px(6.0)).rounded_full().bg(tint))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .line_height(px(16.0))
+                                    .child(title),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .text_size(px(10.5))
+                            .line_height(px(13.0))
+                            .text_color(tint)
+                            .child(SharedString::from(status_label)),
+                    ),
+            )
+            .into_any_element()
+    }
+
     pub(super) fn render_sidebar(
         &mut self,
         window: &mut Window,
