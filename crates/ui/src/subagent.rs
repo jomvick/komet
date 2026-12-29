@@ -20,7 +20,7 @@ use komet_doc::{
     MessagePart, MessageRole, MessageStatus, SessionMessageEntry, SubagentStatus,
     fold_event_into_parts,
 };
-use komet_proto::AgentEvent;
+use komet_proto::{AgentEvent, ToolCall};
 use komet_rpc::methods;
 
 use crate::markdown::parser::{BlockTree, IncrementalParser};
@@ -53,6 +53,12 @@ pub struct SubagentSpawn {
     /// measured on the host" — never rendered as a zero.
     pub duration_ms: Option<u64>,
     pub tool_count: Option<u64>,
+}
+
+/// A spawn's display title: its task description, or a generic label when the
+/// harness gave no description.
+pub(crate) fn spawn_title(call: &ToolCall) -> SharedString {
+    SharedString::from(call.subagent_title().unwrap_or("Subagent").to_string())
 }
 
 /// One open subagent tab: which feed, on which chat and host.
@@ -654,7 +660,7 @@ impl SubagentPanel {
                 target_device_id: self.open.target_device_id.clone(),
                 spawn: SubagentSpawn {
                     parent_tool_use_id: part_id.clone(),
-                    title: SharedString::from(tool.chip_label.to_string()),
+                    title: spawn_title(&tool.call),
                     model: tool.call.subagent_model().map(SharedString::from),
                     status: tool.subagent_status,
                     duration_ms: tool.subagent_duration_ms,

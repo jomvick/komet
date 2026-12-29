@@ -735,7 +735,7 @@ fn subagent_row_data_in_doc_order(
             };
             let spawn = subagent::SubagentSpawn {
                 parent_tool_use_id: tool.part_id.clone(),
-                title: SharedString::from(tool.chip_label.to_string()),
+                title: subagent::spawn_title(&tool.call),
                 model: tool.call.subagent_model().map(SharedString::from),
                 status: Some(status),
                 duration_ms: tool.subagent_duration_ms,
@@ -6291,7 +6291,7 @@ impl Transcript {
                         let target = self.remote_host(cx).map(SharedString::from);
                         let spawn = subagent::SubagentSpawn {
                             parent_tool_use_id: tool.part_id.clone(),
-                            title: SharedString::from(tool.chip_label.to_string()),
+                            title: subagent::spawn_title(&tool.call),
                             model: tool.call.subagent_model().map(SharedString::from),
                             status: tool.subagent_status,
                             duration_ms: tool.subagent_duration_ms,
@@ -8498,6 +8498,7 @@ mod tests {
         let out = subagent_row_data(&rows, &HashMap::new());
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].spawn.parent_tool_use_id.as_ref(), "spawn-a");
+        assert_eq!(out[0].spawn.title.as_ref(), "scan");
         assert_eq!(out[0].spawn.duration_ms, Some(1500));
         assert_eq!(out[0].spawn.tool_count, Some(2));
         assert!(out[0].live.is_none());
@@ -8514,6 +8515,46 @@ mod tests {
         );
         let out = subagent_row_data(&rows, &live);
         assert_eq!(out[0].live.as_ref().map(|l| l.tool_count), Some(4));
+    }
+
+    #[test]
+    fn subagent_row_data_falls_back_when_spawn_has_no_task() {
+        let part = |id: &str, name: &str| MessagePart::Tool {
+            id: id.into(),
+            call: ToolCall::Unknown {
+                name: name.into(),
+                input: None,
+            },
+            is_error: false,
+            resolved: true,
+            output: None,
+            diff: None,
+            output_ref: None,
+            output_bytes: None,
+            diff_ref: None,
+            diff_stats: None,
+            subagent_ref: None,
+            subagent_status: Some(komet_doc::SubagentStatus::Done),
+            subagent_tail: None,
+            subagent_duration_ms: None,
+            subagent_tool_count: None,
+        };
+        let rows = rows_for_entry(
+            &assistant(
+                "m-fallback",
+                MessageStatus::Complete,
+                vec![part("bare", "Agent"), part("blank", "Agent:   ")],
+            ),
+            false,
+            &mut parse,
+        );
+        let out = subagent_row_data_all(&rows, &HashMap::new());
+        assert_eq!(
+            out.iter()
+                .map(|row| row.spawn.title.as_ref())
+                .collect::<Vec<_>>(),
+            vec!["Subagent", "Subagent"]
+        );
     }
 
     #[test]
