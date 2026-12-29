@@ -171,22 +171,25 @@ impl Shell {
                 ),
             );
             let chat_id = chat.id.clone();
-            for (subagent, is_last) in super::branch_rows(selected.as_deref(), &chat_id, &subagents)
-            {
-                let is_selected =
-                    active_subagent
-                        .as_ref()
-                        .is_some_and(|(active_chat, spawn_id)| {
-                            active_chat == &chat_id
-                                && spawn_id == &subagent.spawn.parent_tool_use_id
-                        });
-                rows = rows.child(self.render_subagent_sidebar_row(
-                    subagent,
-                    is_selected,
-                    is_last,
-                    theme,
-                    cx,
-                ));
+            if super::sidebar_subagents_visible(status, &subagents) {
+                for (subagent, is_last) in
+                    super::branch_rows(selected.as_deref(), &chat_id, &subagents)
+                {
+                    let is_selected =
+                        active_subagent
+                            .as_ref()
+                            .is_some_and(|(active_chat, spawn_id)| {
+                                active_chat == &chat_id
+                                    && spawn_id == &subagent.spawn.parent_tool_use_id
+                            });
+                    rows = rows.child(self.render_subagent_sidebar_row(
+                        subagent,
+                        is_selected,
+                        is_last,
+                        theme,
+                        cx,
+                    ));
+                }
             }
         }
         if total > MAX_VISIBLE_SESSIONS {
@@ -1145,18 +1148,26 @@ impl Shell {
                 cx,
             );
             out.push((format!("c:{}", row.chat.id), height, element));
-            for (subagent, is_last) in
-                super::branch_rows(selected.as_deref(), &row.chat.id, &subagents)
-            {
-                let is_selected = active_subagent.as_ref().is_some_and(|(chat_id, spawn_id)| {
-                    chat_id == &row.chat.id && spawn_id == &subagent.spawn.parent_tool_use_id
-                });
-                let id = format!("sa:{}:{}", row.chat.id, subagent.spawn.parent_tool_use_id);
-                out.push((
-                    id,
-                    super::SUBAGENT_ROW_HEIGHT,
-                    self.render_subagent_sidebar_row(subagent, is_selected, is_last, theme, cx),
-                ));
+            if super::sidebar_subagents_visible(row.status, &subagents) {
+                for (subagent, is_last) in
+                    super::branch_rows(selected.as_deref(), &row.chat.id, &subagents)
+                {
+                    let is_selected =
+                        active_subagent
+                            .as_ref()
+                            .is_some_and(|(chat_id, spawn_id)| {
+                                chat_id == &row.chat.id
+                                    && spawn_id == &subagent.spawn.parent_tool_use_id
+                            });
+                    let id = format!("sa:{}:{}", row.chat.id, subagent.spawn.parent_tool_use_id);
+                    out.push((
+                        id,
+                        super::SUBAGENT_ROW_HEIGHT,
+                        self.render_subagent_sidebar_row(
+                            subagent, is_selected, is_last, theme, cx,
+                        ),
+                    ));
+                }
             }
         }
         if total > MAX_VISIBLE_SESSIONS {
@@ -1500,20 +1511,25 @@ impl Shell {
                     window,
                     cx,
                 ));
-                for (subagent, is_last) in
-                    super::branch_rows(selected.as_deref(), selected_id, &subagents)
-                {
-                    let is_selected =
-                        active_subagent.as_ref().is_some_and(|(chat_id, spawn_id)| {
-                            chat_id == selected_id && spawn_id == &subagent.spawn.parent_tool_use_id
-                        });
-                    elements.push(self.render_subagent_sidebar_row(
-                        subagent,
-                        is_selected,
-                        is_last,
-                        theme,
-                        cx,
-                    ));
+                if super::sidebar_subagents_visible(status, &subagents) {
+                    for (subagent, is_last) in
+                        super::branch_rows(selected.as_deref(), selected_id, &subagents)
+                    {
+                        let is_selected =
+                            active_subagent
+                                .as_ref()
+                                .is_some_and(|(chat_id, spawn_id)| {
+                                    chat_id == selected_id
+                                        && spawn_id == &subagent.spawn.parent_tool_use_id
+                                });
+                        elements.push(self.render_subagent_sidebar_row(
+                            subagent,
+                            is_selected,
+                            is_last,
+                            theme,
+                            cx,
+                        ));
+                    }
                 }
             }
             return elements;
@@ -1573,23 +1589,25 @@ impl Shell {
                         cx,
                     );
                     rows_div = rows_div.child(element);
-                    for (subagent, is_last) in
-                        super::branch_rows(selected.as_deref(), &chat_id, &subagents)
-                    {
-                        let is_selected =
-                            active_subagent
-                                .as_ref()
-                                .is_some_and(|(active_chat, spawn_id)| {
-                                    active_chat == &chat_id
-                                        && spawn_id == &subagent.spawn.parent_tool_use_id
-                                });
-                        rows_div = rows_div.child(self.render_subagent_sidebar_row(
-                            subagent,
-                            is_selected,
-                            is_last,
-                            theme,
-                            cx,
-                        ));
+                    if super::sidebar_subagents_visible(status, &subagents) {
+                        for (subagent, is_last) in
+                            super::branch_rows(selected.as_deref(), &chat_id, &subagents)
+                        {
+                            let is_selected =
+                                active_subagent
+                                    .as_ref()
+                                    .is_some_and(|(active_chat, spawn_id)| {
+                                        active_chat == &chat_id
+                                            && spawn_id == &subagent.spawn.parent_tool_use_id
+                                    });
+                            rows_div = rows_div.child(self.render_subagent_sidebar_row(
+                                subagent,
+                                is_selected,
+                                is_last,
+                                theme,
+                                cx,
+                            ));
+                        }
                     }
                 }
                 if total > MAX_VISIBLE_SESSIONS {

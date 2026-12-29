@@ -709,7 +709,7 @@ pub struct SubagentRowData {
 }
 
 impl SubagentRowData {
-    fn is_running(&self) -> bool {
+    pub(crate) fn is_running(&self) -> bool {
         matches!(
             self.spawn
                 .status
