@@ -137,6 +137,8 @@ impl Shell {
         }
 
         let mut rows = div().flex().flex_col().gap(px(2.0)).pb(px(Theme::SPACE_SM));
+        let subagents = self.transcript.read(cx).subagent_rows(cx);
+        let active_subagent = self.active_subagent(cx);
         for (status, chat) in threads.into_iter().take(visible) {
             let time_ago: SharedString =
                 format_time_ago(chat.last_message_at.unwrap_or(chat.created_at), now).into();
@@ -168,6 +170,20 @@ impl Shell {
                     cx,
                 ),
             );
+            let chat_id = chat.id.clone();
+            for (subagent, is_last) in super::branch_rows(selected.as_deref(), &chat_id, &subagents)
+            {
+                let is_selected = active_subagent.as_ref().is_some_and(|(active_chat, spawn_id)| {
+                    active_chat == &chat_id && spawn_id == &subagent.spawn.parent_tool_use_id
+                });
+                rows = rows.child(self.render_subagent_sidebar_row(
+                    subagent,
+                    is_selected,
+                    is_last,
+                    theme,
+                    cx,
+                ));
+            }
         }
         if total > MAX_VISIBLE_SESSIONS {
             rows = rows.child(self.render_show_more_sessions_row(
@@ -1085,48 +1101,61 @@ impl Shell {
         } else {
             MAX_VISIBLE_SESSIONS
         };
-        let mut out: Vec<(String, f32, AnyElement)> = rows
-            .into_iter()
-            .take(visible_limit)
-            .map(|row| {
-                let time_ago: SharedString =
-                    format_time_ago(row.chat.last_message_at.unwrap_or(row.chat.created_at), now)
-                        .into();
-                let is_selected = selected.as_deref() == Some(row.chat.id.as_str());
-                let height = super::CHAT_ROW_HEIGHT;
-                let harness = row.chat.config.as_ref().map(|c| c.harness);
-                let element = self.render_chat_row(
-                    row.chat.id.clone(),
-                    transcript::single_line(&if row.chat.parent_chat_id.is_some() {
-                        format!(
-                            "↳ {}",
-                            row.chat
-                                .title
-                                .clone()
-                                .unwrap_or_else(|| "New session".into())
-                        )
-                    } else {
+        let subagents = self.transcript.read(cx).subagent_rows(cx);
+        let active_subagent = self.active_subagent(cx);
+        let mut out: Vec<(String, f32, AnyElement)> = Vec::new();
+        for row in rows.into_iter().take(visible_limit) {
+            let time_ago: SharedString =
+                format_time_ago(row.chat.last_message_at.unwrap_or(row.chat.created_at), now)
+                    .into();
+            let is_selected = selected.as_deref() == Some(row.chat.id.as_str());
+            let height = super::CHAT_ROW_HEIGHT;
+            let harness = row.chat.config.as_ref().map(|c| c.harness);
+            let element = self.render_chat_row(
+                row.chat.id.clone(),
+                transcript::single_line(&if row.chat.parent_chat_id.is_some() {
+                    format!(
+                        "↳ {}",
                         row.chat
                             .title
                             .clone()
                             .unwrap_or_else(|| "New session".into())
-                    })
-                    .into(),
-                    time_ago,
-                    row.folder.into(),
-                    row.branch.map(SharedString::from),
-                    harness,
-                    row.status,
-                    is_selected,
-                    false,
-                    row.chat.pinned,
-                    theme,
-                    window,
-                    cx,
+                    )
+                } else {
+                    row.chat
+                        .title
+                        .clone()
+                        .unwrap_or_else(|| "New session".into())
+                })
+                .into(),
+                time_ago,
+                row.folder.into(),
+                row.branch.map(SharedString::from),
+                harness,
+                row.status,
+                is_selected,
+                false,
+                row.chat.pinned,
+                theme,
+                window,
+                cx,
+            );
+            out.push((format!("c:{}", row.chat.id), height, element));
+            for (subagent, is_last) in super::branch_rows(selected.as_deref(), &row.chat.id, &subagents) {
+                let is_selected = active_subagent.as_ref().is_some_and(|(chat_id, spawn_id)| {
+                    chat_id == &row.chat.id && spawn_id == &subagent.spawn.parent_tool_use_id
+                });
+                let id = format!(
+                    "sa:{}:{}",
+                    row.chat.id, subagent.spawn.parent_tool_use_id
                 );
-                (format!("c:{}", row.chat.id), height, element)
-            })
-            .collect();
+                out.push((
+                    id,
+                    super::SUBAGENT_ROW_HEIGHT,
+                    self.render_subagent_sidebar_row(subagent, is_selected, is_last, theme, cx),
+                ));
+            }
+        }
         if total > MAX_VISIBLE_SESSIONS {
             let hidden = total - MAX_VISIBLE_SESSIONS;
             out.push((
@@ -1446,6 +1475,8 @@ impl Shell {
         };
 
         let selected = self.state.read(cx).selected_chat.clone();
+        let subagents = self.transcript.read(cx).subagent_rows(cx);
+        let active_subagent = self.active_subagent(cx);
         let mut elements: Vec<AnyElement> = Vec::new();
 
         if !self.settings.project_tree_expanded {
@@ -1454,6 +1485,7 @@ impl Shell {
                 .flat_map(|group| group.sessions)
                 .find(|(_, chat, _, _)| selected.as_deref() == Some(chat.id.as_str()));
             if let Some((status, chat, folder, branch)) = selected_session {
+                let selected_id = selected.as_deref().unwrap_or_default();
                 elements.push(self.render_grouped_session_row(
                     status,
                     chat,
@@ -1465,6 +1497,18 @@ impl Shell {
                     window,
                     cx,
                 ));
+                for (subagent, is_last) in super::branch_rows(selected.as_deref(), selected_id, &subagents) {
+                    let is_selected = active_subagent.as_ref().is_some_and(|(chat_id, spawn_id)| {
+                        chat_id == selected_id && spawn_id == &subagent.spawn.parent_tool_use_id
+                    });
+                    elements.push(self.render_subagent_sidebar_row(
+                        subagent,
+                        is_selected,
+                        is_last,
+                        theme,
+                        cx,
+                    ));
+                }
             }
             return elements;
         }
@@ -1510,6 +1554,7 @@ impl Shell {
                 };
                 let mut rows_div = div().flex().flex_col().gap(px(2.0)).pb(px(4.0));
                 for (status, chat, folder, branch) in group.sessions.into_iter().take(visible) {
+                    let chat_id = chat.id.clone();
                     let element = self.render_grouped_session_row(
                         status,
                         chat,
@@ -1522,6 +1567,18 @@ impl Shell {
                         cx,
                     );
                     rows_div = rows_div.child(element);
+                    for (subagent, is_last) in super::branch_rows(selected.as_deref(), &chat_id, &subagents) {
+                        let is_selected = active_subagent.as_ref().is_some_and(|(active_chat, spawn_id)| {
+                            active_chat == &chat_id && spawn_id == &subagent.spawn.parent_tool_use_id
+                        });
+                        rows_div = rows_div.child(self.render_subagent_sidebar_row(
+                            subagent,
+                            is_selected,
+                            is_last,
+                            theme,
+                            cx,
+                        ));
+                    }
                 }
                 if total > MAX_VISIBLE_SESSIONS {
                     rows_div = rows_div.child(self.render_show_more_sessions_row(
