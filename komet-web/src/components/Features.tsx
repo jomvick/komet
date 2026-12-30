@@ -12,6 +12,8 @@ import {
 } from "lucide-react";
 import { allAgents } from "@/lib/agents";
 import { features } from "@/lib/data";
+import type { Locale } from "@/lib/messages";
+import { t } from "@/lib/messages";
 
 type Feature = (typeof features)[number];
 
@@ -30,17 +32,17 @@ const summaries: Record<Feature["tag"], string> = {
     "Enable your own server when you need other devices. Sync stays off by default.",
 };
 
-function CardCopy({ feature }: { feature: Feature }) {
+function CardCopy({ feature, locale }: { feature: Feature; locale: Locale }) {
   return (
     <div className="px-6 pb-7 pt-5 md:px-8 md:pb-8">
       <p className="font-mono text-[10px] tracking-[0.14em] text-muted-foreground/60 uppercase">
-        {feature.tag}
+        {t(locale, feature.tag)}
       </p>
       <h3 className="mt-2 text-[18px] font-medium tracking-tight text-foreground md:text-[20px]">
-        {feature.title}
+        {t(locale, feature.title)}
       </h3>
       <p className="mt-2 max-w-2xl text-[13px] leading-relaxed text-muted-foreground md:text-sm">
-        {summaries[feature.tag]}
+        {t(locale, summaries[feature.tag])}
       </p>
     </div>
   );
@@ -48,10 +50,12 @@ function CardCopy({ feature }: { feature: Feature }) {
 
 function FeatureCard({
   feature,
+  locale,
   className,
   visual,
 }: {
   feature: Feature;
+  locale: Locale;
   className: string;
   visual: React.ReactNode;
 }) {
@@ -60,12 +64,12 @@ function FeatureCard({
       className={`flex min-h-[300px] flex-col overflow-hidden rounded-[24px] border border-white/[0.09] bg-[#151518] ${className}`}
     >
       {visual}
-      <CardCopy feature={feature} />
+      <CardCopy feature={feature} locale={locale} />
     </article>
   );
 }
 
-export default function Features() {
+export default function Features({ locale }: { locale: Locale }) {
   const [engine, agents, history, keyboard, local, sync] = features;
 
   return (
@@ -73,16 +77,17 @@ export default function Features() {
       <div className="mx-auto max-w-[1280px]">
         <div className="mb-9 max-w-2xl">
           <div className="font-mono text-[11px] tracking-[0.14em] text-muted-foreground/80 uppercase">
-            Why native
+            {t(locale, "Why native")}
           </div>
           <h2 className="mt-3 text-[30px] leading-tight font-medium tracking-tight text-foreground md:text-[36px]">
-            A clearer home for all your agent work
+            {t(locale, "A clearer home for all your agent work")}
           </h2>
         </div>
 
         <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-12">
           <FeatureCard
             feature={agents}
+            locale={locale}
             className="min-h-[560px] md:col-span-2 lg:col-span-7 lg:row-span-2"
             visual={
               <div className="relative flex min-h-[320px] flex-1 items-center overflow-hidden bg-[radial-gradient(70%_85%_at_50%_0%,rgba(108,125,255,0.12),transparent_72%)] px-5 py-8 md:min-h-[380px] md:px-10">
@@ -187,6 +192,7 @@ export default function Features() {
 
           <FeatureCard
             feature={engine}
+            locale={locale}
             className="lg:col-span-5"
             visual={
               <div className="feature-glass backdrop-blur-xl backdrop-saturate-150 mx-5 my-5 flex flex-1 flex-col justify-center gap-4 rounded-2xl px-5 py-5 md:mx-8 md:px-6">
@@ -218,6 +224,7 @@ export default function Features() {
 
           <FeatureCard
             feature={local}
+            locale={locale}
             className="lg:col-span-5"
             visual={
               <div className="flex flex-1 items-center px-6 pt-6 md:px-8">
@@ -249,6 +256,7 @@ export default function Features() {
 
           <FeatureCard
             feature={history}
+            locale={locale}
             className="lg:col-span-4"
             visual={
               <div className="feature-glass backdrop-blur-xl backdrop-saturate-150 mx-5 my-5 flex flex-1 flex-col justify-center rounded-2xl px-5 py-4 md:mx-6 md:px-6">
@@ -292,6 +300,7 @@ export default function Features() {
 
           <FeatureCard
             feature={keyboard}
+            locale={locale}
             className="lg:col-span-4"
             visual={
               <div className="flex flex-1 flex-col justify-center px-6 pt-6 md:px-8">
@@ -321,6 +330,7 @@ export default function Features() {
 
           <FeatureCard
             feature={sync}
+            locale={locale}
             className="lg:col-span-4"
             visual={
               <div className="flex flex-1 flex-col justify-center px-6 pt-6 md:px-8">

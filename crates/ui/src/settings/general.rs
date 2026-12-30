@@ -17,6 +17,7 @@ use crate::theme::Theme;
 
 pub enum GeneralSettingsEvent {
     ReduceMotionChanged(bool),
+    LanguageChanged(crate::settings::Language),
 }
 
 pub struct GeneralPage {
@@ -24,6 +25,7 @@ pub struct GeneralPage {
     security: Entity<SecurityPage>,
     files: Entity<FilesSettingsPage>,
     reduce_motion: bool,
+    language: crate::settings::Language,
     scroll: ScrollHandle,
     /// Anchor requested by a chip click or `Shell::open_general`, applied on
     /// the next frame once the scroll handle knows the children bounds.
@@ -40,6 +42,7 @@ impl GeneralPage {
         security: Entity<SecurityPage>,
         files: Entity<FilesSettingsPage>,
         reduce_motion: bool,
+        language: crate::settings::Language,
         _cx: &mut Context<Self>,
     ) -> Self {
         Self {
@@ -47,6 +50,7 @@ impl GeneralPage {
             security,
             files,
             reduce_motion,
+            language,
             scroll: ScrollHandle::new(),
             pending_anchor: None,
             active_anchor: None,
@@ -87,6 +91,7 @@ impl gpui::Render for GeneralPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         let theme = Theme::of(cx).clone();
         let reduce_motion = self.reduce_motion;
+        let language = self.language;
         if let Some(anchor) = self.pending_anchor.take() {
             // Child 0 is the header block; sections follow in GeneralAnchor::ALL
             // order — see `GeneralAnchor::scroll_index`.
@@ -95,13 +100,33 @@ impl gpui::Render for GeneralPage {
 
         let chips = GeneralAnchor::ALL.iter().map(|anchor| {
             let anchor = *anchor;
-            widgets::nav_chip(&theme, anchor.label(), self.active_anchor == Some(anchor))
-                .id(gpui::SharedString::from(format!(
-                    "general-chip-{}",
-                    anchor.label()
-                )))
+            let label = match (language, anchor) {
+                (crate::settings::Language::French, GeneralAnchor::Devices) => "Appareils",
+                (crate::settings::Language::French, GeneralAnchor::Security) => "Sécurité",
+                (crate::settings::Language::French, GeneralAnchor::Files) => "Fichiers",
+                (crate::settings::Language::French, GeneralAnchor::Accessibility) => {
+                    "Accessibilité"
+                }
+                _ => anchor.label(),
+            };
+            widgets::nav_chip(&theme, label, self.active_anchor == Some(anchor))
+                .id(gpui::SharedString::from(format!("general-chip-{}", label)))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.scroll_to(anchor, cx);
+                }))
+        });
+        let language_chips = [
+            crate::settings::Language::English,
+            crate::settings::Language::French,
+        ]
+        .into_iter()
+        .map(|choice| {
+            widgets::nav_chip(&theme, choice.label(), language == choice)
+                .id(format!("language-{}", choice.label()))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.language = choice;
+                    cx.emit(GeneralSettingsEvent::LanguageChanged(choice));
+                    cx.notify();
                 }))
         });
 
@@ -116,11 +141,31 @@ impl gpui::Render for GeneralPage {
                 .child(
                     widgets::page_column()
                         .pb(px(24.0))
-                        .child(widgets::page_header(&theme, "General", None))
+                        .child(widgets::page_header(
+                            &theme,
+                            language.text("General", "Général"),
+                            None,
+                        ))
                         .child(widgets::page_subtitle(
                             &theme,
-                            "Devices, security, files and accessibility on this device.",
+                            language.text(
+                                "Devices, security, files and accessibility on this device.",
+                                "Appareils, sécurité, fichiers et accessibilité de cet appareil.",
+                            ),
                         ))
+                        .child(
+                            div()
+                                .mt(px(12.0))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(widgets::row_title(
+                                    &theme,
+                                    language.text("Language", "Langue"),
+                                ))
+                                .children(language_chips),
+                        )
                         .child(
                             div()
                                 .mt(px(16.0))
@@ -134,26 +179,38 @@ impl gpui::Render for GeneralPage {
                 .child(self.section(
                     &theme,
                     GeneralAnchor::Devices,
-                    "This device, paired computers and app updates.",
+                    language.text(
+                        "This device, paired computers and app updates.",
+                        "Cet appareil, les ordinateurs associés et les mises à jour.",
+                    ),
                     self.devices.clone().into_any_element(),
                 ))
                 .child(self.section(
                     &theme,
                     GeneralAnchor::Security,
-                    "Default agent access for new chats.",
+                    language.text(
+                        "Default agent access for new chats.",
+                        "Accès par défaut des agents pour les nouvelles discussions.",
+                    ),
                     self.security.clone().into_any_element(),
                 ))
                 .child(self.section(
                     &theme,
                     GeneralAnchor::Files,
-                    "Autosave, editor text and file browsing.",
+                    language.text(
+                        "Autosave, editor text and file browsing.",
+                        "Enregistrement automatique, éditeur et navigation des fichiers.",
+                    ),
                     self.files.clone().into_any_element(),
                 ))
                 .child(
                     self.section(
                         &theme,
                         GeneralAnchor::Accessibility,
-                        "Animation preferences for this device.",
+                        language.text(
+                            "Animation preferences for this device.",
+                            "Préférences d’animation de cet appareil.",
+                        ),
                         widgets::section_card(&theme)
                             .child(
                                 widgets::card_row(&theme, true)
@@ -164,14 +221,18 @@ impl gpui::Render for GeneralPage {
                                             .min_w_0()
                                             .flex()
                                             .flex_col()
-                                            .child(widgets::row_title(&theme, "Reduce motion"))
+                                            .child(widgets::row_title(
+                                                &theme,
+                                                language.text("Reduce motion", "Réduire les animations"),
+                                            ))
                                             .child(widgets::meta_line(
                                                 &theme,
                                                 vec![div()
                                                 .child(SharedString::from(
-                                                    "Reduce interface animations. The operating \
-                                                     system's accessibility setting is always \
-                                                     respected.",
+                                                    language.text(
+                                                        "Reduce interface animations. The operating system's accessibility setting is always respected.",
+                                                        "Réduit les animations de l’interface. Le réglage d’accessibilité du système reste respecté.",
+                                                    ),
                                                 ))
                                                 .into_any_element()],
                                             )),

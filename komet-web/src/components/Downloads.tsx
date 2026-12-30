@@ -1,14 +1,16 @@
 import { platforms } from "@/lib/data";
 import CopyCommand from "./CopyCommand";
+import type { Locale } from "@/lib/messages";
+import { t } from "@/lib/messages";
 
-export default function Downloads() {
+export default function Downloads({ locale }: { locale: Locale }) {
   return (
     <section id="downloads" className="px-5 py-16 md:px-10 scroll-mt-16">
       <div className="font-mono text-[11px] tracking-[0.14em] text-muted-foreground/80 uppercase">
-        Installation
+        {t(locale, "Installation")}
       </div>
       <h2 className="mt-3 text-[26px] md:text-[30px] font-medium tracking-tight text-balance">
-        One command per platform.
+        {t(locale, "One command per platform.")}
       </h2>
 
       <div className="mt-8 grid grid-cols-1 gap-4 md:grid-cols-3">
@@ -19,7 +21,7 @@ export default function Downloads() {
           >
             <h3 className="text-sm font-medium">{p.os}</h3>
             <p className="mt-1.5 text-[13px] leading-relaxed text-muted-foreground">
-              {p.detail}
+              {t(locale, p.detail)}
             </p>
             <CopyCommand command={p.command} />
           </div>
@@ -27,7 +29,7 @@ export default function Downloads() {
       </div>
 
       <p className="mt-5 text-[13px] text-muted-foreground">
-        All binaries (.tar.gz, .AppImage, .deb, .rpm, .dmg, .exe) are on{" "}
+        {t(locale, "All binaries (.tar.gz, .AppImage, .deb, .rpm, .dmg, .exe) are on")}{" "}
         <a
           href="https://github.com/jomvick/komet/releases/latest"
           target="_blank"

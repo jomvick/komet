@@ -11,25 +11,27 @@ import Vps from "@/components/Vps";
 import Faq from "@/components/Faq";
 import Changelog from "@/components/Changelog";
 import Footer from "@/components/Footer";
+import { getLocale } from "@/lib/i18n";
 
-export default function Home() {
+export default async function Home() {
+  const locale = await getLocale();
   return (
     <>
-      <Nav />
+      <Nav locale={locale} />
       <main>
-        <Hero />
-        <Features />
+        <Hero locale={locale} />
+        <Features locale={locale} />
         <AgentsOrbit />
         <AgentSwitch />
         <MemoryHandoff />
         <UsageTable />
         <Topology />
-        <Downloads />
+        <Downloads locale={locale} />
         <Vps />
-        <Faq />
+        <Faq locale={locale} />
         <Changelog />
       </main>
-      <Footer />
+      <Footer locale={locale} />
     </>
   );
 }

@@ -4,6 +4,8 @@ import { ClaudeCode, Codex, Grok } from "@lobehub/icons";
 import DownloadButton from "./DownloadButton";
 import KometDemo from "./KometDemo";
 import { useLatestRelease } from "@/lib/useLatestRelease";
+import type { Locale } from "@/lib/messages";
+import { t } from "@/lib/messages";
 
 const agents = [
   { name: "Claude Code", Icon: ClaudeCode },
@@ -17,7 +19,7 @@ const STAGE_H = "h-[150%]";
 // Shifted up so the limb lands at ~62% of the viewport instead of below the fold.
 const STAGE_IMG = "h-full w-full object-cover object-bottom -translate-y-[27%]";
 
-export default function Hero() {
+export default function Hero({ locale }: { locale: Locale }) {
   const release = useLatestRelease();
 
   return (
@@ -44,17 +46,17 @@ export default function Hero() {
       {/* Badge */}
       <div className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/[0.04] px-3 py-1 text-[11px] text-muted-foreground backdrop-blur-sm">
         <span className="size-1.5 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]" />
-        {release ? `v${release.version} is out` : "Local-first · Rust + gpui"}
+        {release ? `v${release.version} is out` : t(locale, "Local-first · Rust + gpui")}
       </div>
 
       {/* Headline */}
       <h1 className="mt-4 max-w-2xl text-[clamp(1.9rem,3.6vw,3rem)] leading-[1.08] font-medium tracking-[-0.02em] text-balance text-foreground">
-        One control room for all your coding agents.
+        {t(locale, "One control room for all your coding agents.")}
       </h1>
 
       {/* Sub */}
       <p className="mt-4 max-w-md text-[13px] leading-relaxed text-pretty text-muted-foreground">
-        Komet drives the agent CLIs{" "}
+        {t(locale, "Komet drives the agent CLIs")}{" "}
         <span className="inline-flex flex-nowrap items-center gap-1 align-middle whitespace-nowrap">
           {agents.map(({ name, Icon }) => (
             <span
@@ -66,13 +68,12 @@ export default function Hero() {
             </span>
           ))}
         </span>{" "}
-        you already use — sessions, transcripts, tool activity and checkpoints,
-        in a single graphite native window, entirely on your machine.
+        {t(locale, "you already use — sessions, transcripts, tool activity and checkpoints, in a single graphite native window, entirely on your machine.")}
       </p>
 
       {/* CTA */}
       <div className="mt-6 flex flex-wrap items-center justify-center gap-x-4 gap-y-2">
-        <DownloadButton label="Download komet" pill />
+        <DownloadButton label={t(locale, "Download komet")} pill />
         <span className="font-mono text-[12px] text-foreground/70">
           {release ? `v${release.version}` : ""}
         </span>
@@ -85,7 +86,7 @@ export default function Hero() {
           rel="noreferrer"
           className="text-foreground/80 underline decoration-foreground/40 underline-offset-4 transition-colors hover:text-foreground hover:decoration-foreground"
         >
-          All download options
+          {t(locale, "All download options")}
         </a>
       </p>
 

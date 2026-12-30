@@ -1,4 +1,7 @@
-export default function Footer() {
+import type { Locale } from "@/lib/messages";
+import { t } from "@/lib/messages";
+
+export default function Footer({ locale }: { locale: Locale }) {
   return (
     <footer className="flex items-center justify-between gap-4 px-5 py-10 text-xs text-muted-foreground md:px-10">
       <div className="flex items-center gap-2">
@@ -15,7 +18,7 @@ export default function Footer() {
         rel="noreferrer"
         className="transition-colors hover:text-foreground"
       >
-        Fork of Zeron ↗
+        {t(locale, "Fork of Zeron ↗")}
       </a>
     </footer>
   );
