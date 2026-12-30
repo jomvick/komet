@@ -2,14 +2,16 @@
 
 import { useState } from "react";
 import { faq } from "@/lib/data";
+import type { Locale } from "@/lib/messages";
+import { t } from "@/lib/messages";
 
-export default function Faq() {
+export default function Faq({ locale }: { locale: Locale }) {
   const [open, setOpen] = useState<number | null>(null);
 
   return (
     <section id="faq" className="px-5 py-16 md:px-10 scroll-mt-16">
       <div className="font-mono text-[11px] tracking-[0.14em] text-muted-foreground/80 uppercase">
-        Questions
+        {t(locale, "Questions")}
       </div>
 
       <div className="mt-6 flex w-full flex-col max-w-2xl">
@@ -24,7 +26,7 @@ export default function Faq() {
                   aria-expanded={isOpen}
                   className="relative flex flex-1 items-start justify-between py-2.5 text-left font-medium transition-all outline-none hover:underline text-[15px]"
                 >
-                  {item.q}
+                  {t(locale, item.q)}
                   <svg
                     xmlns="http://www.w3.org/2000/svg"
                     width="16"
@@ -44,7 +46,7 @@ export default function Faq() {
               </h3>
               {isOpen && (
                 <p className="pb-4 text-sm leading-relaxed text-muted-foreground">
-                  {item.a}
+                  {t(locale, item.a)}
                 </p>
               )}
             </div>

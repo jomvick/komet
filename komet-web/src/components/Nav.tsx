@@ -1,12 +1,15 @@
 import Link from "next/link";
+import type { Locale } from "@/lib/messages";
+import { t } from "@/lib/messages";
+import LanguageSelector from "./LanguageSelector";
 
 const links = [
   { href: "#agents", label: "Agents" },
   { href: "#downloads", label: "Download" },
   { href: "#faq", label: "FAQ" },
-];
+] as const;
 
-export default function Nav() {
+export default function Nav({ locale }: { locale: Locale }) {
   return (
     <header className="absolute left-1/2 top-0 z-20 w-screen -translate-x-1/2">
       <div className="mx-auto flex h-16 w-full max-w-[1100px] items-center justify-between px-5 md:px-10">
@@ -28,13 +31,14 @@ export default function Nav() {
               href={l.href}
               className="text-[13.5px] text-muted-foreground transition-colors hover:text-foreground"
             >
-              {l.label}
+              {t(locale, l.label)}
             </a>
           ))}
         </nav>
 
         {/* Right actions */}
         <div className="flex items-center gap-5">
+          <LanguageSelector locale={locale} />
           <a
             href="https://github.com/jomvick/komet"
             target="_blank"
@@ -54,7 +58,7 @@ export default function Nav() {
             href="#downloads"
             className="inline-flex h-8 items-center justify-center rounded-full bg-primary px-4 text-[0.8rem] font-medium text-primary-foreground transition-opacity hover:opacity-80"
           >
-            Download
+            {t(locale, "Download")}
           </a>
         </div>
       </div>

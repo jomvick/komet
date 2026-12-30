@@ -838,6 +838,10 @@ fn settings_sections_have_general_first() {
         Some(&SettingsSection::General)
     );
     assert_eq!(SettingsSection::General.label(), "General");
+    assert_eq!(
+        SettingsSection::General.label_in(crate::settings::Language::French),
+        "Général"
+    );
     assert!(SettingsSection::ALL.contains(&SettingsSection::Providers));
     assert_eq!(SettingsSection::Providers.label(), "Providers");
     assert!(SettingsSection::ALL.contains(&SettingsSection::Archived));
@@ -845,6 +849,10 @@ fn settings_sections_have_general_first() {
     assert_eq!(SettingsSection::Memory.label(), "Memory");
     assert!(SettingsSection::ALL.contains(&SettingsSection::Voice));
     assert_eq!(SettingsSection::Archived.label(), "Archived sessions");
+    assert_eq!(
+        SettingsSection::Archived.label_in(crate::settings::Language::French),
+        "Sessions archivées"
+    );
     assert!(SettingsSection::ALL.contains(&SettingsSection::Integrations));
     assert_eq!(SettingsSection::Integrations.label(), "Composio");
 }

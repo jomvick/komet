@@ -19,6 +19,55 @@ fn default_threads_expanded() -> bool {
     true
 }
 
+/// Language used by Komet's interface. Missing settings follow the system
+/// language once, then the chosen value is persisted with the other UI prefs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    #[serde(rename = "en")]
+    English,
+    #[serde(rename = "fr")]
+    French,
+}
+
+impl Language {
+    pub fn system() -> Self {
+        let language = std::env::var("LC_ALL")
+            .or_else(|_| std::env::var("LC_MESSAGES"))
+            .or_else(|_| std::env::var("LANG"))
+            .unwrap_or_default();
+        Self::from_locale(&language)
+    }
+
+    pub fn from_locale(language: &str) -> Self {
+        if language.split(['_', '-', '.']).next() == Some("fr") {
+            Self::French
+        } else {
+            Self::English
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::English => "English",
+            Self::French => "Français",
+        }
+    }
+
+    pub const fn text(self, english: &'static str, french: &'static str) -> &'static str {
+        match self {
+            Self::English => english,
+            Self::French => french,
+        }
+    }
+}
+
+impl Default for Language {
+    fn default() -> Self {
+        Self::system()
+    }
+}
+
 /// Last visited location per device (waku parity: `navigation-memory.ts`).
 /// Persisted in `ui-settings.json` as `lastSessionByDevice`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -173,6 +222,8 @@ where
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct UiSettings {
+    /// Persisted UI language (`en` / `fr`); absent values detect the OS locale.
+    pub language: Language,
     pub sidebar_width: f32,
     pub sidebar_collapsed: bool,
     /// Legacy: the grouped-by-project toggle predates spaces (which group by
@@ -399,6 +450,7 @@ fn default_usage_agents() -> Vec<String> {
 impl Default for UiSettings {
     fn default() -> Self {
         Self {
+            language: Language::default(),
             sidebar_width: SIDEBAR_DEFAULT,
             sidebar_collapsed: false,
             sidebar_grouped: false,
@@ -775,6 +827,7 @@ mod tests {
     fn round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let settings = UiSettings {
+            language: Language::French,
             sidebar_width: 300.0,
             sidebar_collapsed: true,
             sidebar_grouped: true,
@@ -1372,5 +1425,21 @@ mod tests {
         let old = UiSettings::load(dir.path());
         assert_eq!(old.terminal_font_size, TERMINAL_FONT_SIZE_DEFAULT);
         assert_eq!(old.terminal_scrollback_lines, TERMINAL_SCROLLBACK_DEFAULT);
+    }
+
+    #[test]
+    fn language_persists_and_old_settings_follow_system_default() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(UiSettings::path(dir.path()), r#"{"language":"fr"}"#).unwrap();
+        assert_eq!(UiSettings::load(dir.path()).language, Language::French);
+
+        std::fs::write(UiSettings::path(dir.path()), r#"{"sidebarWidth": 300}"#).unwrap();
+        assert_eq!(UiSettings::load(dir.path()).language, Language::system());
+        assert_eq!(serde_json::to_string(&Language::English).unwrap(), "\"en\"");
+        assert_eq!(serde_json::to_string(&Language::French).unwrap(), "\"fr\"");
+        assert_eq!(Language::from_locale("fr_FR.UTF-8"), Language::French);
+        assert_eq!(Language::from_locale("fr-CA"), Language::French);
+        assert_eq!(Language::from_locale("en_GB.UTF-8"), Language::English);
+        assert_eq!(Language::from_locale("C.UTF-8"), Language::English);
     }
 }

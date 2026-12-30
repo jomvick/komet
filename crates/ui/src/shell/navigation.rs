@@ -59,6 +59,26 @@ impl SettingsSection {
         }
     }
 
+    pub fn label_in(self, language: crate::settings::Language) -> &'static str {
+        if language == crate::settings::Language::English {
+            return self.label();
+        }
+        match self {
+            SettingsSection::General => "Général",
+            SettingsSection::Providers => "Fournisseurs",
+            SettingsSection::Usage => "Utilisation",
+            SettingsSection::Appearance => "Apparence",
+            SettingsSection::Browser => "Navigateur",
+            SettingsSection::Notifications => "Notifications",
+            SettingsSection::Voice => "Voix",
+            SettingsSection::Shortcuts => "Raccourcis",
+            SettingsSection::Archived => "Sessions archivées",
+            SettingsSection::Memory => "Mémoire",
+            SettingsSection::Sync => "Synchronisation",
+            SettingsSection::Integrations => "Composio",
+        }
+    }
+
     /// Outline glyphs identify distinct destinations. The selected destination
     /// receives a solid tile in the navigation, keeping hierarchy without
     /// reusing one generic settings icon for unrelated pages.
@@ -91,6 +111,24 @@ impl SettingsSection {
             | SettingsSection::Shortcuts => Some("App"),
             SettingsSection::Archived | SettingsSection::Memory | SettingsSection::Sync => {
                 Some("Data")
+            }
+            _ => None,
+        }
+    }
+
+    pub const fn group_in(self, language: crate::settings::Language) -> Option<&'static str> {
+        if matches!(language, crate::settings::Language::English) {
+            return self.group();
+        }
+        match self {
+            SettingsSection::Providers | SettingsSection::Usage => Some("Agents"),
+            SettingsSection::Appearance
+            | SettingsSection::Browser
+            | SettingsSection::Notifications
+            | SettingsSection::Voice
+            | SettingsSection::Shortcuts => Some("Application"),
+            SettingsSection::Archived | SettingsSection::Memory | SettingsSection::Sync => {
+                Some("Données")
             }
             _ => None,
         }
@@ -1101,7 +1139,9 @@ impl Shell {
         let security = self.security_page.clone().unwrap();
         let files = self.files_settings_page.clone().unwrap();
         let reduce_motion = self.settings.reduce_motion;
-        let page = cx.new(|cx| GeneralPage::new(devices, security, files, reduce_motion, cx));
+        let language = self.settings.language;
+        let page =
+            cx.new(|cx| GeneralPage::new(devices, security, files, reduce_motion, language, cx));
         self.general_page_sub = Some(cx.subscribe_in(
             &page,
             window,
@@ -1110,6 +1150,10 @@ impl Shell {
                     crate::settings::general::GeneralSettingsEvent::ReduceMotionChanged(value) => {
                         this.settings.reduce_motion = value;
                         crate::motion::set_reduced_motion(cx, value);
+                        this.schedule_save(cx);
+                    }
+                    crate::settings::general::GeneralSettingsEvent::LanguageChanged(language) => {
+                        this.settings.language = language;
                         this.schedule_save(cx);
                     }
                 }

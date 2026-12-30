@@ -444,6 +444,7 @@ impl Shell {
         // it, so a hardcoded default here left hover washes stopping short of
         // the sidebar's right edge (user-reported). Device identity lives on
         // the Accounts page now — the one surface where the device matters.
+        let language = self.settings.language;
         div()
             .w(px(self.settings.sidebar_width))
             .h_full()
@@ -468,13 +469,16 @@ impl Shell {
                             .text_size(px(11.0))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(theme.text_muted.opacity(0.6))
-                            .child(SharedString::from("Settings")),
+                            .child(SharedString::from(match language {
+                                crate::settings::Language::English => "Settings",
+                                crate::settings::Language::French => "Paramètres",
+                            })),
                     )
                     .child({
                         let mut items: Vec<AnyElement> = Vec::new();
                         let mut last_group: Option<&'static str> = None;
                         for item in SettingsSection::ALL.iter().copied() {
-                            if let Some(group) = item.group()
+                            if let Some(group) = item.group_in(language)
                                 && last_group != Some(group)
                             {
                                 last_group = Some(group);
@@ -500,7 +504,7 @@ impl Shell {
                                 div()
                                     .id(SharedString::from(format!(
                                         "settings-nav-{}",
-                                        item.label()
+                                        item.label_in(language)
                                     )))
                                     .flex()
                                     .flex_row()
@@ -553,7 +557,7 @@ impl Shell {
                                                     .text_color(icon_tint),
                                             ),
                                     )
-                                    .child(SharedString::from(item.label()))
+                                    .child(SharedString::from(item.label_in(language)))
                                     .into_any_element(),
                             );
                         }
