@@ -1114,10 +1114,6 @@ impl Shell {
                 .child(self.render_source_control(theme, cx));
         }
 
-        if let Some(plan) = self.render_plan_card(cx) {
-            body = body.child(divider()).child(plan);
-        }
-
         popover::opaque_popover_card(theme)
             .w(px(MENU_WIDTH))
             .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_github_menu(cx)))

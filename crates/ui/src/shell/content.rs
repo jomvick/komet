@@ -47,6 +47,7 @@ impl Shell {
                 surface.tool_progress,
                 WidgetKind::Processes,
             ),
+            plan_items: self.state.read(cx).active_plan.clone().unwrap_or_default(),
         };
 
         let now = std::time::Instant::now();
@@ -76,6 +77,7 @@ impl Shell {
             WidgetKind::Changes,
             WidgetKind::Subagents,
             WidgetKind::Processes,
+            WidgetKind::Plan,
         ]
         .into_iter()
         .enumerate()
@@ -119,6 +121,7 @@ impl Shell {
             WidgetKind::Changes => "widget-changes",
             WidgetKind::Subagents => "widget-subagents",
             WidgetKind::Processes => "widget-processes",
+            WidgetKind::Plan => "widget-plan",
         };
         let has_menu = kind != WidgetKind::Changes;
         div()
@@ -267,6 +270,67 @@ impl Shell {
                     .fold(card, |card, entry| {
                         card.child(self.process_popup_row(entry, progress, theme))
                     })
+            }
+            WidgetKind::Plan => {
+                let (done, total) = crate::composer_widgets::plan_progress(&input.plan_items);
+                let (rows, hidden) = crate::composer_widgets::plan_popup_rows(&input.plan_items);
+                let mut plan_card = card.child(
+                    div()
+                        .px(px(8.0))
+                        .pb(px(2.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(11.0))
+                        .text_color(theme.text_muted)
+                        .child(SharedString::from("Plan"))
+                        .child(SharedString::from(format!("{done}/{total}"))),
+                );
+                plan_card = rows.into_iter().fold(plan_card, |card, item| {
+                    card.child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(6.0))
+                            .flex()
+                            .items_start()
+                            .gap(px(7.0))
+                            .text_size(px(12.0))
+                            .child(
+                                div()
+                                    .w(px(14.0))
+                                    .flex_none()
+                                    .text_color(if item.done {
+                                        theme.success
+                                    } else {
+                                        theme.text_faint
+                                    })
+                                    .child(if item.done { "✓" } else { "○" }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_color(if item.done {
+                                        theme.text_muted.opacity(0.7)
+                                    } else {
+                                        theme.text
+                                    })
+                                    .child(SharedString::from(item.text.clone())),
+                            ),
+                    )
+                });
+                if hidden > 0 {
+                    plan_card = plan_card.child(
+                        div()
+                            .px(px(8.0))
+                            .pb(px(2.0))
+                            .text_size(px(11.0))
+                            .text_color(theme.text_faint)
+                            .child(SharedString::from(format!("+{hidden} more"))),
+                    );
+                }
+                plan_card
             }
             WidgetKind::Changes => card,
         };
@@ -990,101 +1054,6 @@ impl Shell {
             .h(px(self.eval_tween(tween, target)))
             .child(inner)
             .into_any_element()
-    }
-
-    /// The selected chat's current plan for the Overview menu. Visible while
-    /// work remains: once every task is done the transcript chips keep the
-    /// record and the card leaves the chrome.
-    pub(super) fn render_plan_card(&self, cx: &App) -> Option<AnyElement> {
-        let state = self.state.read(cx);
-        let plan = state.active_plan.as_deref()?;
-        let total = plan.len();
-        let done = plan.iter().filter(|item| item.done).count();
-        let (rows, hidden) = plan_card_layout(total, done)?;
-        let theme = Theme::of(cx).clone();
-        Some(
-            div()
-                .id("active-plan")
-                .w_full()
-                .rounded(px(Theme::CONTROL_RADIUS))
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.surface_raised)
-                .px(px(Theme::SPACE_MD))
-                .py(px(Theme::SPACE_SM))
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(
-                                    icon(icons::CHECKLIST)
-                                        .size(px(13.0))
-                                        .text_color(theme.text_muted),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(theme.text)
-                                        .child("Plan"),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(theme.text_muted)
-                                .child(SharedString::from(format!("{done}/{total}"))),
-                        ),
-                )
-                .children(plan.iter().take(rows).map(|item| {
-                    div()
-                        .flex()
-                        .items_start()
-                        .gap(px(6.0))
-                        .text_size(px(12.0))
-                        .child(
-                            div()
-                                .w(px(14.0))
-                                .flex_none()
-                                .text_color(if item.done {
-                                    theme.success
-                                } else {
-                                    theme.text_faint
-                                })
-                                .child(if item.done { "✓" } else { "○" }),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_color(if item.done {
-                                    theme.text_muted.opacity(0.7)
-                                } else {
-                                    theme.text
-                                })
-                                .child(SharedString::from(item.text.clone())),
-                        )
-                }))
-                .when(hidden > 0, |el| {
-                    el.child(
-                        div()
-                            .pl(px(20.0))
-                            .text_size(px(11.0))
-                            .text_color(theme.text_faint)
-                            .child(SharedString::from(format!("+{hidden} more"))),
-                    )
-                })
-                .into_any_element(),
-        )
     }
 
     /// Working indicator strip: gradient spinner + rotating flavour word (7s,
@@ -1904,22 +1873,6 @@ pub(crate) fn divider_visible(ix: usize, active_ix: Option<usize>, count: usize)
 
 /// Row ceiling for the plan card above the composer: the card must stay a
 /// glance, not a second transcript.
-pub const PLAN_CARD_MAX_ROWS: usize = 6;
-
-/// The plan card's two rules, decided apart from rendering. Visibility: open
-/// work shows the card; a fully-done plan leaves immediately (the transcript
-/// chips keep the record) — otherwise the previous run's finished plan sits
-/// above the composer while the next run is live. Cap: rows past
-/// [`PLAN_CARD_MAX_ROWS`] are counted so the card can announce `+N` instead of
-/// silently cutting the list (transparency invariant I9).
-pub fn plan_card_layout(total: usize, done: usize) -> Option<(usize, usize)> {
-    if total == 0 || done >= total {
-        return None;
-    }
-    let rows = total.min(PLAN_CARD_MAX_ROWS);
-    Some((rows, total - rows))
-}
-
 /// A size-6 icon button for the titlebar strip (komet window-controls.tsx:
 /// `grid size-6 place-items-center rounded-md text-muted-foreground`).
 pub fn window_control_button(
