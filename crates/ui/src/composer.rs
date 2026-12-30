@@ -6841,6 +6841,27 @@ impl Composer {
         });
         cx.notify();
 
+        // Orchestrator run: when enabled and both roles have a model, the send
+        // starts a planner/executor run instead of a plain run.
+        let orchestrator_config = {
+            let mut config = self.state.read(cx).orchestrator_prefs.config.clone();
+            // The mode is implied by the picked providers; keep it consistent so a
+            // same-provider pair and a cross-provider pair both validate.
+            config.mode = if config.planner.harness == config.executor.harness {
+                komet_proto::OrchestratorMode::SameProvider
+            } else {
+                komet_proto::OrchestratorMode::CrossProvider
+            };
+            config
+        };
+        // Orchestrator runs are hosted on this device (`local_only` RPC), so the
+        // remote-chat path keeps the plain run.
+        let orchestrator_ready = orchestrator_config.enabled
+            && !steer
+            && rpc_target_device_id.is_none()
+            && !orchestrator_config.planner.model.is_empty()
+            && !orchestrator_config.executor.model.is_empty();
+
         let steer_cmd = steer && !is_new;
         let restore_text = text.clone();
         let err_chat_id = chat_id.clone();
@@ -7055,6 +7076,52 @@ impl Composer {
                     if let Err(err) = engine.client().call(methods::MUTATE, mutate).await {
                         tracing::warn!(error = %err, "CreateChat mutate unavailable; doc host will materialize the chat");
                     }
+                }
+
+                // Orchestrator: a run that hands planning to the planner and every
+                // task to an executor. It is a long call (plans, dispatches, verifies),
+                // so it runs detached and the composer is released right away.
+                if orchestrator_ready {
+                    let request = komet_proto::StartOrchestratorRequest {
+                        chat_id: chat_id.clone(),
+                        message_id: message_id.clone(),
+                        prompt: content.clone(),
+                        config: orchestrator_config.clone(),
+                        active_permission: sandbox,
+                    };
+                    let params = serde_json::to_value(&request)
+                        .map_err(|e| format!("Send failed: {e}"))?;
+                    let composer_handle = this.clone();
+                    let engine = engine.clone();
+                    let error_chat_id = chat_id.clone();
+                    let error_message_id = message_id.clone();
+                    cx.spawn(async move |cx| {
+                        let result = engine
+                            .client()
+                            .call(methods::START_ORCHESTRATOR, params)
+                            .await;
+                        if let Err(err) = result {
+                            cx.update(|cx| {
+                                if let Some(composer) = composer_handle.upgrade() {
+                                    composer.update(cx, |composer, cx| {
+                                        composer.failure =
+                                            Some(format!("Orchestrator failed: {err}").into());
+                                        // Nothing reached the engine: drop the optimistic
+                                        // echo and the pending overlay so the transcript
+                                        // doesn't keep a message that never ran.
+                                        composer.state.update(cx, |s, cx| {
+                                            s.remove_echo(&error_chat_id, &error_message_id);
+                                            s.end_pending_send(&error_chat_id, &error_message_id);
+                                            cx.notify();
+                                        });
+                                        cx.notify();
+                                    });
+                                }
+                            });
+                        }
+                    })
+                    .detach();
+                    return Ok(());
                 }
 
                 let command = if steer_cmd {

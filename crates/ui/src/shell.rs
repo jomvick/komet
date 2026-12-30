@@ -278,6 +278,10 @@ pub struct Shell {
     pub(super) expanded_spaces: std::collections::HashSet<String>,
     /// Space/filter keys whose session list has been expanded past the 5-row cap.
     pub(super) show_all_sessions: std::collections::HashSet<String>,
+    /// Sessions whose subagent rows are collapsed under the row by double-click.
+    /// Mirrors `UiSettings::collapsed_subagents` and persists across restarts;
+    /// double-click again to expand.
+    pub(super) collapsed_subagents: std::collections::HashSet<String>,
     /// Lazy panes: no entity (and no RPC) until first opened.
     terminal: Option<Entity<TerminalPanel>>,
     /// Embedded terminal host for right-pane Terminal surfaces — a SEPARATE
@@ -369,6 +373,7 @@ pub struct Shell {
     shortcuts_page: Option<Entity<ShortcutsPage>>,
     providers_page: Option<Entity<ProvidersPage>>,
     usage_page: Option<Entity<UsagePage>>,
+    usage_sub: Option<Subscription>,
     extensions_page: Option<Entity<ExtensionsPage>>,
     /// Shell-owned Automations page, backed by owner-engine RPC.
     automations_page: Option<Entity<AutomationsPage>>,
@@ -679,6 +684,9 @@ impl Shell {
         browser_agent::start_bridge(cx);
         let data_dir = boot.data_dir.clone();
         let settings = UiSettings::load(&data_dir);
+        state.update(cx, |state, _| {
+            state.orchestrator_prefs = settings.orchestrator.clone();
+        });
         composer.update(cx, |composer, cx| {
             composer.configure_voice(data_dir.clone(), settings.voice_model, cx);
         });
@@ -840,6 +848,7 @@ impl Shell {
             shortcuts_page: None,
             providers_page: None,
             usage_page: None,
+            usage_sub: None,
             extensions_page: None,
             automations_page: None,
             memory_page: None,
@@ -908,6 +917,7 @@ impl Shell {
             data_dir,
             expanded_spaces: settings.expanded_spaces.clone(),
             show_all_sessions: std::collections::HashSet::new(),
+            collapsed_subagents: settings.collapsed_subagents.clone(),
             settings,
             panels: SessionPanels::default(),
             active_chat: String::new(),
@@ -946,6 +956,13 @@ impl Shell {
     // ---- observation ----
 
     fn on_state_changed(&mut self, state: &Entity<AppState>, cx: &mut Context<Self>) {
+        // Model picker role changes write through AppState; mirror them into
+        // the persisted settings snapshot.
+        let orchestrator_prefs = state.read(cx).orchestrator_prefs.clone();
+        if self.settings.orchestrator != orchestrator_prefs {
+            self.settings.orchestrator = orchestrator_prefs.clone();
+            self.schedule_save(cx);
+        }
         let update_status = state.read(cx).update.clone();
         if let Some(status) = update_status.as_ref()
             && let Some(version) = newly_detected_update(self.update_observed.as_deref(), status)

@@ -399,6 +399,9 @@ pub fn tool_chip_content(call: &crate::ToolCall) -> (&'static str, String) {
 
 fn tool_chip_content_raw(call: &crate::ToolCall) -> (&'static str, String) {
     use crate::ToolCall;
+    if let Some(title) = call.subagent_title() {
+        return ("Agent", title.to_owned());
+    }
     match call {
         ToolCall::Exec { command } => ("Run", command.clone()),
         ToolCall::ReadFile { path } => ("Read", path.clone()),
@@ -930,6 +933,30 @@ mod sort_chats_tests {
     fn diff_todos_identical_calls_have_empty_diff() {
         let list = vec![todo("a", false), todo("b", true)];
         assert!(diff_todos(Some(&list), &list).is_empty());
+    }
+
+    #[test]
+    fn spawn_chip_uses_the_task_title() {
+        use crate::ToolCall;
+        let spawn = ToolCall::Unknown {
+            name: "Agent: scan the repo".into(),
+            input: None,
+        };
+        assert_eq!(
+            tool_chip_content(&spawn),
+            ("Agent", "scan the repo".to_string())
+        );
+        let mcp = ToolCall::Mcp {
+            server: "cursor".into(),
+            tool: "Agent: review".into(),
+            input: None,
+        };
+        assert_eq!(tool_chip_content(&mcp), ("Agent", "review".to_string()));
+        let generic = ToolCall::Unknown {
+            name: "Mystery".into(),
+            input: None,
+        };
+        assert_eq!(tool_chip_content(&generic), ("Tool", "Mystery".to_string()));
     }
 
     #[test]

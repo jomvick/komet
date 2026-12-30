@@ -61,6 +61,67 @@ pub(super) fn nest_session_rows<T>(
     output
 }
 
+/// Estimated height of one virtual subagent row (FLIP list + branch gutter).
+pub(super) const SUBAGENT_ROW_HEIGHT: f32 = 46.0;
+const SUBAGENT_GUTTER_CENTER_Y: f32 = SUBAGENT_ROW_HEIGHT / 2.0;
+
+/// Subagent rows to nest under `chat_id`: only the selected session owns the
+/// loaded transcript, so every other chat gets none. Each entry carries
+/// `is_last` so the branch gutter stops at the last elbow.
+pub(super) fn branch_rows<'a, T>(
+    selected_chat: Option<&str>,
+    chat_id: &str,
+    rows: &'a [T],
+) -> Vec<(&'a T, bool)> {
+    if selected_chat != Some(chat_id) {
+        return Vec::new();
+    }
+    let total = rows.len();
+    rows.iter()
+        .enumerate()
+        .map(|(index, row)| (row, index + 1 == total))
+        .collect()
+}
+
+/// Whether the sidebar should show the selected chat's subagent rows: only
+/// while the session still has work, or a child is still running. Settled
+/// rows stay reachable from the transcript's spawn chips and composer popup.
+pub(super) fn sidebar_subagents_visible(
+    status: ChatIndicator,
+    rows: &[crate::transcript::SubagentRowData],
+) -> bool {
+    matches!(
+        status,
+        ChatIndicator::Working | ChatIndicator::AwaitingInput
+    ) || rows
+        .iter()
+        .any(crate::transcript::SubagentRowData::is_running)
+}
+
+/// Whether this session's subagent rows are shown: the sidebar visibility
+/// rule, unless the user collapsed them with a double-click on the session row.
+pub(super) fn sidebar_subagents_shown(
+    status: ChatIndicator,
+    rows: &[crate::transcript::SubagentRowData],
+    collapsed: bool,
+) -> bool {
+    !collapsed && sidebar_subagents_visible(status, rows)
+}
+
+/// Rest and hover backgrounds for a virtual subagent row: unselected rows
+/// rest transparent and only brighten on hover, like session rows.
+pub(super) fn subagent_row_backgrounds(
+    selected: bool,
+    rest_bg: gpui::Hsla,
+    hover_bg: gpui::Hsla,
+) -> (gpui::Hsla, gpui::Hsla) {
+    if selected {
+        (rest_bg, rest_bg)
+    } else {
+        (rest_bg, hover_bg)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::nest_session_rows;
@@ -99,9 +160,255 @@ mod tests {
             vec!["other", "parent", "child", "orphan"]
         );
     }
+
+    #[test]
+    fn branch_rows_only_nest_under_the_selected_chat() {
+        let rows = ["agent-a", "agent-b"];
+        let selected = super::branch_rows(Some("chat-1"), "chat-1", &rows);
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[0], (&"agent-a", false));
+        assert_eq!(selected[1], (&"agent-b", true));
+
+        assert!(super::branch_rows(Some("chat-2"), "chat-1", &rows).is_empty());
+        assert!(super::branch_rows(None, "chat-1", &rows).is_empty());
+        let empty: [&str; 0] = [];
+        assert!(super::branch_rows(Some("chat-1"), "chat-1", &empty).is_empty());
+    }
+
+    #[test]
+    fn sidebar_subagents_hide_once_the_session_is_done() {
+        use komet_proto::ChatIndicator;
+        let row = |status: Option<komet_doc::SubagentStatus>| crate::transcript::SubagentRowData {
+            spawn: crate::subagent::SubagentSpawn {
+                parent_tool_use_id: "s".into(),
+                title: "scan".into(),
+                model: None,
+                status,
+                duration_ms: None,
+                tool_count: None,
+            },
+            live: None,
+            target_device_id: None,
+        };
+        let done = vec![row(Some(komet_doc::SubagentStatus::Done))];
+        assert!(!super::sidebar_subagents_visible(
+            ChatIndicator::Completed,
+            &done
+        ));
+        assert!(!super::sidebar_subagents_visible(
+            ChatIndicator::Idle,
+            &done
+        ));
+        assert!(!super::sidebar_subagents_visible(
+            ChatIndicator::Errored,
+            &done
+        ));
+        assert!(super::sidebar_subagents_visible(
+            ChatIndicator::Working,
+            &done
+        ));
+        assert!(super::sidebar_subagents_visible(
+            ChatIndicator::AwaitingInput,
+            &done
+        ));
+
+        let running = vec![row(Some(komet_doc::SubagentStatus::Running))];
+        assert!(super::sidebar_subagents_visible(
+            ChatIndicator::Completed,
+            &running
+        ));
+        assert!(super::sidebar_subagents_visible(
+            ChatIndicator::Idle,
+            &running
+        ));
+
+        // The double-click collapse overrides the visibility rule, even while
+        // a child is still running.
+        assert!(super::sidebar_subagents_shown(
+            ChatIndicator::Working,
+            &done,
+            false
+        ));
+        assert!(!super::sidebar_subagents_shown(
+            ChatIndicator::Working,
+            &done,
+            true
+        ));
+        assert!(!super::sidebar_subagents_shown(
+            ChatIndicator::Working,
+            &running,
+            true
+        ));
+        assert!(super::sidebar_subagents_shown(
+            ChatIndicator::Completed,
+            &running,
+            false
+        ));
+    }
+
+    #[test]
+    fn subagent_row_backgrounds_are_restful_when_unselected() {
+        let rest = gpui::hsla(0.0, 1.0, 0.5, 1.0);
+        let hover = gpui::hsla(0.6, 1.0, 0.5, 1.0);
+        let (bg, hover_bg) = super::subagent_row_backgrounds(false, rest, hover);
+        assert_eq!(bg, rest);
+        assert_eq!(hover_bg, hover);
+        let (bg, hover_bg) = super::subagent_row_backgrounds(true, rest, hover);
+        assert_eq!(bg, rest);
+        assert_eq!(hover_bg, rest);
+    }
 }
 
 impl Shell {
+    /// `(chat_id, spawn_id)` of the subagent currently shown by the right pane,
+    /// if its active surface is a subagent transcript. Used to highlight the
+    /// virtual tree row without a second selection state.
+    pub(super) fn active_subagent(&self, cx: &App) -> Option<(String, SharedString)> {
+        if !self.right_pane_open(cx) {
+            return None;
+        }
+        let RightSurface::Subagent(id) = self.resolved_right_active(cx) else {
+            return None;
+        };
+        let open = self.subagent_tabs.get(&id)?.read(cx).open();
+        Some((
+            open.chat_id.to_string(),
+            open.spawn.parent_tool_use_id.clone(),
+        ))
+    }
+
+    /// One virtual subagent row nested under its parent session: a drawn
+    /// branch gutter, status dot, title and live status line.
+    pub(super) fn render_subagent_sidebar_row(
+        &self,
+        row: &crate::transcript::SubagentRowData,
+        selected: bool,
+        is_last: bool,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use komet_doc::SubagentStatus;
+
+        let status = row
+            .spawn
+            .status
+            .or(row.live.as_ref().map(|live| live.status));
+        let tint = match status {
+            Some(SubagentStatus::Running) => theme.busy,
+            Some(SubagentStatus::Done) => theme.success,
+            Some(SubagentStatus::Failed) => theme.danger,
+            None => theme.text_muted,
+        };
+        let status_label = crate::subagent::subagent_status_label(
+            row.spawn.status,
+            row.live.as_ref(),
+            row.spawn.duration_ms,
+        )
+        .unwrap_or_default();
+        let title = row.spawn.title.clone();
+        let spawn_id = row.spawn.parent_tool_use_id.clone();
+        let click_row = row.clone();
+        let branch_color = theme.accent.opacity(0.45);
+        let (hover, text) = (theme.glass_hover(), theme.text);
+        let rest_bg = if selected {
+            crate::theme::wash(0.085)
+        } else {
+            crate::theme::wash(0.0)
+        };
+        let (row_bg, hover_bg) = subagent_row_backgrounds(selected, rest_bg, hover);
+        let rest_text = if selected { text } else { text.opacity(0.8) };
+        let vertical_h = if is_last {
+            SUBAGENT_GUTTER_CENTER_Y
+        } else {
+            SUBAGENT_ROW_HEIGHT
+        };
+
+        div()
+            .id(SharedString::from(format!("sidebar-subagent-{spawn_id}")))
+            .h(px(SUBAGENT_ROW_HEIGHT))
+            .flex()
+            .flex_row()
+            .items_center()
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.open_subagent_tab(&click_row, cx);
+            }))
+            .child(
+                div()
+                    .relative()
+                    .w(px(16.0))
+                    .h_full()
+                    .flex_none()
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(5.0))
+                            .top(px(0.0))
+                            .w(px(1.0))
+                            .h(px(vertical_h))
+                            .bg(branch_color),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(5.0))
+                            .top(px(SUBAGENT_GUTTER_CENTER_Y))
+                            .w(px(9.0))
+                            .h(px(1.0))
+                            .bg(branch_color),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(if selected {
+                        crate::theme::hairline(0.16)
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .px(px(Theme::SPACE_SM))
+                    .py(px(6.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .bg(row_bg)
+                    .hover(|s| s.bg(hover_bg))
+                    .text_color(rest_text)
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(div().flex_none().size(px(6.0)).rounded_full().bg(tint))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .line_height(px(16.0))
+                                    .child(title),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .text_size(px(10.5))
+                            .line_height(px(13.0))
+                            .text_color(tint)
+                            .child(SharedString::from(status_label)),
+                    ),
+            )
+            .into_any_element()
+    }
+
     pub(super) fn render_sidebar(
         &mut self,
         window: &mut Window,
@@ -286,7 +593,8 @@ impl Shell {
     /// One session row (komet session-row.tsx): status rail on the left
     /// (a live 2×3 mini spinner while working, a dot otherwise), title +
     /// relative time on the first line, "folder · device" underneath aligned
-    /// to the title. Click selects; right-click opens the context menu.
+    /// to the title. Click selects; double-click collapses/expands its subagent
+    /// rows; right-click opens the context menu.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render_chat_row(
         &self,
@@ -491,8 +799,12 @@ impl Shell {
                 })
             })
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.open_chat(select_id.clone(), cx);
+            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                if event.click_count() >= 2 {
+                    this.toggle_subagents_collapsed(select_id.clone(), cx);
+                } else {
+                    this.open_chat(select_id.clone(), cx);
+                }
             }))
             .on_mouse_down(
                 MouseButton::Right,

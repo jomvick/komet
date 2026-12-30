@@ -1562,6 +1562,23 @@ impl ToolCall {
         name == "Agent" || name.starts_with("Agent: ")
     }
 
+    /// The task description a subagent SPAWN carried in its name
+    /// (`Agent: <description>`), trimmed. `None` for a bare spawn or a
+    /// non-spawn call, so callers fall back to a generic label.
+    pub fn subagent_title(&self) -> Option<&str> {
+        if !self.is_subagent_spawn() {
+            return None;
+        }
+        let name = match self {
+            ToolCall::Unknown { name, .. } => name.as_str(),
+            ToolCall::Mcp { tool, .. } => tool.as_str(),
+            _ => return None,
+        };
+        name.strip_prefix("Agent: ")
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+    }
+
     /// The model a subagent SPAWN was given, when the spawn named one.
     ///
     /// Read off the spawn's own input rather than the session's picked model:
@@ -2745,6 +2762,35 @@ mod tests {
         assert_eq!(
             spawn(serde_json::json!({ "model": 5 })).subagent_model(),
             None
+        );
+    }
+
+    #[test]
+    fn subagent_title_reads_the_agent_description() {
+        let unknown = |name: &str| ToolCall::Unknown {
+            name: name.into(),
+            input: None,
+        };
+        assert_eq!(
+            unknown("Agent: scan the repo").subagent_title(),
+            Some("scan the repo")
+        );
+        assert_eq!(
+            unknown("Agent:   spaced  ").subagent_title(),
+            Some("spaced")
+        );
+        assert_eq!(unknown("Agent").subagent_title(), None);
+        assert_eq!(unknown("Agent:   ").subagent_title(), None);
+        assert_eq!(unknown("Bash").subagent_title(), None);
+        assert_eq!(unknown("Bash: scan").subagent_title(), None);
+        assert_eq!(
+            ToolCall::Mcp {
+                server: "s".into(),
+                tool: "Agent: scan".into(),
+                input: None,
+            }
+            .subagent_title(),
+            Some("scan")
         );
     }
 

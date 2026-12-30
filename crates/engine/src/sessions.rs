@@ -967,6 +967,54 @@ impl SessionsEngine {
         model: Option<&str>,
         task: &str,
     ) -> Result<DelegatedTaskStatus, String> {
+        self.delegate_task_inner(
+            parent_chat_id,
+            provider,
+            model,
+            None,
+            task,
+            None,
+            false,
+            None,
+        )
+        .await
+    }
+
+    /// Create an isolated executor chat using an explicit role and permission ceiling.
+    pub async fn delegate_orchestrator_task(
+        &self,
+        parent_chat_id: &str,
+        role: &komet_proto::OrchestratorRoleConfig,
+        permission: SandboxLevel,
+        run_id: &str,
+        task_id: &str,
+        task: &str,
+    ) -> Result<DelegatedTaskStatus, String> {
+        self.delegate_task_inner(
+            parent_chat_id,
+            role.harness,
+            Some(&role.model),
+            role.reasoning,
+            task,
+            Some(permission),
+            true,
+            Some(format!("orchestrator:{run_id}:{task_id}")),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)] // delegation seam shared by both callers
+    async fn delegate_task_inner(
+        &self,
+        parent_chat_id: &str,
+        provider: HarnessId,
+        model: Option<&str>,
+        reasoning: Option<komet_proto::ReasoningLevel>,
+        task: &str,
+        permission_ceiling: Option<SandboxLevel>,
+        allow_same_provider: bool,
+        child_tag: Option<String>,
+    ) -> Result<DelegatedTaskStatus, String> {
         const MAX_TASK_CHARS: usize = 12_000;
         const MAX_CHILDREN: usize = 8;
 
@@ -991,20 +1039,27 @@ impl SessionsEngine {
         let parent_request = self
             .last_request(parent_chat_id)
             .ok_or_else(|| "The parent session has no active provider request".to_string())?;
-        if parent_request.sandbox == SandboxLevel::ReadOnly {
-            return Err("A read-only parent session cannot delegate a writable task".into());
-        }
-        if parent_request.sandbox_options.is_some() {
+        let active_permission = permission_ceiling.unwrap_or(parent_request.sandbox);
+        let parent_config_permission = parent
+            .config
+            .as_ref()
+            .map(|config| config.sandbox)
+            .unwrap_or(parent_request.sandbox);
+        if !crate::orchestrator::permission_within(active_permission, parent_config_permission) {
             return Err(
-                "Provider-specific sandbox options cannot be safely translated across providers"
-                    .into(),
+                "The requested executor permission exceeds the parent's active permission".into(),
             );
         }
+        if active_permission == SandboxLevel::ReadOnly && !allow_same_provider {
+            return Err("A read-only parent session cannot delegate a writable task".into());
+        }
+        // The parent's provider-native options are level-derived; the child runs on the
+        // plain `active_permission` level, so its request is built without them below.
         let parent_provider = parent_request
             .harness
             .or_else(|| parent.config.as_ref().map(|config| config.harness))
             .ok_or_else(|| "The parent session provider is unknown".to_string())?;
-        if provider == parent_provider {
+        if provider == parent_provider && !allow_same_provider {
             return Err("Choose a different provider for cross-provider delegation".into());
         }
         if provider == HarnessId::Mock {
@@ -1040,6 +1095,22 @@ impl SessionsEngine {
             ));
         }
 
+        if let Some(tag) = &child_tag
+            && let Some(child) = workspace
+                .read_chats()
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .find(|chat| {
+                    chat.parent_chat_id.as_deref() == Some(parent_chat_id)
+                        && chat
+                            .title
+                            .as_deref()
+                            .is_some_and(|title| title.starts_with(tag))
+                })
+        {
+            return self.delegated_task_status(parent_chat_id, &child.id);
+        }
+
         let repos = self
             .repos()
             .ok_or_else(|| "Isolated worktree service is unavailable".to_string())?;
@@ -1071,9 +1142,9 @@ impl SessionsEngine {
         let child_config = komet_proto::ChatConfig {
             harness: provider,
             model: selected_model.map(str::to_owned),
-            reasoning: None,
+            reasoning,
             model_options: serde_json::Map::new(),
-            sandbox: SandboxLevel::WorkspaceWrite,
+            sandbox: active_permission,
             mcp_server_ids: Vec::new(),
         };
         let create_result = (|| {
@@ -1087,7 +1158,10 @@ impl SessionsEngine {
             workspace.set_chat_parent(&child_id, parent_chat_id)?;
             workspace.rename_chat(
                 &child_id,
-                &format!("Delegated: {}", task.chars().take(64).collect::<String>()),
+                &child_tag.as_ref().map_or_else(
+                    || format!("Delegated: {}", task.chars().take(64).collect::<String>()),
+                    |tag| format!("{tag} {}", task.chars().take(64).collect::<String>()),
+                ),
             )?;
             workspace.set_chat_branch(&child_id, &worktree.branch)?;
             if let Some(checkout_id) = worktree.checkout_id.as_deref() {
@@ -1107,10 +1181,10 @@ impl SessionsEngine {
         request.prompt = task.to_owned();
         request.harness = Some(provider);
         request.model = selected_model.map(str::to_owned);
-        request.reasoning = None;
+        request.reasoning = reasoning;
         request.model_options.clear();
         request.cwd = worktree.path.clone();
-        request.sandbox = SandboxLevel::WorkspaceWrite;
+        request.sandbox = active_permission;
         request.sandbox_options = None;
         request.auto_approve = false;
         request.resume = None;

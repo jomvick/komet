@@ -32,6 +32,7 @@ pub mod instance_lock;
 pub mod local_import;
 pub mod mcp;
 pub mod memory;
+pub mod orchestrator;
 pub mod profile;
 pub mod project_transfer;
 pub mod registry;
@@ -148,6 +149,8 @@ pub struct EngineCore {
     pub usage: Arc<UsageStore>,
     /// Device-local automation definitions and durable run records.
     pub automations: Arc<AutomationService>,
+    /// Durable planner/executor status and task-to-child mapping.
+    pub orchestrator: orchestrator::OrchestratorStore,
     /// Local, unsynced project-memory index (issue #78); `None` when the
     /// store failed to open.
     pub memory: Option<Arc<crate::memory::MemoryIndexer>>,
@@ -470,6 +473,8 @@ impl EngineCore {
         let workspace_files =
             WorkspaceFiles::new(repos.clone(), workspace.clone(), device_id.clone());
         let automations = Arc::new(AutomationService::open(data_dir)?);
+        let orchestrator =
+            orchestrator::OrchestratorStore::open(data_dir).map_err(EngineError::Other)?;
         sessions.set_automation_service(automations.clone());
         let completion_automations = automations.clone();
         let completion_workspace = workspace.clone();
@@ -533,6 +538,7 @@ impl EngineCore {
             harness_cli_checker,
             transfers: Arc::new(project_transfer::TransferStore::open(data_dir)?),
             automations,
+            orchestrator,
             local_import,
             workspace_scope: profile.scope(),
             auth: std::sync::Mutex::new(None),
@@ -668,6 +674,7 @@ impl EngineCore {
         .with_transfers(self.transfers.clone())
         .with_environments(self.envs.clone())
         .with_automations(self.automations.clone());
+        rpc = rpc.with_orchestrator(self.orchestrator.clone());
         if let Some(links) = self.links() {
             rpc = rpc.with_links(links);
         }

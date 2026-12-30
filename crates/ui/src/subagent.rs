@@ -20,7 +20,7 @@ use komet_doc::{
     MessagePart, MessageRole, MessageStatus, SessionMessageEntry, SubagentStatus,
     fold_event_into_parts,
 };
-use komet_proto::AgentEvent;
+use komet_proto::{AgentEvent, ToolCall};
 use komet_rpc::methods;
 
 use crate::markdown::parser::{BlockTree, IncrementalParser};
@@ -53,6 +53,46 @@ pub struct SubagentSpawn {
     /// measured on the host" — never rendered as a zero.
     pub duration_ms: Option<u64>,
     pub tool_count: Option<u64>,
+}
+
+/// What a spawn without a task description is called. Such spawns carry no task
+/// identity to group by, so they keep one row each.
+pub(crate) const SUBAGENT_FALLBACK_TITLE: &str = "Subagent";
+
+/// A spawn's display title: its task description, or a generic label when the
+/// harness gave no description.
+pub(crate) fn spawn_title(call: &ToolCall) -> SharedString {
+    SharedString::from(
+        call.subagent_title()
+            .unwrap_or(SUBAGENT_FALLBACK_TITLE)
+            .to_string(),
+    )
+}
+
+/// What the panel's header shows about the child. The live watch frame is
+/// the freshest measurement (a tab opened mid-run keeps a stale spawn
+/// snapshot), so it wins; the spawn snapshot is the fallback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SubagentMetrics {
+    pub status: Option<SubagentStatus>,
+    pub duration_ms: Option<u64>,
+    pub tool_count: Option<u64>,
+    pub last_tool: Option<SharedString>,
+}
+
+pub(crate) fn subagent_metrics(
+    spawn: &SubagentSpawn,
+    live: Option<&SubagentLive>,
+) -> SubagentMetrics {
+    let status = live.map(|l| l.status).or(spawn.status);
+    SubagentMetrics {
+        status,
+        duration_ms: live.map(|l| l.elapsed_ms).or(spawn.duration_ms),
+        tool_count: live.map(|l| l.tool_count).or(spawn.tool_count),
+        last_tool: live
+            .filter(|_| status == Some(SubagentStatus::Running))
+            .and_then(|l| l.last_tool.clone()),
+    }
 }
 
 /// One open subagent tab: which feed, on which chat and host.
@@ -518,44 +558,65 @@ impl SubagentPanel {
         transcript::rows_for_entry(entry, false, &mut parse)
     }
 
-    /// The header line: what ran, on what model, and where the numbers came
-    /// from. Nothing here is measured by the viewer — the doc's terminal write
-    /// or the host's live frames are the only sources.
+    /// The structured header: task, live lifecycle, model and measured
+    /// counters. Nothing is invented by the viewer — missing numbers stay
+    /// unmentioned.
     fn render_header(&self, theme: &Theme) -> AnyElement {
         let spawn = &self.open.spawn;
-        let status = subagent_status_label(spawn.status, self.live.as_ref(), spawn.duration_ms);
-        // Tinted by the same lifecycle the word reports (doc first, live frame
-        // only where the doc says nothing), so a header never reads "failed" in
-        // the done green.
-        let tint = match spawn.status.or(self.live.as_ref().map(|l| l.status)) {
+        let metrics = subagent_metrics(spawn, self.live.as_ref());
+        let tint = match metrics.status {
             Some(SubagentStatus::Running) => theme.busy,
             Some(SubagentStatus::Done) => theme.success,
             Some(SubagentStatus::Failed) => theme.danger,
             None => theme.text_muted,
         };
+        let status_word = match metrics.status {
+            Some(SubagentStatus::Running) => "Running",
+            Some(SubagentStatus::Done) => "Done",
+            Some(SubagentStatus::Failed) => "Failed",
+            None => "Status unavailable",
+        };
+        let mut meta: Vec<String> = Vec::new();
+        if let Some(ms) = metrics.duration_ms {
+            meta.push(transcript::format_elapsed(ms_to_secs(ms)));
+        }
+        if let Some(count) = metrics.tool_count {
+            meta.push(if count == 1 {
+                "1 tool".to_string()
+            } else {
+                format!("{count} tools")
+            });
+        }
+        if let Some(tool) = metrics.last_tool.as_ref() {
+            meta.push(format!("on {tool}"));
+        }
+        let meta = meta.join(" · ");
         div()
             .flex_none()
             .w_full()
-            .px(px(12.0))
-            .py(px(8.0))
+            .px(px(16.0))
+            .pt(px(14.0))
+            .pb(px(12.0))
             .border_b_1()
             .border_color(theme.border)
             .flex()
             .flex_col()
-            .gap(px(3.0))
+            .gap(px(6.0))
             .child(
                 div()
                     .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(8.0))
-                    .min_w_0()
+                    .child(div().flex_none().size(px(8.0)).rounded_full().bg(tint))
                     .child(
                         div()
                             .min_w_0()
+                            .flex_1()
                             .truncate()
-                            .text_size(px(13.0))
+                            .text_size(px(14.0))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(theme.text)
                             .child(spawn.title.clone()),
@@ -564,23 +625,34 @@ impl SubagentPanel {
                         row.child(
                             div()
                                 .flex_none()
-                                .text_size(px(11.0))
-                                .text_color(theme.text_faint)
+                                .rounded(px(5.0))
+                                .border_1()
+                                .border_color(crate::theme::hairline(0.09))
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .text_size(px(10.0))
+                                .text_color(theme.text_muted)
                                 .child(model),
                         )
                     })
-                    .when_some(status.map(SharedString::from), |row, status| {
-                        row.child(
-                            div()
-                                .ml_auto()
-                                .flex_none()
-                                .text_size(px(11.0))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(tint)
-                                .child(status),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(11.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(tint)
+                            .child(SharedString::from(status_word)),
+                    ),
             )
+            .when(!meta.is_empty(), |header| {
+                header.child(
+                    div()
+                        .w_full()
+                        .text_size(px(11.0))
+                        .text_color(theme.text_muted)
+                        .child(SharedString::from(meta)),
+                )
+            })
             .child(
                 div()
                     .text_size(px(10.5))
@@ -601,7 +673,7 @@ impl SubagentPanel {
             .unwrap_or_else(|| "no run journal for this chat on this device".into());
         div()
             .flex_none()
-            .m(px(12.0))
+            .w_full()
             .p(px(10.0))
             .rounded(px(8.0))
             .border_1()
@@ -654,7 +726,7 @@ impl SubagentPanel {
                 target_device_id: self.open.target_device_id.clone(),
                 spawn: SubagentSpawn {
                     parent_tool_use_id: part_id.clone(),
-                    title: SharedString::from(tool.chip_label.to_string()),
+                    title: spawn_title(&tool.call),
                     model: tool.call.subagent_model().map(SharedString::from),
                     status: tool.subagent_status,
                     duration_ms: tool.subagent_duration_ms,
@@ -670,24 +742,56 @@ impl SubagentPanel {
                     cx.emit(SubagentEvent::OpenNested(Box::new(nested.clone())));
                 }))
         });
-        let mut row = chip_header_row(tool, theme, open, badge)
+        let running = !tool.resolved;
+        let border = if running {
+            theme.busy.opacity(0.35)
+        } else if tool.is_error {
+            theme.danger.opacity(0.28)
+        } else {
+            crate::theme::hairline(0.08)
+        };
+        let header = chip_header_row(tool, theme, open, badge)
             .id(SharedString::from(key.clone()))
+            .px(px(10.0))
             .cursor_pointer()
             .on_click(cx.listener(move |this: &mut Self, _, _, cx| {
                 let entry = this.open_chips.entry(part_id.clone()).or_insert(false);
                 *entry = !*entry;
                 cx.notify();
             }));
+        let mut card = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(border)
+            .bg(if running {
+                theme.busy.opacity(0.04)
+            } else {
+                crate::theme::ink(0.03)
+            })
+            .child(header);
         if open {
+            let mut details = div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .px(px(10.0))
+                .pb(px(10.0));
             if let Some(invocation) = tool.invocation.as_ref() {
-                row = row.child(detail_section(
+                details = details.child(detail_section(
                     "Input",
                     detail_body(invocation, None, theme),
                     theme,
                 ));
             }
             if let Some(detail) = tool.detail.as_ref() {
-                row = row.child(detail_section(
+                details = details.child(detail_section(
                     if tool.is_error {
                         "Error output"
                     } else {
@@ -697,14 +801,9 @@ impl SubagentPanel {
                     theme,
                 ));
             }
+            card = card.child(details);
         }
-        div()
-            .w_full()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .child(row)
-            .into_any_element()
+        card.into_any_element()
     }
 
     fn render_row(
@@ -717,18 +816,28 @@ impl SubagentPanel {
         match &row.kind {
             RowKind::User { text, .. } => div()
                 .w_full()
+                .min_w_0()
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(crate::theme::hairline(0.08))
+                .bg(crate::theme::ink(0.04))
+                .px(px(12.0))
+                .py(px(10.0))
                 .flex()
                 .flex_col()
-                .items_end()
-                .py(px(4.0))
+                .gap(px(4.0))
                 .child(
                     div()
-                        .max_w(px(520.0))
-                        .rounded(px(10.0))
-                        .bg(crate::theme::ink(0.08))
-                        .px(px(10.0))
-                        .py(px(6.0))
-                        .text_size(px(12.0))
+                        .text_size(px(10.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text_faint)
+                        .child(SharedString::from("Message")),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_size(px(12.5))
                         .line_height(px(18.0))
                         .text_color(theme.text)
                         .child(text.clone()),
@@ -740,10 +849,16 @@ impl SubagentPanel {
                     return gpui::Empty.into_any_element();
                 };
                 let opts = RenderOptions::settled(row.id.clone());
-                render::render_block(&top.block, block_ix, block_ix, &opts, theme, window, None)
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .child(render::render_block(
+                        &top.block, block_ix, block_ix, &opts, theme, window, None,
+                    ))
+                    .into_any_element()
             }
             RowKind::ToolGroup { tools, .. } => {
-                let mut column = div().w_full().min_w_0().flex().flex_col().gap(px(0.0));
+                let mut column = div().w_full().min_w_0().flex().flex_col().gap(px(8.0));
                 for tool in tools.iter() {
                     column = column.child(self.render_chip(tool, theme, cx));
                 }
@@ -756,15 +871,19 @@ impl SubagentPanel {
                 status,
                 responses,
                 secret_question_ids,
-            } => question_row(
-                header.clone(),
-                question.clone(),
-                *source,
-                *status,
-                responses,
-                secret_question_ids,
-                theme,
-            ),
+            } => div()
+                .w_full()
+                .min_w_0()
+                .child(question_row(
+                    header.clone(),
+                    question.clone(),
+                    *source,
+                    *status,
+                    responses,
+                    secret_question_ids,
+                    theme,
+                ))
+                .into_any_element(),
             RowKind::PermissionRow {
                 summary,
                 resolved,
@@ -772,16 +891,24 @@ impl SubagentPanel {
                 decided_by,
                 decided_at,
                 tool_call_id,
-            } => permission_row(
-                summary.clone(),
-                *resolved,
-                decision.as_ref(),
-                decided_by.as_deref(),
-                *decided_at,
-                tool_call_id.as_deref(),
-                theme,
-            ),
-            RowKind::ErrorChip { message, .. } => error_chip(message.clone(), theme),
+            } => div()
+                .w_full()
+                .min_w_0()
+                .child(permission_row(
+                    summary.clone(),
+                    *resolved,
+                    decision.as_ref(),
+                    decided_by.as_deref(),
+                    *decided_at,
+                    tool_call_id.as_deref(),
+                    theme,
+                ))
+                .into_any_element(),
+            RowKind::ErrorChip { message, .. } => div()
+                .w_full()
+                .min_w_0()
+                .child(error_chip(message.clone(), theme))
+                .into_any_element(),
             RowKind::AgentSwitch { switch } => div()
                 .w_full()
                 .py(px(4.0))
@@ -841,8 +968,9 @@ impl Render for SubagentPanel {
             } else {
                 div()
                     .flex_none()
-                    .p(px(12.0))
-                    .text_size(px(11.5))
+                    .w_full()
+                    .py(px(8.0))
+                    .text_size(px(12.0))
                     .text_color(theme.text_faint)
                     .child(if self.settled {
                         "The child ran no visible steps this cycle."
@@ -852,7 +980,7 @@ impl Render for SubagentPanel {
                     .into_any_element()
             }
         } else {
-            let mut column = div().w_full().min_w_0().flex().flex_col().gap(px(4.0));
+            let mut column = div().w_full().min_w_0().flex().flex_col().gap(px(10.0));
             if self.unavailable.is_some() {
                 column = column.child(self.render_unavailable(&theme));
             }
@@ -860,19 +988,28 @@ impl Render for SubagentPanel {
             for row in rows {
                 column = column.child(self.render_row(&row, window, &theme, cx));
             }
+            let footer_tint = if self.settled {
+                theme.text_faint
+            } else {
+                theme.busy
+            };
             column
                 .child(
                     div()
-                        .h(px(24.0))
                         .w_full()
+                        .py(px(4.0))
                         .flex()
                         .items_center()
+                        .gap(px(6.0))
                         .text_size(px(11.0))
                         .text_color(theme.text_faint)
+                        .when(!self.settled, |row| {
+                            row.child(div().size(px(5.0)).rounded_full().bg(footer_tint))
+                        })
                         .child(if self.settled {
-                            SharedString::from("end of feed")
+                            SharedString::from("End of activity")
                         } else {
-                            SharedString::from("streaming…")
+                            SharedString::from("Live activity · streaming…")
                         }),
                 )
                 .into_any_element()
@@ -890,7 +1027,8 @@ impl Render for SubagentPanel {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .px(px(10.0))
+                    .px(px(16.0))
+                    .py(px(12.0))
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .child(body),
@@ -1023,6 +1161,37 @@ mod tests {
         let live = SubagentLive::from_frame(&no_tool, "tool-1").expect("counters");
         assert_eq!(live.last_tool, None);
         assert_eq!(live.tool_count, 0);
+    }
+
+    #[test]
+    fn panel_metrics_prefer_the_latest_live_frame() {
+        let spawn = SubagentSpawn {
+            parent_tool_use_id: "s".into(),
+            title: "scan".into(),
+            model: None,
+            status: Some(SubagentStatus::Running),
+            duration_ms: None,
+            tool_count: Some(2),
+        };
+        let done = live(SubagentStatus::Done, 5, 12_400, Some("Read"));
+        let m = subagent_metrics(&spawn, Some(&done));
+        assert_eq!(m.status, Some(SubagentStatus::Done));
+        assert_eq!(m.duration_ms, Some(12_400));
+        assert_eq!(m.tool_count, Some(5));
+        assert_eq!(m.last_tool, None, "a finished child has no current tool");
+
+        let running = live(SubagentStatus::Running, 3, 800, Some("Run"));
+        let m = subagent_metrics(&spawn, Some(&running));
+        assert_eq!(m.status, Some(SubagentStatus::Running));
+        assert_eq!(m.duration_ms, Some(800));
+        assert_eq!(m.tool_count, Some(3));
+        assert_eq!(m.last_tool.as_deref(), Some("Run"));
+
+        let m = subagent_metrics(&spawn, None);
+        assert_eq!(m.status, Some(SubagentStatus::Running));
+        assert_eq!(m.duration_ms, None);
+        assert_eq!(m.tool_count, Some(2));
+        assert_eq!(m.last_tool, None);
     }
 
     /// A steer is the parent's own prompt inside the child's feed: it splits the

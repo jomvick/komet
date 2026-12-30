@@ -10,6 +10,7 @@ pub mod entities;
 pub mod environment;
 pub mod mcp;
 pub mod motion;
+pub mod orchestrator;
 pub mod view;
 pub mod workspace;
 
@@ -20,6 +21,7 @@ pub use environment::{
     encode_pair_link,
 };
 pub use mcp::{McpServerConfig, McpTransport, PublicMcpServerConfig, ResolvedMcpServer};
+pub use orchestrator::*;
 pub use workspace::*;
 
 /// Parse "0.2.12" (tolerating a `-suffix`/`+build` tail on the last part)

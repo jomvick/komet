@@ -120,6 +120,7 @@ pub(super) struct GitHubHeader {
     git_actions_open: bool,
     pr_expanded: bool,
     commits_expanded: bool,
+    subagents_collapsed: bool,
     open_project_error: Option<SharedString>,
     source_control_open: bool,
     working_tree_key: Option<GitHubKey>,
@@ -1045,6 +1046,13 @@ impl Shell {
             );
         }
 
+        if self.state.read(cx).selected_chat.is_some() {
+            let rows = self.transcript.read(cx).subagent_rows_all(cx);
+            body = body
+                .child(divider())
+                .child(self.render_overview_subagents(&rows, theme, cx));
+        }
+
         if let Some(key) = target.clone() {
             if let Some(status) = self.github.status.clone() {
                 body = body
@@ -1115,6 +1123,112 @@ impl Shell {
             .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_github_menu(cx)))
             .child(body)
             .into_any_element()
+    }
+
+    fn render_overview_subagents(
+        &mut self,
+        rows: &[crate::transcript::SubagentRowData],
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use komet_doc::SubagentStatus;
+
+        let open = !self.github.subagents_collapsed;
+        let mut section = div()
+            .id("overview-subagents")
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(
+                popover::menu_row(theme, false, "overview-subagents-toggle", cx.entity_id())
+                    .id("overview-subagents-toggle")
+                    .mx(px(4.0))
+                    .mb(px(2.0))
+                    .aria_expanded(open)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.github.subagents_collapsed = !this.github.subagents_collapsed;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(10.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.text_muted.opacity(0.6))
+                            .child(SharedString::from(popover::tracked_upper(&format!(
+                                "Subagents · {}",
+                                rows.len()
+                            )))),
+                    )
+                    .child(chevron(open, theme)),
+            );
+        if self.github.subagents_collapsed {
+            return section.into_any_element();
+        }
+        if rows.is_empty() {
+            return section
+                .child(empty_note("No subagents in this session", theme))
+                .into_any_element();
+        }
+        for row in rows {
+            let status = row
+                .spawn
+                .status
+                .or(row.live.as_ref().map(|live| live.status));
+            let tint = match status {
+                Some(SubagentStatus::Running) => theme.busy,
+                Some(SubagentStatus::Done) => theme.success,
+                Some(SubagentStatus::Failed) => theme.danger,
+                None => theme.text_muted,
+            };
+            let label = crate::subagent::subagent_status_label(
+                row.spawn.status,
+                row.live.as_ref(),
+                row.spawn.duration_ms,
+            )
+            .unwrap_or_default();
+            let key = SharedString::from(format!(
+                "overview-subagent-{}",
+                row.spawn.parent_tool_use_id
+            ));
+            let click_row = row.clone();
+            section = section.child(
+                popover::menu_row(theme, false, key.clone(), cx.entity_id())
+                    .id(key)
+                    .mx(px(4.0))
+                    .mb(px(2.0))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.close_github_menu(cx);
+                        this.open_subagent_tab(&click_row, cx);
+                    }))
+                    .child(div().flex_none().size(px(6.0)).rounded_full().bg(tint))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text)
+                                    .child(row.spawn.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .text_color(tint)
+                                    .child(SharedString::from(label)),
+                            ),
+                    ),
+            );
+        }
+        section.into_any_element()
     }
 
     fn render_project_picker(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -2715,6 +2829,11 @@ mod tests {
             review_comments: Vec::new(),
             review_decision: review_decision.map(str::to_string),
         }
+    }
+
+    #[test]
+    fn subagents_section_starts_expanded() {
+        assert!(!super::GitHubHeader::default().subagents_collapsed);
     }
 
     #[test]

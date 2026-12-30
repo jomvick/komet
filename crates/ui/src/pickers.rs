@@ -20,7 +20,10 @@ use gpui::{
 };
 
 use komet_engine::registry::HarnessDescriptor;
-use komet_proto::{ChatConfig, HarnessId, Model, ReasoningLevel, RepoRef, SandboxLevel, Space};
+use komet_proto::{
+    ChatConfig, HarnessId, Model, OrchestratorRoleConfig, ReasoningLevel, RepoRef, SandboxLevel,
+    Space,
+};
 use komet_rpc::methods;
 
 /// Display cap for the ref list (paged UIs show 100 per page with a status
@@ -324,6 +327,9 @@ enum ModelRail {
     Favorites,
     #[default]
     Harness,
+    /// Planner/Executor role configuration, entered from the rail's
+    /// orchestrator icon.
+    Orchestrator,
 }
 
 /// One row of the model list: the model plus the harness it belongs to —
@@ -386,6 +392,8 @@ pub struct Pickers {
     /// The harness/model picker's rail selection (favorites vs the effective
     /// harness's list). Re-primed on every open.
     model_rail: ModelRail,
+    /// Role whose model is being chosen from the Orchestrator rail tab.
+    orchestrator_target: Option<crate::settings::orchestrator::RoleSlot>,
     /// Harness whose models the picker is browsing (a rail click); the
     /// committed harness changes only when a model row is picked.
     viewed_harness: Option<HarnessId>,
@@ -572,6 +580,7 @@ impl Pickers {
             draft_owner,
             open,
             model_rail: ModelRail::default(),
+            orchestrator_target: None,
             viewed_harness: None,
             harnesses: Loadable::Idle,
             models: HashMap::new(),
@@ -899,6 +908,7 @@ impl Pickers {
         // harness list itself.
         if kind == PickerKind::HarnessModel {
             self.model_rail = ModelRail::Harness;
+            self.orchestrator_target = None;
             self.viewed_harness = None;
             self.hovered_model = None;
             self.traits_preview_hovered = false;
@@ -1045,6 +1055,12 @@ impl Pickers {
         {
             targets.push(effective);
         }
+        let prefs = &self.state.read(cx).orchestrator_prefs.config;
+        for role in [&prefs.planner, &prefs.executor] {
+            if !targets.contains(&role.harness) {
+                targets.push(role.harness);
+            }
+        }
         for harness in targets {
             // Cache-first only: a startup live refresh would duplicate the
             // engine's own background boot probe and compete with window
@@ -1113,7 +1129,7 @@ impl Pickers {
                 // keyboard highlight onto the selected row (it sat at 0 while
                 // loading).
                 if pickers.open_kind() == Some(PickerKind::HarnessModel)
-                    && pickers.effective_harness(cx) == Some(harness)
+                    && pickers.viewed_harness(cx) == Some(harness)
                 {
                     pickers.active = pickers.selected_model_index(cx);
                 }
@@ -1389,7 +1405,9 @@ impl Pickers {
     }
 
     fn view_harness(&mut self, harness: HarnessId, cx: &mut Context<Self>) {
-        self.model_rail = ModelRail::Harness;
+        if self.model_rail != ModelRail::Orchestrator || self.orchestrator_target.is_none() {
+            self.model_rail = ModelRail::Harness;
+        }
         self.viewed_harness = Some(harness);
         self.hovered_model = None;
         self.traits_preview_hovered = false;
@@ -1404,6 +1422,90 @@ impl Pickers {
     /// committed a different one.
     fn viewed_harness(&self, cx: &App) -> Option<HarnessId> {
         self.viewed_harness.or_else(|| self.effective_harness(cx))
+    }
+
+    fn orchestrator_role(
+        &self,
+        slot: &crate::settings::orchestrator::RoleSlot,
+        cx: &App,
+    ) -> OrchestratorRoleConfig {
+        let config = &self.state.read(cx).orchestrator_prefs.config;
+        match slot {
+            crate::settings::orchestrator::RoleSlot::Planner => config.planner.clone(),
+            crate::settings::orchestrator::RoleSlot::Executor => config.executor.clone(),
+        }
+    }
+
+    /// Enter the role's model-choice mode: the search row grows the role
+    /// badge and the list shows that role's harness models.
+    fn enter_orchestrator_role(
+        &mut self,
+        slot: crate::settings::orchestrator::RoleSlot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let role = self.orchestrator_role(&slot, cx);
+        self.orchestrator_target = Some(slot);
+        self.model_rail = ModelRail::Orchestrator;
+        self.viewed_harness = Some(role.harness);
+        self.hovered_model = None;
+        self.traits_preview_hovered = false;
+        self.search_reset_muted = !self.search.read(cx).text().is_empty();
+        self.search.update(cx, |input, cx| {
+            input.set_placeholder("Search models…", cx);
+            if !input.text().is_empty() {
+                input.set_text("", cx);
+            }
+        });
+        self.ensure_models(role.harness, ModelsLoad::Fill, cx);
+        self.active = self.selected_model_index(cx);
+        self.model_scroll.set_offset(gpui::Point::default());
+        self.model_scroll.scroll_to_item(self.active);
+        let handle = self.search.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    fn back_to_orchestrator_pane(&mut self, cx: &mut Context<Self>) {
+        self.orchestrator_target = None;
+        self.viewed_harness = None;
+        self.hovered_model = None;
+        self.traits_preview_hovered = false;
+        self.search_reset_muted = !self.search.read(cx).text().is_empty();
+        self.search.update(cx, |input, cx| {
+            if !input.text().is_empty() {
+                input.set_text("", cx);
+            }
+        });
+        self.active = 0;
+        cx.notify();
+    }
+
+    fn commit_orchestrator_role(
+        &mut self,
+        slot: crate::settings::orchestrator::RoleSlot,
+        harness: HarnessId,
+        model: &Model,
+        cx: &mut Context<Self>,
+    ) {
+        let role = OrchestratorRoleConfig {
+            harness,
+            model: model.id.clone(),
+            account_id: None,
+            reasoning: default_reasoning(&model.reasoning_levels),
+        };
+        self.state.update(cx, |state, cx| {
+            match slot {
+                crate::settings::orchestrator::RoleSlot::Planner => {
+                    state.orchestrator_prefs.config.planner = role;
+                }
+                crate::settings::orchestrator::RoleSlot::Executor => {
+                    state.orchestrator_prefs.config.executor = role;
+                }
+            }
+            cx.notify();
+        });
+        self.back_to_orchestrator_pane(cx);
     }
 
     fn pick_model(&mut self, model_id: String, cx: &mut Context<Self>) {
@@ -1667,6 +1769,9 @@ impl Pickers {
     /// — favorites across harnesses, or the effective harness's list with its
     /// starred rows floated to the top.
     fn visible_model_rows(&self, cx: &App) -> Vec<ModelRowData> {
+        if self.model_rail == ModelRail::Orchestrator && self.orchestrator_target.is_none() {
+            return Vec::new();
+        }
         let effective = self.viewed_harness(cx);
         let mut descriptors = self.rail_descriptors(cx);
         let row = |descriptor: &HarnessDescriptor, model: &Model| ModelRowData {
@@ -1724,7 +1829,7 @@ impl Pickers {
                 }
                 rows
             }
-            ModelRail::Harness => {
+            ModelRail::Harness | ModelRail::Orchestrator => {
                 let Some(descriptor) = descriptors.iter().find(|d| Some(d.id) == effective) else {
                     return Vec::new();
                 };
@@ -1764,12 +1869,19 @@ impl Pickers {
     /// model's index in the VISIBLE rows (the favorites/search views may not
     /// contain it — then 0), 0 while the list is loading.
     fn selected_model_index(&self, cx: &App) -> usize {
-        let selected = self.selected_model(cx).map(|m| m.id.clone());
-        let effective = self.effective_harness(cx);
+        let (selected, harness) = if let Some(slot) = &self.orchestrator_target {
+            let role = self.orchestrator_role(slot, cx);
+            (Some(role.model), Some(role.harness))
+        } else {
+            (
+                self.selected_model(cx).map(|m| m.id.clone()),
+                self.effective_harness(cx),
+            )
+        };
         self.visible_model_rows(cx)
             .iter()
             .position(|row| {
-                Some(row.harness) == effective && selected.as_deref() == Some(row.model.id.as_str())
+                Some(row.harness) == harness && selected.as_deref() == Some(row.model.id.as_str())
             })
             .unwrap_or(0)
     }
@@ -1791,6 +1903,10 @@ impl Pickers {
         let Some(row) = self.visible_model_rows(cx).into_iter().nth(ix) else {
             return;
         };
+        if let Some(slot) = self.orchestrator_target.clone() {
+            self.commit_orchestrator_role(slot, row.harness, &row.model, cx);
+            return;
+        }
         if self.effective_harness(cx) != Some(row.harness) {
             self.pick_harness(row.harness, cx);
         }
@@ -2598,8 +2714,12 @@ impl Pickers {
         let search_focused = self.search.read(cx).focus_handle(cx).is_focused(window);
         match key {
             MenuKey::Escape => {
-                self.animate_close(cx);
-                cx.notify();
+                if self.orchestrator_target.is_some() {
+                    self.back_to_orchestrator_pane(cx);
+                } else {
+                    self.animate_close(cx);
+                    cx.notify();
+                }
             }
             MenuKey::Up | MenuKey::Down => {
                 let delta = if key == MenuKey::Up { -1 } else { 1 };
@@ -3709,6 +3829,8 @@ impl Pickers {
 
         let effective = self.effective_harness(cx);
         let viewed = self.viewed_harness(cx);
+        let orchestrator_view = self.model_rail == ModelRail::Orchestrator;
+        let orchestrator_pane = orchestrator_view && self.orchestrator_target.is_none();
         let model_scroll = self.model_scroll.clone();
         let query = self.search.read(cx).text().trim().to_string();
         let searching = !query.is_empty();
@@ -3716,7 +3838,15 @@ impl Pickers {
         let descriptors = self.rail_descriptors(cx);
         let rows = self.visible_model_rows(cx);
         let active = self.active;
-        let selected_id = self.selected_model(cx).map(|m| m.id.clone());
+        let (selected_harness, selected_id) = if let Some(slot) = &self.orchestrator_target {
+            let role = self.orchestrator_role(slot, cx);
+            (
+                Some(role.harness),
+                (!role.model.is_empty()).then_some(role.model),
+            )
+        } else {
+            (effective, self.selected_model(cx).map(|m| m.id.clone()))
+        };
         let hovered_row = self.hovered_model.as_ref().and_then(|(harness, model_id)| {
             rows.iter().enumerate().find_map(|(ix, row)| {
                 (row.harness == *harness && row.model.id == *model_id).then(|| (ix, row.clone()))
@@ -3780,6 +3910,51 @@ impl Pickers {
                         el.child(rail_indicator(picker_purple(&theme)))
                     }),
             );
+            column = column.child(
+                div()
+                    .id("model-rail-orchestrator")
+                    .relative()
+                    .w(px(36.0))
+                    .h(px(36.0))
+                    .rounded(px(8.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .when(!orchestrator_view, |el| {
+                        el.hover(|s| s.bg(crate::theme::ink(0.06)))
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.model_rail = ModelRail::Orchestrator;
+                        this.orchestrator_target = None;
+                        this.viewed_harness = None;
+                        this.hovered_model = None;
+                        this.traits_preview_hovered = false;
+                        this.search_reset_muted = !this.search.read(cx).text().is_empty();
+                        this.search.update(cx, |input, cx| {
+                            if !input.text().is_empty() {
+                                input.set_text("", cx);
+                            }
+                        });
+                        let prefs = this.state.read(cx).orchestrator_prefs.config.clone();
+                        this.ensure_models(prefs.planner.harness, ModelsLoad::Fill, cx);
+                        this.ensure_models(prefs.executor.harness, ModelsLoad::Fill, cx);
+                        this.active = 0;
+                        cx.notify();
+                    }))
+                    .child(
+                        crate::icons::icon(crate::icons::ORCHESTRATOR)
+                            .size(px(17.0))
+                            .text_color(if orchestrator_view {
+                                theme.text
+                            } else {
+                                theme.text_muted.opacity(0.75)
+                            }),
+                    )
+                    .when(orchestrator_view, |el| {
+                        el.child(rail_indicator(picker_purple(&theme)))
+                    }),
+            );
             // Full-bleed divider, aligned with the search row's bottom
             // hairline (see the height math there) — one line across.
             column = column.child(
@@ -3791,7 +3966,9 @@ impl Pickers {
             );
             for (ix, descriptor) in descriptors.iter().enumerate() {
                 let harness = descriptor.id;
-                let is_viewed = !favorites_view && viewed == Some(harness);
+                let is_viewed = !favorites_view
+                    && viewed == Some(harness)
+                    && (!orchestrator_view || self.orchestrator_target.is_some());
                 let (icon_path, tint) = harness_brand_icon(harness);
                 column = column.child(
                     div()
@@ -3829,38 +4006,250 @@ impl Pickers {
         //    star tab band exactly: 4px pad + 36px tab + 4px gap + 1px
         //    divider margin = the hairline at y 45–46, same as this row's
         //    inside-drawn bottom border at h 46.
-        let search_row = div()
-            .flex_none()
-            .h(px(46.0))
-            .px(px(10.0))
-            .border_b_1()
-            .border_color(crate::theme::hairline(0.08))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .child(
-                crate::icons::icon(crate::icons::MAGNIFER)
-                    .size(px(14.0))
-                    .flex_none()
-                    .text_color(theme.text_muted.opacity(0.7)),
-            )
-            .child(
+        let search_row = if orchestrator_pane {
+            div()
+                .flex_none()
+                .h(px(46.0))
+                .px(px(10.0))
+                .border_b_1()
+                .border_color(crate::theme::hairline(0.08))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    crate::icons::icon(crate::icons::ORCHESTRATOR)
+                        .size(px(15.0))
+                        .flex_none()
+                        .text_color(theme.text_muted.opacity(0.8)),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text)
+                        .child("Orchestrator"),
+                )
+                .child(
+                    div()
+                        .ml_auto()
+                        .text_size(px(11.0))
+                        .text_color(theme.text_muted.opacity(0.7))
+                        .child("Planner & Executor"),
+                )
+        } else {
+            let mut row = div()
+                .flex_none()
+                .h(px(46.0))
+                .px(px(10.0))
+                .border_b_1()
+                .border_color(crate::theme::hairline(0.08))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    crate::icons::icon(crate::icons::MAGNIFER)
+                        .size(px(14.0))
+                        .flex_none()
+                        .text_color(theme.text_muted.opacity(0.7)),
+                );
+            if let Some(slot) = &self.orchestrator_target {
+                row = row.child(
+                    div()
+                        .flex_none()
+                        .h(px(22.0))
+                        .px(px(7.0))
+                        .rounded(px(6.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .bg(picker_purple(&theme).opacity(0.16))
+                        .text_size(px(11.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text)
+                        .child(
+                            crate::icons::icon(slot.icon())
+                                .size(px(12.0))
+                                .text_color(picker_purple(&theme)),
+                        )
+                        .child(SharedString::from(slot.label())),
+                );
+            }
+            row.child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .text_size(px(13.0))
                     .child(self.search.clone()),
-            );
+            )
+        };
 
         // ── model rows, flat — the scroll container's direct children so
         //    keyboard `scroll_to_item(active)` maps 1:1.
         let effective_models = viewed.and_then(|h| self.models.get(&h));
-        let list_children: Vec<AnyElement> = if !rows.is_empty() {
+        let list_children: Vec<AnyElement> = if orchestrator_pane {
+            let mut children: Vec<AnyElement> = vec![
+                div()
+                    .px(px(6.0))
+                    .pt(px(4.0))
+                    .pb(px(2.0))
+                    .text_size(px(11.0))
+                    .text_color(theme.text_muted.opacity(0.75))
+                    .child("Pick a role, then choose its model")
+                    .into_any_element(),
+            ];
+            // Orchestration is switched on from here (the picker is the only
+            // surface for it): a run only starts once both roles have a model.
+            let orchestration_on = self.state.read(cx).orchestrator_prefs.config.enabled;
+            children.push(
+                div()
+                    .id("orchestrator-enabled")
+                    .mx(px(6.0))
+                    .mb(px(6.0))
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .rounded(px(10.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(crate::theme::ink(0.06)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.update(cx, |state, cx| {
+                            let config = &mut state.orchestrator_prefs.config;
+                            config.enabled = !config.enabled;
+                            cx.notify();
+                        });
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.text)
+                                    .child("Enable orchestration"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted.opacity(0.8))
+                                    .child(if orchestration_on {
+                                        "New messages run planner then executor"
+                                    } else {
+                                        "Off: messages run normally"
+                                    }),
+                            ),
+                    )
+                    .child(crate::settings::widgets::toggle_switch(
+                        &theme,
+                        orchestration_on,
+                    ))
+                    .into_any_element(),
+            );
+            for (ix, slot) in [
+                crate::settings::orchestrator::RoleSlot::Planner,
+                crate::settings::orchestrator::RoleSlot::Executor,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let role = self.orchestrator_role(&slot, cx);
+                let provider = descriptors
+                    .iter()
+                    .find(|d| d.id == role.harness)
+                    .map(|d| d.name.clone())
+                    .unwrap_or_else(|| "Unavailable provider".to_string());
+                let model = if role.model.is_empty() {
+                    "Choose model".to_string()
+                } else {
+                    self.models
+                        .get(&role.harness)
+                        .and_then(|l| l.ready())
+                        .and_then(|ms| ms.iter().find(|m| m.id == role.model))
+                        .map(|m| m.label.clone())
+                        .unwrap_or_else(|| role.model.clone())
+                };
+                let meta = format!("{provider} · {model}");
+                let slot_click = slot.clone();
+                children.push(
+                    div()
+                        .id(("orchestrator-role", ix))
+                        .mx(px(6.0))
+                        .mb(px(6.0))
+                        .px(px(12.0))
+                        .py(px(12.0))
+                        .rounded(px(10.0))
+                        .border_1()
+                        .border_color(crate::theme::hairline(0.10))
+                        .bg(crate::theme::ink(0.03))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(crate::theme::ink(0.06)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.enter_orchestrator_role(slot_click.clone(), window, cx);
+                        }))
+                        .child(
+                            div()
+                                .size(px(30.0))
+                                .flex_none()
+                                .rounded(px(8.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(picker_purple(&theme).opacity(0.14))
+                                .child(
+                                    crate::icons::icon(slot.icon())
+                                        .size(px(15.0))
+                                        .text_color(picker_purple(&theme)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.text)
+                                        .child(slot.label()),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_muted.opacity(0.8))
+                                        .child(meta),
+                                ),
+                        )
+                        .child(
+                            crate::icons::icon(crate::icons::ALT_ARROW_RIGHT)
+                                .size(px(13.0))
+                                .flex_none()
+                                .text_color(theme.text_muted.opacity(0.6)),
+                        )
+                        .into_any_element(),
+                );
+            }
+            children
+        } else if !rows.is_empty() {
             rows.iter()
                 .enumerate()
                 .map(|(ix, row)| {
-                    let is_selected = Some(row.harness) == effective
+                    let is_selected = Some(row.harness) == selected_harness
                         && selected_id.as_deref() == Some(row.model.id.as_str());
                     let is_active = ix == active;
                     let is_fav = self.defaults.is_favorite(row.harness, &row.model.id);

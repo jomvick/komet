@@ -709,7 +709,7 @@ pub struct SubagentRowData {
 }
 
 impl SubagentRowData {
-    fn is_running(&self) -> bool {
+    pub(crate) fn is_running(&self) -> bool {
         matches!(
             self.spawn
                 .status
@@ -719,9 +719,8 @@ impl SubagentRowData {
     }
 }
 
-/// Spawn chips in doc order, deduped by part id (the last write wins), newest
-/// first and running before settled, capped at five (a popup, not a log).
-pub fn subagent_row_data(
+/// Spawn chips in doc order, deduped by part id (the last write wins).
+fn subagent_row_data_in_doc_order(
     rows: &[Row],
     live: &HashMap<SharedString, SubagentLive>,
 ) -> Vec<SubagentRowData> {
@@ -736,7 +735,7 @@ pub fn subagent_row_data(
             };
             let spawn = subagent::SubagentSpawn {
                 parent_tool_use_id: tool.part_id.clone(),
-                title: SharedString::from(tool.chip_label.to_string()),
+                title: subagent::spawn_title(&tool.call),
                 model: tool.call.subagent_model().map(SharedString::from),
                 status: Some(status),
                 duration_ms: tool.subagent_duration_ms,
@@ -756,10 +755,55 @@ pub fn subagent_row_data(
             }
         }
     }
+    group_subagent_rows(out)
+}
+
+/// Collapse spawns that share a task title into one row, so a task delegated
+/// repeatedly (`proto_contracts` three times over) does not pile up identical
+/// sidebar/Overview rows. The row keeps the place of the first spawn with that
+/// name and is represented by the newest one — or by the last one still
+/// running, since a settled rerun must not hide active work.
+fn group_subagent_rows(spawns: Vec<SubagentRowData>) -> Vec<SubagentRowData> {
+    let mut out: Vec<SubagentRowData> = Vec::new();
+    for spawn in spawns {
+        let titled = spawn.spawn.title.as_ref() != subagent::SUBAGENT_FALLBACK_TITLE;
+        let title = spawn.spawn.title.trim();
+        let group = titled.then(|| {
+            out.iter_mut()
+                .position(|row| row.spawn.title.trim().eq_ignore_ascii_case(title))
+        });
+        match group.flatten().and_then(|index| out.get_mut(index)) {
+            Some(slot) => {
+                if spawn.is_running() || !slot.is_running() {
+                    *slot = spawn;
+                }
+            }
+            None => out.push(spawn),
+        }
+    }
+    out
+}
+
+/// Spawn chips for the composer popup: newest first, running before settled,
+/// capped at five (a popup, not a log).
+pub fn subagent_row_data(
+    rows: &[Row],
+    live: &HashMap<SharedString, SubagentLive>,
+) -> Vec<SubagentRowData> {
+    let mut out = subagent_row_data_in_doc_order(rows, live);
     out.reverse();
     out.sort_by_key(|row| !row.is_running());
     out.truncate(5);
     out
+}
+
+/// Every spawn chip in doc order — the persistent sidebar tree and Overview
+/// list, where hiding spawns or reordering them as they settle would surprise.
+pub fn subagent_row_data_all(
+    rows: &[Row],
+    live: &HashMap<SharedString, SubagentLive>,
+) -> Vec<SubagentRowData> {
+    subagent_row_data_in_doc_order(rows, live)
 }
 
 /// The agent's shell commands, in transcript order, from the doc's tool rows
@@ -4329,8 +4373,21 @@ impl Transcript {
     /// Spawn chips for the composer's subagents popup, tagged with the chat's
     /// own device so a row opens the right feed.
     pub fn subagent_rows(&self, cx: &App) -> Vec<SubagentRowData> {
+        self.subagent_rows_with(cx, subagent_row_data)
+    }
+
+    /// Every subagent row, uncapped and in doc order (Overview + sidebar tree).
+    pub fn subagent_rows_all(&self, cx: &App) -> Vec<SubagentRowData> {
+        self.subagent_rows_with(cx, subagent_row_data_all)
+    }
+
+    fn subagent_rows_with(
+        &self,
+        cx: &App,
+        collect: fn(&[Row], &HashMap<SharedString, SubagentLive>) -> Vec<SubagentRowData>,
+    ) -> Vec<SubagentRowData> {
         let target = self.remote_host(cx).map(SharedString::from);
-        subagent_row_data(&self.rows, &self.subagent_live)
+        collect(&self.rows, &self.subagent_live)
             .into_iter()
             .map(|mut row| {
                 row.target_device_id = target.clone();
@@ -6260,7 +6317,7 @@ impl Transcript {
                         let target = self.remote_host(cx).map(SharedString::from);
                         let spawn = subagent::SubagentSpawn {
                             parent_tool_use_id: tool.part_id.clone(),
-                            title: SharedString::from(tool.chip_label.to_string()),
+                            title: subagent::spawn_title(&tool.call),
                             model: tool.call.subagent_model().map(SharedString::from),
                             status: tool.subagent_status,
                             duration_ms: tool.subagent_duration_ms,
@@ -8302,7 +8359,7 @@ mod tests {
 
     fn spawn_tool_item(id: &str, status: komet_doc::SubagentStatus) -> ToolItem {
         let call = ToolCall::Unknown {
-            name: "Agent: scan".into(),
+            name: format!("Agent: {id}").into(),
             input: None,
         };
         let (chip_label, chip_detail) = tool_chip_content(&call);
@@ -8467,6 +8524,7 @@ mod tests {
         let out = subagent_row_data(&rows, &HashMap::new());
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].spawn.parent_tool_use_id.as_ref(), "spawn-a");
+        assert_eq!(out[0].spawn.title.as_ref(), "scan");
         assert_eq!(out[0].spawn.duration_ms, Some(1500));
         assert_eq!(out[0].spawn.tool_count, Some(2));
         assert!(out[0].live.is_none());
@@ -8483,6 +8541,46 @@ mod tests {
         );
         let out = subagent_row_data(&rows, &live);
         assert_eq!(out[0].live.as_ref().map(|l| l.tool_count), Some(4));
+    }
+
+    #[test]
+    fn subagent_row_data_falls_back_when_spawn_has_no_task() {
+        let part = |id: &str, name: &str| MessagePart::Tool {
+            id: id.into(),
+            call: ToolCall::Unknown {
+                name: name.into(),
+                input: None,
+            },
+            is_error: false,
+            resolved: true,
+            output: None,
+            diff: None,
+            output_ref: None,
+            output_bytes: None,
+            diff_ref: None,
+            diff_stats: None,
+            subagent_ref: None,
+            subagent_status: Some(komet_doc::SubagentStatus::Done),
+            subagent_tail: None,
+            subagent_duration_ms: None,
+            subagent_tool_count: None,
+        };
+        let rows = rows_for_entry(
+            &assistant(
+                "m-fallback",
+                MessageStatus::Complete,
+                vec![part("bare", "Agent"), part("blank", "Agent:   ")],
+            ),
+            false,
+            &mut parse,
+        );
+        let out = subagent_row_data_all(&rows, &HashMap::new());
+        assert_eq!(
+            out.iter()
+                .map(|row| row.spawn.title.as_ref())
+                .collect::<Vec<_>>(),
+            vec!["Subagent", "Subagent"]
+        );
     }
 
     #[test]
@@ -8517,6 +8615,106 @@ mod tests {
         assert_eq!(
             ids,
             vec!["spawn-6", "spawn-5", "spawn-4", "spawn-3", "spawn-2"]
+        );
+    }
+
+    #[test]
+    fn subagent_row_data_all_keeps_every_spawn_in_doc_order() {
+        let tools = (0..7)
+            .map(|ix| {
+                let status = if ix >= 5 {
+                    komet_doc::SubagentStatus::Running
+                } else {
+                    komet_doc::SubagentStatus::Done
+                };
+                spawn_tool_item(&format!("spawn-{ix}"), status)
+            })
+            .collect();
+        let row = Row {
+            id: "r".into(),
+            version: 0,
+            turn_start: false,
+            kind: RowKind::ToolGroup {
+                tools: Arc::new(tools),
+                summary: SharedString::from(""),
+                auto_open: false,
+            },
+            entry_id: "e".into(),
+            timestamp: None,
+        };
+        let out = subagent_row_data_all(&[row], &HashMap::new());
+        let ids: Vec<&str> = out
+            .iter()
+            .map(|row| row.spawn.parent_tool_use_id.as_ref())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "spawn-0", "spawn-1", "spawn-2", "spawn-3", "spawn-4", "spawn-5", "spawn-6"
+            ]
+        );
+    }
+
+    #[test]
+    fn subagent_row_data_groups_spawns_sharing_a_task_title() {
+        let spawn = |id: &str, name: &str, status: komet_doc::SubagentStatus| MessagePart::Tool {
+            id: id.into(),
+            call: ToolCall::Unknown {
+                name: name.into(),
+                input: None,
+            },
+            is_error: false,
+            resolved: true,
+            output: None,
+            diff: None,
+            output_ref: None,
+            output_bytes: None,
+            diff_ref: None,
+            diff_stats: None,
+            subagent_ref: None,
+            subagent_status: Some(status),
+            subagent_tail: None,
+            subagent_duration_ms: None,
+            subagent_tool_count: None,
+        };
+        let rows = rows_for_entry(
+            &assistant(
+                "m-groups",
+                MessageStatus::Complete,
+                vec![
+                    spawn(
+                        "a",
+                        "Agent: proto_contracts",
+                        komet_doc::SubagentStatus::Done,
+                    ),
+                    spawn("b", "Agent: engine_scan", komet_doc::SubagentStatus::Done),
+                    spawn(
+                        "c",
+                        "Agent: proto_contracts",
+                        komet_doc::SubagentStatus::Running,
+                    ),
+                    spawn(
+                        "d",
+                        "Agent: Proto_Contracts",
+                        komet_doc::SubagentStatus::Failed,
+                    ),
+                ],
+            ),
+            false,
+            &mut parse,
+        );
+        let out = subagent_row_data_all(&rows, &HashMap::new());
+        let ids: Vec<&str> = out
+            .iter()
+            .map(|row| row.spawn.parent_tool_use_id.as_ref())
+            .collect();
+        // First-appearance order, one row per task name, and the still-running
+        // spawn stays the group's representative over a settled rerun.
+        assert_eq!(ids, vec!["c", "b"]);
+        assert_eq!(out[0].spawn.title.as_ref(), "proto_contracts");
+        assert_eq!(
+            out[0].spawn.status,
+            Some(komet_doc::SubagentStatus::Running)
         );
     }
 

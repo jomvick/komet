@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use gpui::{
-    AnyElement, Context, Entity, SharedString, Task, Window, div, prelude::*, px, relative,
+    AnyElement, Context, Entity, EventEmitter, SharedString, Task, Window, div, prelude::*, px,
+    relative,
 };
 
 use komet_proto::{
@@ -392,6 +393,12 @@ fn account_breakdown_rows(
         .collect()
 }
 
+pub enum UsageEvent {
+    Refreshed,
+}
+
+impl EventEmitter<UsageEvent> for UsagePage {}
+
 pub struct UsagePage {
     state: Entity<AppState>,
     report: Loadable<UsageReport>,
@@ -510,6 +517,13 @@ impl UsagePage {
         if visible && cooled {
             self.load("fresh", cx);
         }
+    }
+
+    /// Manual Refresh: probe fresh quotas and let the shell also refresh the
+    /// sidebar usage band.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.load("fresh", cx);
+        cx.emit(UsageEvent::Refreshed);
     }
 
     /// Keep the page moving while it is shown: reset countdowns, the even-burn
@@ -1682,7 +1696,7 @@ impl Render for UsagePage {
                             .text_size(px(12.5))
                             .when(!self.loading, |el| {
                                 el.hover(|s| widgets::ghost_hover(&theme, s))
-                                    .on_click(cx.listener(|this, _, _, cx| this.load("fresh", cx)))
+                                    .on_click(cx.listener(|this, _, _, cx| this.refresh(cx)))
                             })
                             .child(crate::icons::icon(crate::icons::REFRESH).size(px(13.0)))
                             .child(SharedString::from(if self.loading {
