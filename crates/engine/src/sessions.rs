@@ -1758,15 +1758,19 @@ impl SessionsEngine {
         request: RunRequest,
         message_id: Option<String>,
     ) -> Result<String, EngineError> {
-        self.dispatch_with(chat_id, harness_id, request, message_id, false)
+        self.dispatch_with(chat_id, harness_id, request, message_id, false, false)
             .await
     }
 
     /// [`Self::dispatch`] with the startup-crash retry marker: the retry
     /// re-dispatches with `startup_retry = true`, which makes that attempt
     /// final (its own startup death surfaces instead of retrying again).
-    /// Boxed future: `drive_run` re-enters this for that retry, and the
-    /// erasure breaks the opaque-type cycle the recursion would otherwise form.
+    /// `force_switched` carries the first attempt's provider-switch flag: the
+    /// retry re-derives `switched_from` as `None` (the active provider was
+    /// already updated), which would skip the Komet environment injection a
+    /// switched resume needs. Boxed future: `drive_run` re-enters this for
+    /// that retry, and the erasure breaks the opaque-type cycle the recursion
+    /// would otherwise form.
     fn dispatch_with<'a>(
         &'a self,
         chat_id: &'a str,
@@ -1774,8 +1778,16 @@ impl SessionsEngine {
         request: RunRequest,
         message_id: Option<String>,
         startup_retry: bool,
+        force_switched: bool,
     ) -> futures::future::BoxFuture<'a, Result<String, EngineError>> {
-        Box::pin(self.dispatch_inner(chat_id, harness_id, request, message_id, startup_retry))
+        Box::pin(self.dispatch_inner(
+            chat_id,
+            harness_id,
+            request,
+            message_id,
+            startup_retry,
+            force_switched,
+        ))
     }
 
     async fn dispatch_inner(
@@ -1785,6 +1797,7 @@ impl SessionsEngine {
         mut request: RunRequest,
         mut message_id: Option<String>,
         startup_retry: bool,
+        force_switched: bool,
     ) -> Result<String, EngineError> {
         // Ordinary runs always get only the approval-gated extension tools;
         // broader Komet and external MCP tools remain opt-in per prompt.
@@ -2042,7 +2055,18 @@ impl SessionsEngine {
                     "model catalog unavailable for {harness_id:?} CLI: {e}"
                 ))
             })?;
-            if !live.iter().any(|m| m.id == model) {
+            // Reasoning-variant families (Antigravity) list the FAMILY id in
+            // the catalog while older clients may still send a suffixed wire
+            // id (`gemini-3.1-pro-low`) — accept either; the adapter resolves
+            // the wire id after this check.
+            let offered = live.iter().any(|m| {
+                m.id == model
+                    || m.options.iter().any(|option| {
+                        option.id == komet_proto::REASONING_MODEL_VARIANTS
+                            && option.choices.iter().any(|choice| choice.label == model)
+                    })
+            });
+            if !offered {
                 let message = format!("model {model} not offered by {harness_id:?} CLI — Rescan");
                 tracing::warn!(chat = %chat_id, model = %model, "run rejected: model not in live catalog");
                 self.inner.publish(
@@ -2559,7 +2583,7 @@ impl SessionsEngine {
                 user_message_id: user_id,
                 resume_injected,
                 startup_retry,
-                switched: switched_from.is_some(),
+                switched: switched_from.is_some() || force_switched,
             },
             internal_mcp,
             memory_briefing,
@@ -4383,11 +4407,14 @@ async fn drive_run(
             };
             let chat = chat_id.clone();
             let message_id = resume_state.user_message_id.clone();
+            let switched = resume_state.switched;
             tokio::spawn(async move {
                 // The user entry write inside dispatch is idempotent by
-                // message id; `startup_retry` makes this attempt final.
+                // message id; `startup_retry` makes this attempt final, and
+                // `switched` keeps the first attempt's provider-switch flag so
+                // the environment block is still injected on the retry.
                 if let Err(err) = engine
-                    .dispatch_with(&chat, harness_id, retry, Some(message_id), true)
+                    .dispatch_with(&chat, harness_id, retry, Some(message_id), true, switched)
                     .await
                 {
                     tracing::error!(chat = %chat, error = %err, "startup-crash retry dispatch failed");

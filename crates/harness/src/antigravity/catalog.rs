@@ -124,6 +124,43 @@ fn model_has_variants(id: &str) -> bool {
     })
 }
 
+/// Resolve a run's `(catalog id, reasoning)` pair to the id `agy` accepts on
+/// `--model`. Collapsed families bake effort into suffixed variant ids
+/// (`gemini-3.1-pro` + High → `gemini-3.1-pro-high`): the picker and chat
+/// config keep the FAMILY id so engine catalog validation sees a listed id,
+/// and this boundary performs the wire translation. Ids that are already
+/// wire ids (saved before the collapse, or live-discovered unsuffixed models)
+/// pass through unchanged. A missing/unmatched level falls back to the
+/// variant option's default choice.
+pub fn wire_model_id<'a>(
+    models: &'a [Model],
+    model: &'a str,
+    reasoning: Option<ReasoningLevel>,
+) -> &'a str {
+    let Some(entry) = models.iter().find(|m| m.id == model) else {
+        return model;
+    };
+    let Some(option) = entry
+        .options
+        .iter()
+        .find(|o| o.id == REASONING_MODEL_VARIANTS)
+    else {
+        return model;
+    };
+    let wanted = reasoning.map(|level| level.as_thinking_id());
+    option
+        .choices
+        .iter()
+        .find(|choice| Some(choice.id.as_str()) == wanted)
+        .or_else(|| {
+            option
+                .choices
+                .iter()
+                .find(|choice| choice.id == option.default_choice)
+        })
+        .map_or(model, |choice| choice.label.as_str())
+}
+
 fn strip_ansi(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();

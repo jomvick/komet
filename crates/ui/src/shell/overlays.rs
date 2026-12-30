@@ -1677,14 +1677,16 @@ impl Shell {
                     match ev.keystroke.key.as_str() {
                         "escape" => this.global_search_open = false,
                         "down" if !key_destinations.is_empty() => {
-                            this.global_search_active =
-                                (this.global_search_active + 1) % key_destinations.len();
+                            // Step from the CLAMPED index: rendering already
+                            // clamps a stale stored value, so transitioning
+                            // from the raw one would freeze or mis-wrap.
+                            let current = this.global_search_active.min(key_destinations.len() - 1);
+                            this.global_search_active = (current + 1) % key_destinations.len();
                         }
                         "up" if !key_destinations.is_empty() => {
-                            this.global_search_active = this
-                                .global_search_active
-                                .checked_sub(1)
-                                .unwrap_or(key_destinations.len() - 1);
+                            let current = this.global_search_active.min(key_destinations.len() - 1);
+                            this.global_search_active =
+                                current.checked_sub(1).unwrap_or(key_destinations.len() - 1);
                         }
                         "enter" if !key_destinations.is_empty() => {
                             this.global_search_open = false;
@@ -1744,94 +1746,87 @@ impl Shell {
                                 .text_color(theme.text_faint)
                                 .child("ESC"),
                         ),
+                );
+            let mut results = div()
+                .id("global-search-results")
+                .flex_1()
+                .overflow_y_scroll()
+                .px(px(8.0))
+                .py(px(10.0))
+                .child(popover::menu_heading(&theme, "Quick actions"))
+                .child(
+                    popover::menu_row(&theme, false, "global-search-new", cx.entity_id())
+                        .id("global-search-new")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.global_search_open = false;
+                            this.open_new_session(cx);
+                        }))
+                        .child(
+                            icon(icons::PLUS)
+                                .size(px(15.0))
+                                .text_color(theme.text_muted),
+                        )
+                        .child(div().flex_1().child("New session"))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_faint)
+                                .child("Ctrl+N"),
+                        ),
+                )
+                .child(
+                    popover::menu_row(&theme, false, "global-search-folder", cx.entity_id())
+                        .id("global-search-folder")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.global_search_open = false;
+                            this.open_project_folder_picker(cx);
+                        }))
+                        .child(
+                            icon(icons::FOLDER)
+                                .size(px(15.0))
+                                .text_color(theme.text_muted),
+                        )
+                        .child(div().flex_1().child("Open folder"))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_faint)
+                                .child("Ctrl+O"),
+                        ),
                 )
                 .child(
                     div()
-                        .id("global-search-results")
-                        .flex_1()
-                        .overflow_y_scroll()
                         .px(px(8.0))
-                        .py(px(10.0))
-                        .child(popover::menu_heading(&theme, "Quick actions"))
-                        .child(
-                            popover::menu_row(&theme, false, "global-search-new", cx.entity_id())
-                                .id("global-search-new")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.global_search_open = false;
-                                    this.open_new_session(cx);
-                                }))
-                                .child(
-                                    icon(icons::PLUS)
-                                        .size(px(15.0))
-                                        .text_color(theme.text_muted),
-                                )
-                                .child(div().flex_1().child("New session"))
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .text_color(theme.text_faint)
-                                        .child("Ctrl+N"),
-                                ),
-                        )
-                        .child(
-                            popover::menu_row(
-                                &theme,
-                                false,
-                                "global-search-folder",
-                                cx.entity_id(),
-                            )
-                            .id("global-search-folder")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.global_search_open = false;
-                                this.open_project_folder_picker(cx);
-                            }))
-                            .child(
-                                icon(icons::FOLDER)
-                                    .size(px(15.0))
-                                    .text_color(theme.text_muted),
-                            )
-                            .child(div().flex_1().child("Open folder"))
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(theme.text_faint)
-                                    .child("Ctrl+O"),
-                            ),
-                        )
-                        .child(
-                            div()
-                                .px(px(8.0))
-                                .pt(px(12.0))
-                                .pb(px(5.0))
-                                .text_size(px(11.0))
-                                .text_color(theme.text_faint)
-                                .child("Chats"),
-                        )
-                        .children(chats.into_iter().enumerate().map(|(ix, (id, title))| {
-                            let row_id = id.clone();
-                            popover::menu_row(
-                                &theme,
-                                active == ix,
-                                format!("global-search-chat-{id}"),
-                                cx.entity_id(),
-                            )
-                            .id(SharedString::from(format!("global-search-chat-{id}")))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.global_search_open = false;
-                                this.open_chat(row_id.clone(), cx);
-                            }))
-                            .child(
-                                icon(icons::CHAT_ROUND_LINE)
-                                    .size(px(15.0))
-                                    .text_color(theme.text_muted),
-                            )
-                            .child(div().flex_1().truncate().child(title))
-                            .into_any_element()
-                        })),
-                );
+                        .pt(px(12.0))
+                        .pb(px(5.0))
+                        .text_size(px(11.0))
+                        .text_color(theme.text_faint)
+                        .child("Chats"),
+                )
+                .children(chats.into_iter().enumerate().map(|(ix, (id, title))| {
+                    let row_id = id.clone();
+                    popover::menu_row(
+                        &theme,
+                        active == ix,
+                        format!("global-search-chat-{id}"),
+                        cx.entity_id(),
+                    )
+                    .id(SharedString::from(format!("global-search-chat-{id}")))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.global_search_open = false;
+                        this.open_chat(row_id.clone(), cx);
+                    }))
+                    .child(
+                        icon(icons::CHAT_ROUND_LINE)
+                            .size(px(15.0))
+                            .text_color(theme.text_muted),
+                    )
+                    .child(div().flex_1().truncate().child(title))
+                    .into_any_element()
+                }));
             let settings_count = sections.len();
             if !sections.is_empty() {
-                card = card.child(
+                results = results.child(
                     div()
                         .px(px(8.0))
                         .pt(px(12.0))
@@ -1842,7 +1837,7 @@ impl Shell {
                 );
                 for (index, section) in sections.into_iter().enumerate() {
                     let active_index = chat_count + index;
-                    card = card.child(
+                    results = results.child(
                         popover::menu_row(
                             &theme,
                             active == active_index,
@@ -1867,7 +1862,7 @@ impl Shell {
                 }
             }
             if !anchors.is_empty() {
-                card = card.child(
+                results = results.child(
                     div()
                         .px(px(8.0))
                         .pt(px(12.0))
@@ -1878,7 +1873,7 @@ impl Shell {
                 );
                 for (index, anchor) in anchors.into_iter().enumerate() {
                     let active_index = chat_count + settings_count + index;
-                    card = card.child(
+                    results = results.child(
                         popover::menu_row(
                             &theme,
                             active == active_index,
@@ -1903,7 +1898,7 @@ impl Shell {
                 }
             }
             if !query.is_empty() && destinations.is_empty() {
-                card = card.child(
+                results = results.child(
                     div()
                         .px(px(16.0))
                         .py(px(18.0))
@@ -1912,6 +1907,9 @@ impl Shell {
                         .child("No matching sessions or settings."),
                 );
             }
+            // Settings/General rows live INSIDE the scroll container so an
+            // empty query's long unfiltered list stays reachable.
+            card = card.child(results);
             let backdrop = div()
                 .absolute()
                 .inset_0()

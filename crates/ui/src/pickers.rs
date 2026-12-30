@@ -189,6 +189,23 @@ fn reasoning_slider_levels(ladder: &[ReasoningLevel]) -> Vec<ReasoningLevel> {
 // Pure: send-path sync (models-refresh T5 — zero friction, zero stale ids)
 // ---------------------------------------------------------------------------
 
+/// The catalog row whose reasoning-variant wire id equals `id`, if any.
+/// Ids saved before the variant collapse (`gemini-3.1-pro-low`) keep
+/// resolving to their family row instead of reading as vanished picks.
+fn variant_family<'a>(live: &'a [Model], id: &str) -> Option<&'a Model> {
+    live.iter().find(|m| {
+        m.options.iter().any(|option| {
+            option.id == komet_proto::REASONING_MODEL_VARIANTS
+                && option.choices.iter().any(|choice| choice.label == id)
+        })
+    })
+}
+
+/// Whether the live catalog knows `id` — as a row id or as a variant wire id.
+fn catalog_knows_id(live: &[Model], id: &str) -> bool {
+    live.iter().any(|m| m.id == id) || variant_family(live, id).is_some()
+}
+
 /// The model id a run may actually carry for a remembered pick against the
 /// harness's LIVE catalog: the pick verbatim when still offered, `None` when
 /// it vanished (the harness then runs its own agent default). A vanished pick
@@ -198,7 +215,10 @@ fn reasoning_slider_levels(ladder: &[ReasoningLevel]) -> Vec<ReasoningLevel> {
 pub fn sync_send_model_id(live: &[Model], remembered: Option<&str>) -> Option<String> {
     match remembered {
         Some(id) if live.iter().any(|m| m.id == id) => Some(id.to_string()),
-        Some(_) => None,
+        // Pre-collapse variant wire id → its family id (reasoning rides
+        // separately and re-derives the same suffix at the adapter); a
+        // vanished pick maps to `None` so the harness default runs.
+        Some(id) => variant_family(live, id).map(|m| m.id.clone()),
         None => default_model(live).map(|m| m.id.clone()),
     }
 }
@@ -209,7 +229,7 @@ pub fn sync_send_model_id(live: &[Model], remembered: Option<&str>) -> Option<St
 /// [`sync_send_model_id`]). `false` while the catalog isn't loaded or is
 /// empty (nothing to judge staleness against).
 pub fn sync_model_is_stale(live: &[Model], remembered: Option<&str>) -> bool {
-    !live.is_empty() && matches!(remembered, Some(id) if !live.iter().any(|m| m.id == id))
+    !live.is_empty() && matches!(remembered, Some(id) if !catalog_knows_id(live, id))
 }
 
 /// Pure core of the send-path wiring: the model id a run may carry given the
@@ -461,6 +481,9 @@ pub struct Pickers {
     /// Last mid-session switch failure (shown in the ref popover).
     switch_error: Option<String>,
     mutate_task: Option<Task<()>>,
+    /// Bumped per `setChatConfig` mutation so a stale async failure can't
+    /// restore its draft snapshot over a newer pick or another chat's draft.
+    mutate_generation: u64,
     _search_events: Subscription,
     _state_observe: Subscription,
     _catalog_observe: Subscription,
@@ -629,6 +652,7 @@ impl Pickers {
             switch_task: None,
             switch_error: None,
             mutate_task: None,
+            mutate_generation: 0,
             _search_events: search_events,
             _state_observe: state_observe,
             _catalog_observe: catalog_observe,
@@ -837,15 +861,10 @@ impl Pickers {
 
     pub fn resolved(&self, cx: &App) -> ResolvedRunConfig {
         let reasoning = self.effective_reasoning(cx);
-        let model = self.send_model(cx).map(|id| {
-            self.effective_harness(cx)
-                .and_then(|harness| self.models.get(&harness))
-                .and_then(|models| models.ready())
-                .and_then(|models| models.iter().find(|model| model.id == id))
-                .map_or(id.clone(), |model| {
-                    model.id_for_reasoning(reasoning).to_string()
-                })
-        });
+        // The catalog id rides the request verbatim — reasoning-variant
+        // families (Antigravity) keep their FAMILY id here; the harness
+        // adapter resolves the suffixed wire id after engine validation.
+        let model = self.send_model(cx);
         ResolvedRunConfig {
             harness: self.effective_harness(cx),
             // Only send a model id the harness catalog
@@ -1051,6 +1070,10 @@ impl Pickers {
         let target = self.space_target(cx);
         if should_clear_catalogs(&self.catalog_device, &target) {
             self.catalog_device = target.clone();
+            // The catalog device changed: rows cached for the previous device
+            // must not stay selectable (a projectless→projectless device hop
+            // never reaches the space observer's invalidation).
+            self.models.clear();
         }
         if !matches!(self.harnesses, Loadable::Ready(_)) {
             self.harnesses = Loadable::Loading;
@@ -1543,6 +1566,9 @@ impl Pickers {
         if current {
             return;
         }
+        // Rollback snapshot for the config write below — taken before any
+        // draft mutation so a failed mutate restores the prior selection.
+        let prev_draft = self.config.clone();
         let switched_harness = self.effective_harness(cx) != Some(harness);
         self.viewed_harness = None;
         if switched_harness {
@@ -1555,6 +1581,10 @@ impl Pickers {
         let existing_chat = self.state.read(cx).selected_chat.is_some();
         if existing_chat {
             let model = model_id.to_string();
+            // Keep the retained draft on the trait target: `effective_model_id`
+            // prefers the draft, so leaving the old pick would keep sending a
+            // model the saved config no longer names.
+            self.config.model = Some(model.clone());
             self.update_chat_config(
                 cx,
                 |config| {
@@ -1566,6 +1596,7 @@ impl Pickers {
                     config.model = Some(model);
                 },
                 false,
+                prev_draft,
             );
             if switched_harness {
                 self.save_defaults();
@@ -1580,6 +1611,7 @@ impl Pickers {
     /// that commit a model while configuring its traits.
     fn commit_model_pick(&mut self, model_id: String, cx: &mut Context<Self>) {
         self.viewed_harness = None;
+        let prev_draft = self.config.clone();
         self.config.model = Some(model_id.clone());
         let existing_chat = self.state.read(cx).selected_chat.is_some();
         if existing_chat {
@@ -1588,7 +1620,12 @@ impl Pickers {
             // real change also gets the permanent "Model switched" divider:
             // the engine writes a `System` switch marker into the chat doc
             // (zcode's line, visible from the switch — not a fading toast).
-            self.update_chat_config(cx, |config| config.model = Some(model_id.clone()), false);
+            self.update_chat_config(
+                cx,
+                |config| config.model = Some(model_id.clone()),
+                false,
+                prev_draft,
+            );
         } else {
             // New chat: draft pick + sticky last-used memory for this harness.
             if let Some(harness) = self.effective_harness(cx) {
@@ -1639,7 +1676,12 @@ impl Pickers {
     fn pick_reasoning(&mut self, level: ReasoningLevel, cx: &mut Context<Self>) {
         // Always a concrete selection (no toggle-back-to-default).
         if self.state.read(cx).selected_chat.is_some() {
-            self.update_chat_config(cx, move |config| config.reasoning = Some(level), true);
+            self.update_chat_config(
+                cx,
+                move |config| config.reasoning = Some(level),
+                true,
+                self.config.clone(),
+            );
         } else {
             self.config.reasoning = Some(level);
             self.defaults.reasoning = Some(level);
@@ -1668,6 +1710,7 @@ impl Pickers {
                     }
                 },
                 true,
+                self.config.clone(),
             );
         } else if default {
             self.config.model_options.remove(&option_id);
@@ -1683,7 +1726,12 @@ impl Pickers {
     /// path as the model pickers, so the chat reopens at this level on every
     /// device.
     pub fn set_chat_sandbox(&mut self, level: SandboxLevel, cx: &mut Context<Self>) {
-        self.update_chat_config(cx, |config| config.sandbox = level, true);
+        self.update_chat_config(
+            cx,
+            |config| config.sandbox = level,
+            true,
+            self.config.clone(),
+        );
     }
 
     /// Apply `change` to the selected chat's effective config and persist it:
@@ -1695,16 +1743,21 @@ impl Pickers {
     /// pick one (reasoning/options/sandbox): the resolved concrete id would
     /// otherwise rewrite `None` → `Some(default)` and fire a phantom
     /// "Model switched" marker engine-side.
+    /// `prev_draft` is the draft snapshot to restore if the mutate fails —
+    /// callers that change `self.config` BEFORE calling must pass the
+    /// pre-change clone, or the rollback would reinstate the failed pick.
     fn update_chat_config(
         &mut self,
         cx: &mut Context<Self>,
         change: impl FnOnce(&mut ChatConfig),
         preserve_model: bool,
+        prev_draft: DraftConfig,
     ) {
         let Some(chat_id) = self.state.read(cx).selected_chat.clone() else {
             return;
         };
-        let prev_draft = self.config.clone();
+        self.mutate_generation += 1;
+        let generation = self.mutate_generation;
         self.switch_error = None;
         let resolved = self.resolved(cx);
         // A chat without a saved configuration records its current level.
@@ -1755,6 +1808,7 @@ impl Pickers {
         let Some(engine) = self.engine(cx) else {
             return;
         };
+        let owner_chat = chat_id.clone();
         self.mutate_task = Some(cx.spawn(async move |this, cx| {
             let params = serde_json::json!({
                 "op": "setChatConfig",
@@ -1764,12 +1818,20 @@ impl Pickers {
             if let Err(err) = engine.client().call(methods::MUTATE, params).await {
                 tracing::warn!(error = %err, "setChatConfig mutate failed");
                 this.update(cx, |pickers, cx| {
-                    pickers.config = prev_draft;
-                    pickers.switch_error = Some(format!("Failed to switch agent/model: {err}"));
-                    pickers.state.update(cx, |state, cx| {
-                        state.discard_pending_chat_config();
-                        cx.notify();
-                    });
+                    // Restore only while this mutation still owns the draft:
+                    // a chat switch or a newer pick retires the snapshot, and
+                    // writing it back would leak the old chat's harness/model
+                    // into the current selection.
+                    if pickers.mutate_generation == generation
+                        && pickers.draft_owner.as_deref() == Some(owner_chat.as_str())
+                    {
+                        pickers.config = prev_draft;
+                        pickers.switch_error = Some(format!("Failed to switch agent/model: {err}"));
+                        pickers.state.update(cx, |state, cx| {
+                            state.discard_pending_chat_config();
+                            cx.notify();
+                        });
+                    }
                     cx.notify();
                 })
                 .ok();
@@ -1964,6 +2026,9 @@ impl Pickers {
         self.viewed_harness = None;
         self.hovered_model = None;
         self.traits_preview_hovered = false;
+        // Rollback snapshot BEFORE the draft mutations below — the mutate
+        // failure path restores this, not the just-picked selection.
+        let prev_draft = self.config.clone();
         self.config.harness = Some(row.harness);
         self.config.model = Some(row.model.id.clone());
         if switched_harness {
@@ -1988,13 +2053,17 @@ impl Pickers {
                     config.model = Some(model_id);
                 },
                 false,
+                prev_draft,
             );
             if switched_harness {
                 self.save_defaults();
             }
         } else {
-            self.defaults
-                .remember_model(row.harness, row.model.id.clone(), row.model.label.clone());
+            self.defaults.remember_model(
+                row.harness,
+                row.model.id.clone(),
+                row.model.label.clone(),
+            );
             self.save_defaults();
         }
         tracing::debug!(
