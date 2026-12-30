@@ -1734,7 +1734,46 @@ impl Shell {
                 this.transcript.update(cx, |transcript, cx| {
                     transcript.reveal_last_compaction(cx);
                 });
-            }));
+            }))
+            .on_action(
+                cx.listener(|this, _: &crate::context_usage::CompactSession, _, cx| {
+                    let composer = this.composer.clone();
+                    composer.update(cx, |composer, cx| {
+                        let pickers = composer.pickers().clone();
+                        pickers.update(cx, |pickers, cx| pickers.close(cx));
+                    });
+                    let (engine, chat_id) = {
+                        let st = this.state.read(cx);
+                        (st.engine().cloned(), this.active_chat.clone())
+                    };
+                    if let Some(engine) = engine
+                        && !chat_id.is_empty()
+                    {
+                        cx.spawn(async move |this, cx| {
+                            let result = crate::attachments::call_with_timeout(
+                                &engine,
+                                cx.background_executor(),
+                                komet_rpc::methods::COMPACT_SESSION,
+                                serde_json::json!({ "chatId": chat_id }),
+                                std::time::Duration::from_secs(20),
+                            )
+                            .await;
+                            // The engine refuses while a run is live (the popover
+                            // state can lag), so a failure has to tell the user
+                            // instead of vanishing into a detached task.
+                            if let Err(err) = result {
+                                this.update(cx, |shell, cx| {
+                                    shell.sidebar_notice =
+                                        Some(format!("Compact failed: {err}").into());
+                                    cx.notify();
+                                })
+                                .ok();
+                            }
+                        })
+                        .detach();
+                    }
+                }),
+            );
         // Whole-window scope paints behind everything; the in-card scopes
         // paint inside the main card instead (see `panel_wallpaper` below).
         let wallpaper_scope = wallpaper::scope(cx);
