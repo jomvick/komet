@@ -15,7 +15,7 @@ pub const MAX_KOMET_CONTEXT_CHARS: usize = 420;
 /// Build a short environment block for one harness run.
 pub fn komet_environment_block(harness: HarnessId, cwd: &str, has_mcp: bool) -> String {
     let mut lines = vec![
-        format!("Host: Komet (keep your native identity and instructions; do not override them)."),
+        "Host: Komet (keep your native identity and instructions; do not override them).".into(),
         format!("Agent: {}", harness.display_name()),
     ];
     let trimmed_cwd = cwd.trim();
@@ -23,7 +23,9 @@ pub fn komet_environment_block(harness: HarnessId, cwd: &str, has_mcp: bool) -> 
         lines.push(format!("Workspace: {trimmed_cwd}"));
     }
     if has_mcp {
-        lines.push("Tools: Komet MCP tools are attached for this run; user approval gates apply.".into());
+        lines.push(
+            "Tools: Komet MCP tools are attached for this run; user approval gates apply.".into(),
+        );
     }
     lines.push("Conventions: Follow repo instructions (e.g. AGENTS.md) when present.".into());
     format!(
