@@ -28,7 +28,6 @@ fn role(harness: HarnessId, model: &str) -> OrchestratorRoleConfig {
 
 fn config(planner: OrchestratorRoleConfig, executor: OrchestratorRoleConfig) -> OrchestratorConfig {
     OrchestratorConfig {
-        enabled: true,
         mode: if planner.harness == executor.harness {
             OrchestratorMode::SameProvider
         } else {
@@ -48,30 +47,6 @@ fn request(chat_id: &str, config: OrchestratorConfig) -> StartOrchestratorReques
         config,
         active_permission: komet_proto::SandboxLevel::WorkspaceWrite,
     }
-}
-
-#[tokio::test]
-async fn disabled_orchestrator_is_refused() {
-    let dirs = tempfile::tempdir().expect("tempdir");
-    let core = assemble(&dirs.path().join("engine"));
-    let rpc = komet_rpc::memory_client(core.rpc_service());
-    let cfg = config(
-        role(HarnessId::Mock, "mock-1"),
-        role(HarnessId::Mock, "mock-1"),
-    );
-    let mut disabled = cfg.clone();
-    disabled.enabled = false;
-    let error = rpc
-        .call(
-            methods::START_ORCHESTRATOR,
-            serde_json::to_value(request("chat-1", disabled)).unwrap(),
-        )
-        .await
-        .expect_err("disabled config must be refused");
-    assert!(
-        error.to_string().contains("orchestrator is disabled"),
-        "{error}"
-    );
 }
 
 #[tokio::test]

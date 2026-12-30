@@ -21,8 +21,8 @@ use gpui::{
 
 use komet_engine::registry::HarnessDescriptor;
 use komet_proto::{
-    ChatConfig, HarnessId, Model, OrchestratorRoleConfig, ReasoningLevel, RepoRef, SandboxLevel,
-    Space,
+    ChatConfig, HarnessId, Model, OrchestratorConfig, OrchestratorMode, OrchestratorRoleConfig,
+    ReasoningLevel, RepoRef, SandboxLevel, Space,
 };
 use komet_rpc::methods;
 
@@ -77,6 +77,9 @@ pub struct DraftConfig {
     pub branch: Option<String>,
     /// Where the new session runs.
     pub checkout: CheckoutKind,
+    /// Orchestrator pick (planner/executor roles) — the provider-like
+    /// "Orchestrator" selection for the new chat; `None` = plain run.
+    pub orchestrator: Option<komet_proto::OrchestratorConfig>,
 }
 
 /// Where a new session runs (`local | worktree`). "Current
@@ -118,6 +121,9 @@ pub struct ResolvedRunConfig {
     pub model_options: serde_json::Map<String, serde_json::Value>,
     /// External MCP servers enabled for this session (ids only — never values).
     pub mcp_server_ids: Vec<String>,
+    /// Orchestrator selection (planner/executor roles) when this run is an
+    /// orchestrated one — mirrors `ChatConfig.orchestrator`.
+    pub orchestrator: Option<komet_proto::OrchestratorConfig>,
 }
 
 impl ResolvedRunConfig {
@@ -133,6 +139,7 @@ impl ResolvedRunConfig {
             sandbox,
             // External MCP stays with the agent; Komet does not assign servers.
             mcp_server_ids: Vec::new(),
+            orchestrator: self.orchestrator.clone(),
         })
     }
 }
@@ -541,6 +548,7 @@ impl Pickers {
                 this.config.model = None;
                 this.config.reasoning = None;
                 this.config.model_options.clear();
+                this.config.orchestrator = None;
                 this.switch_error = None;
             }
             // A space switch invalidates the branch draft. Keep refs only when
@@ -880,6 +888,7 @@ impl Pickers {
             reasoning,
             model_options: self.explicit_options(cx),
             mcp_server_ids: Vec::new(),
+            orchestrator: self.effective_orchestrator(cx),
         }
     }
 
@@ -1434,6 +1443,8 @@ impl Pickers {
         self.config.model = model;
         self.config.reasoning = None;
         self.config.model_options.clear();
+        self.config.orchestrator = None;
+        self.defaults.orchestrator = None;
         self.ensure_models(harness, ModelsLoad::Fill, cx);
         cx.notify();
     }
@@ -1466,15 +1477,40 @@ impl Pickers {
         self.viewed_harness.or_else(|| self.effective_harness(cx))
     }
 
+    /// The orchestrator config in effect for the current selection: the
+    /// selected chat's stored pick, else the new-chat draft, else the sticky
+    /// default. `None` = plain provider run.
+    fn effective_orchestrator(&self, cx: &App) -> Option<komet_proto::OrchestratorConfig> {
+        let state = self.state.read(cx);
+        if let Some(chat) = state.selected_chat_row() {
+            return chat.config.as_ref().and_then(|c| c.orchestrator.clone());
+        }
+        self.config
+            .orchestrator
+            .clone()
+            .or_else(|| self.defaults.orchestrator.clone())
+    }
+
+    /// The config the Orchestrator pane edits: an orchestrated chat's own
+    /// roles, else the device-local prefs (which also seed new chats).
+    fn orchestrator_config(&self, cx: &App) -> komet_proto::OrchestratorConfig {
+        let state = self.state.read(cx);
+        state
+            .selected_chat_row()
+            .and_then(|c| c.config.as_ref())
+            .and_then(|c| c.orchestrator.clone())
+            .unwrap_or_else(|| state.orchestrator_prefs.config.clone())
+    }
+
     fn orchestrator_role(
         &self,
         slot: &crate::settings::orchestrator::RoleSlot,
         cx: &App,
     ) -> OrchestratorRoleConfig {
-        let config = &self.state.read(cx).orchestrator_prefs.config;
+        let config = self.orchestrator_config(cx);
         match slot {
-            crate::settings::orchestrator::RoleSlot::Planner => config.planner.clone(),
-            crate::settings::orchestrator::RoleSlot::Executor => config.executor.clone(),
+            crate::settings::orchestrator::RoleSlot::Planner => config.planner,
+            crate::settings::orchestrator::RoleSlot::Executor => config.executor,
         }
     }
 
@@ -1523,6 +1559,11 @@ impl Pickers {
         cx.notify();
     }
 
+    /// Record one role's pick. Orchestrator selection is per-chat, like a
+    /// provider/model pick: a chat already running orchestrated rewrites its
+    /// own roles; otherwise the device prefs are updated (they seed new
+    /// chats) and the orchestrator activates on the current selection once
+    /// both roles name a model.
     fn commit_orchestrator_role(
         &mut self,
         slot: crate::settings::orchestrator::RoleSlot,
@@ -1536,18 +1577,70 @@ impl Pickers {
             account_id: None,
             reasoning: default_reasoning(&model.reasoning_levels),
         };
-        self.state.update(cx, |state, cx| {
-            match slot {
-                crate::settings::orchestrator::RoleSlot::Planner => {
-                    state.orchestrator_prefs.config.planner = role;
-                }
-                crate::settings::orchestrator::RoleSlot::Executor => {
-                    state.orchestrator_prefs.config.executor = role;
+        let mut config = self.orchestrator_config(cx);
+        config.mode = if config.planner.harness == config.executor.harness {
+            OrchestratorMode::SameProvider
+        } else {
+            OrchestratorMode::CrossProvider
+        };
+        match slot {
+            crate::settings::orchestrator::RoleSlot::Planner => config.planner = role,
+            crate::settings::orchestrator::RoleSlot::Executor => config.executor = role,
+        }
+        let ready = !config.planner.model.is_empty() && !config.executor.model.is_empty();
+
+        let chat_orchestrated = self
+            .state
+            .read(cx)
+            .selected_chat_row()
+            .and_then(|chat| chat.config.as_ref())
+            .is_some_and(|config| config.orchestrator.is_some());
+        if chat_orchestrated {
+            self.apply_orchestrator_pick(config, cx);
+        } else {
+            self.state.update(cx, |state, cx| {
+                state.orchestrator_prefs.config = config.clone();
+                cx.notify();
+            });
+            if ready {
+                if self.state.read(cx).selected_chat.is_some() {
+                    self.apply_orchestrator_pick(config, cx);
+                } else {
+                    // Mirror the executor into the concrete draft fields, the
+                    // same shape `apply_orchestrator_pick` writes on a chat.
+                    self.config.harness = Some(config.executor.harness);
+                    self.config.model = Some(config.executor.model.clone());
+                    self.config.reasoning = config.executor.reasoning;
+                    self.config.orchestrator = Some(config.clone());
+                    self.defaults.orchestrator = Some(config);
+                    self.save_defaults();
                 }
             }
-            cx.notify();
-        });
+        }
         self.back_to_orchestrator_pane(cx);
+    }
+
+    /// Activate (or re-role) the orchestrator on the selected chat: the
+    /// concrete harness/model/reasoning mirror the executor role, and the
+    /// roles live in `ChatConfig.orchestrator`.
+    fn apply_orchestrator_pick(
+        &mut self,
+        orchestrator: OrchestratorConfig,
+        cx: &mut Context<Self>,
+    ) {
+        let prev_draft = self.config.clone();
+        self.update_chat_config(
+            cx,
+            |config| {
+                config.orchestrator = Some(orchestrator.clone());
+                config.harness = orchestrator.executor.harness;
+                config.model = (!orchestrator.executor.model.is_empty())
+                    .then(|| orchestrator.executor.model.clone());
+                config.reasoning = orchestrator.executor.reasoning;
+            },
+            false,
+            prev_draft,
+        );
     }
 
     fn pick_model(&mut self, model_id: String, cx: &mut Context<Self>) {
@@ -1588,6 +1681,7 @@ impl Pickers {
             self.update_chat_config(
                 cx,
                 |config| {
+                    config.orchestrator = None;
                     if switched_harness {
                         config.harness = harness;
                         config.reasoning = None;
@@ -1622,12 +1716,17 @@ impl Pickers {
             // (zcode's line, visible from the switch — not a fading toast).
             self.update_chat_config(
                 cx,
-                |config| config.model = Some(model_id.clone()),
+                |config| {
+                    config.orchestrator = None;
+                    config.model = Some(model_id.clone());
+                },
                 false,
                 prev_draft,
             );
         } else {
             // New chat: draft pick + sticky last-used memory for this harness.
+            self.config.orchestrator = None;
+            self.defaults.orchestrator = None;
             if let Some(harness) = self.effective_harness(cx) {
                 let label = self
                     .models
@@ -1678,13 +1777,26 @@ impl Pickers {
         if self.state.read(cx).selected_chat.is_some() {
             self.update_chat_config(
                 cx,
-                move |config| config.reasoning = Some(level),
+                move |config| {
+                    config.reasoning = Some(level);
+                    // On an orchestrated chat the top-level reasoning mirrors
+                    // the executor role — keep them from drifting apart.
+                    if let Some(orchestrator) = &mut config.orchestrator {
+                        orchestrator.executor.reasoning = Some(level);
+                    }
+                },
                 true,
                 self.config.clone(),
             );
         } else {
             self.config.reasoning = Some(level);
             self.defaults.reasoning = Some(level);
+            if let Some(orchestrator) = &mut self.config.orchestrator {
+                orchestrator.executor.reasoning = Some(level);
+            }
+            if let Some(orchestrator) = &mut self.defaults.orchestrator {
+                orchestrator.executor.reasoning = Some(level);
+            }
             self.save_defaults();
         }
         cx.notify();
@@ -2031,6 +2143,8 @@ impl Pickers {
         let prev_draft = self.config.clone();
         self.config.harness = Some(row.harness);
         self.config.model = Some(row.model.id.clone());
+        self.config.orchestrator = None;
+        self.defaults.orchestrator = None;
         if switched_harness {
             self.config.reasoning = None;
             self.config.model_options.clear();
@@ -2045,6 +2159,7 @@ impl Pickers {
             self.update_chat_config(
                 cx,
                 |config| {
+                    config.orchestrator = None;
                     if switched_harness {
                         config.harness = harness;
                         config.reasoning = None;
@@ -4101,9 +4216,9 @@ impl Pickers {
                                 input.set_text("", cx);
                             }
                         });
-                        let prefs = this.state.read(cx).orchestrator_prefs.config.clone();
-                        this.ensure_models(prefs.planner.harness, ModelsLoad::Fill, cx);
-                        this.ensure_models(prefs.executor.harness, ModelsLoad::Fill, cx);
+                        let config = this.orchestrator_config(cx);
+                        this.ensure_models(config.planner.harness, ModelsLoad::Fill, cx);
+                        this.ensure_models(config.executor.harness, ModelsLoad::Fill, cx);
                         this.active = 0;
                         cx.notify();
                     }))
@@ -4262,62 +4377,9 @@ impl Pickers {
                     .pb(px(2.0))
                     .text_size(px(11.0))
                     .text_color(theme.text_muted.opacity(0.75))
-                    .child("Pick a role, then choose its model")
+                    .child("Pick both roles — the chat then runs orchestrated")
                     .into_any_element(),
             ];
-            // Orchestration is switched on from here (the picker is the only
-            // surface for it): a run only starts once both roles have a model.
-            let orchestration_on = self.state.read(cx).orchestrator_prefs.config.enabled;
-            children.push(
-                div()
-                    .id("orchestrator-enabled")
-                    .mx(px(6.0))
-                    .mb(px(6.0))
-                    .px(px(12.0))
-                    .py(px(10.0))
-                    .rounded(px(10.0))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.0))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(crate::theme::ink(0.06)))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.state.update(cx, |state, cx| {
-                            let config = &mut state.orchestrator_prefs.config;
-                            config.enabled = !config.enabled;
-                            cx.notify();
-                        });
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(theme.text)
-                                    .child("Enable orchestration"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(theme.text_muted.opacity(0.8))
-                                    .child(if orchestration_on {
-                                        "New messages run planner then executor"
-                                    } else {
-                                        "Off: messages run normally"
-                                    }),
-                            ),
-                    )
-                    .child(crate::settings::widgets::toggle_switch(
-                        &theme,
-                        orchestration_on,
-                    ))
-                    .into_any_element(),
-            );
             for (ix, slot) in [
                 crate::settings::orchestrator::RoleSlot::Planner,
                 crate::settings::orchestrator::RoleSlot::Executor,
@@ -5486,7 +5548,13 @@ impl Render for Pickers {
         // harness reads from the brand mark beside it. Never "Default model":
         // before the catalog lands the remembered label (or the configured id)
         // names the pick; the loaded list then resolves it to a concrete row.
-        let model_label: SharedString = {
+        // An orchestrator pick wears the provider slot like a plain model
+        // pick: the chip names the mode and its glyph, not the executor's
+        // underlying model.
+        let orchestrated = self.effective_orchestrator(cx).is_some();
+        let model_label: SharedString = if orchestrated {
+            SharedString::from("Orchestrator")
+        } else {
             let loaded = self.selected_model(cx).map(|m| m.label.clone());
             let label = loaded.or_else(|| {
                 let remembered = self
@@ -5514,13 +5582,16 @@ impl Render for Pickers {
                 label
             }
         };
-        let harness_icon: (&'static str, Option<gpui::Hsla>) = self
-            .effective_harness(cx)
-            .map(harness_brand_icon)
-            .unwrap_or((
-                crate::icons::CLAUDE_MARK,
-                Some(crate::icons::claude_brand()),
-            ));
+        let harness_icon: (&'static str, Option<gpui::Hsla>) = if orchestrated {
+            (crate::icons::ORCHESTRATOR, None)
+        } else {
+            self.effective_harness(cx)
+                .map(harness_brand_icon)
+                .unwrap_or((
+                    crate::icons::CLAUDE_MARK,
+                    Some(crate::icons::claude_brand()),
+                ))
+        };
         // Render the open popover's body first (mutable borrow), then the
         // chips. Branch/Checkout render in the composer FOOTER row (see
         // `render_footer`), not here.

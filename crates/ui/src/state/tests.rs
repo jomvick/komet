@@ -1099,6 +1099,7 @@ fn chat_at(id: &str, sandbox: komet_proto::SandboxLevel) -> Chat {
         model_options: serde_json::Map::new(),
         sandbox,
         mcp_server_ids: Vec::new(),
+        orchestrator: None,
     });
     row
 }
@@ -1309,6 +1310,7 @@ fn apply_chat_config_stamps_the_row() {
         model_options: serde_json::Map::new(),
         sandbox: komet_proto::SandboxLevel::WorkspaceWrite,
         mcp_server_ids: Vec::new(),
+        orchestrator: None,
     };
     state.apply_chat_config("a", config.clone());
     assert_eq!(
@@ -1334,6 +1336,7 @@ fn apply_chat_config_stamps_the_row() {
             model_options: serde_json::Map::new(),
             sandbox: komet_proto::SandboxLevel::WorkspaceWrite,
             mcp_server_ids: Vec::new(),
+            orchestrator: None,
         },
     );
 }

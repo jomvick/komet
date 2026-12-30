@@ -6841,26 +6841,27 @@ impl Composer {
         });
         cx.notify();
 
-        // Orchestrator run: when enabled and both roles have a model, the send
-        // starts a planner/executor run instead of a plain run.
-        let orchestrator_config = {
-            let mut config = self.state.read(cx).orchestrator_prefs.config.clone();
-            // The mode is implied by the picked providers; keep it consistent so a
-            // same-provider pair and a cross-provider pair both validate.
-            config.mode = if config.planner.harness == config.executor.harness {
-                komet_proto::OrchestratorMode::SameProvider
-            } else {
-                komet_proto::OrchestratorMode::CrossProvider
-            };
-            config
+        // Orchestrator run: the chat's own pick (`ChatConfig.orchestrator`,
+        // surfaced through `resolved`) starts a planner/executor run instead
+        // of a plain run once both roles name a model.
+        let orchestrator_config = if steer || rpc_target_device_id.is_some() {
+            None
+        } else {
+            resolved.orchestrator.clone().and_then(|mut config| {
+                // The mode is implied by the picked providers; keep it
+                // consistent so a same-provider pair and a cross-provider
+                // pair both validate.
+                config.mode = if config.planner.harness == config.executor.harness {
+                    komet_proto::OrchestratorMode::SameProvider
+                } else {
+                    komet_proto::OrchestratorMode::CrossProvider
+                };
+                // Orchestrator runs are hosted on this device (`local_only`
+                // RPC), so the remote-chat path keeps the plain run.
+                (!config.planner.model.is_empty() && !config.executor.model.is_empty())
+                    .then_some(config)
+            })
         };
-        // Orchestrator runs are hosted on this device (`local_only` RPC), so the
-        // remote-chat path keeps the plain run.
-        let orchestrator_ready = orchestrator_config.enabled
-            && !steer
-            && rpc_target_device_id.is_none()
-            && !orchestrator_config.planner.model.is_empty()
-            && !orchestrator_config.executor.model.is_empty();
 
         let steer_cmd = steer && !is_new;
         let restore_text = text.clone();
@@ -7081,7 +7082,7 @@ impl Composer {
                 // Orchestrator: a run that hands planning to the planner and every
                 // task to an executor. It is a long call (plans, dispatches, verifies),
                 // so it runs detached and the composer is released right away.
-                if orchestrator_ready {
+                if let Some(orchestrator_config) = orchestrator_config {
                     let request = komet_proto::StartOrchestratorRequest {
                         chat_id: chat_id.clone(),
                         message_id: message_id.clone(),

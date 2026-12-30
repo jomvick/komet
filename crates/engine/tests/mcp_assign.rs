@@ -72,6 +72,7 @@ async fn test_engine_with_mcp() -> (EngineCore, TempDir, String) {
         model_options: Default::default(),
         sandbox: SandboxLevel::WorkspaceWrite,
         mcp_server_ids: vec!["gh".into()],
+        orchestrator: None,
     };
     core.workspace
         .create_chat(
@@ -255,6 +256,7 @@ async fn disabled_or_missing_mcp_filtered() {
         model_options: Default::default(),
         sandbox: SandboxLevel::WorkspaceWrite,
         mcp_server_ids: vec!["gh".into(), "missing".into()],
+        orchestrator: None,
     };
     core.workspace
         .create_chat(
@@ -300,6 +302,7 @@ async fn prepare_mcp_for_run_includes_always_load_without_assignment() {
         model_options: Default::default(),
         sandbox: SandboxLevel::WorkspaceWrite,
         mcp_server_ids: Vec::new(),
+        orchestrator: None,
     };
     core.workspace
         .create_chat(

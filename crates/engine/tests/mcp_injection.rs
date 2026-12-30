@@ -72,6 +72,7 @@ async fn engine_with_github() -> (EngineCore, TempDir, String) {
                 model_options: Default::default(),
                 sandbox: SandboxLevel::WorkspaceWrite,
                 mcp_server_ids: Vec::new(),
+                orchestrator: None,
             }),
             Some("/tmp".into()),
         )
@@ -142,6 +143,7 @@ async fn dispatch_injects_internal_komet_mcp() {
                 model_options: Default::default(),
                 sandbox: SandboxLevel::WorkspaceWrite,
                 mcp_server_ids: Vec::new(),
+                orchestrator: None,
             }),
             Some("/tmp".into()),
         )

@@ -1146,6 +1146,7 @@ impl SessionsEngine {
             model_options: serde_json::Map::new(),
             sandbox: active_permission,
             mcp_server_ids: Vec::new(),
+            orchestrator: None,
         };
         let create_result = (|| {
             workspace.create_chat(

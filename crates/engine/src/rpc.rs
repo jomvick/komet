@@ -947,9 +947,6 @@ impl EngineRpc {
         if let Some(existing) = store.by_message(&request.message_id) {
             return Ok(existing.status);
         }
-        if !request.config.enabled {
-            return Err(RpcError::Failed("orchestrator is disabled".into()));
-        }
         if request.config.max_attempts == 0 || request.config.max_attempts > 5 {
             return Err(RpcError::Failed(
                 "maxAttempts must be between 1 and 5".into(),
@@ -1681,6 +1678,7 @@ impl EngineRpc {
                 model_options: serde_json::Map::new(),
                 sandbox,
                 mcp_server_ids: Vec::new(),
+                orchestrator: None,
             };
             self.workspace
                 .create_chat(

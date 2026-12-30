@@ -21,7 +21,6 @@ impl Default for OrchestratorPrefs {
         };
         Self {
             config: OrchestratorConfig {
-                enabled: false,
                 mode: OrchestratorMode::SameProvider,
                 planner: role.clone(),
                 executor: role,
