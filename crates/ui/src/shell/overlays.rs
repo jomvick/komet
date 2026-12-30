@@ -16,6 +16,30 @@ use crate::popover;
 use crate::state::{ConnectionStatus, EngineHandle, EngineMode};
 use crate::theme::Theme;
 
+#[derive(Clone, Copy)]
+enum GlobalSearchDestination {
+    Chat(usize),
+    Settings(SettingsSection),
+    General(GeneralAnchor),
+}
+
+fn settings_search_terms(section: SettingsSection) -> &'static str {
+    match section {
+        SettingsSection::General => "devices security files accessibility",
+        SettingsSection::Providers => "agents accounts login providers",
+        SettingsSection::Usage => "quota limits tokens",
+        SettingsSection::Appearance => "theme font color density",
+        SettingsSection::Browser => "search history zoom browser",
+        SettingsSection::Notifications => "alerts sounds notifications",
+        SettingsSection::Voice => "microphone dictation speech",
+        SettingsSection::Shortcuts => "keyboard bindings shortcuts",
+        SettingsSection::Archived => "archive sessions",
+        SettingsSection::Memory => "project memory",
+        SettingsSection::Sync => "cloud synchronization",
+        SettingsSection::Integrations => "composio tools",
+    }
+}
+
 /// In-app update lifecycle for managed Linux and macOS bundle installs.
 pub enum UpdateFlow {
     Idle,
@@ -1593,8 +1617,43 @@ impl Shell {
                     )
                 })
                 .collect();
+            let chat_count = chats.len();
+            let sections: Vec<_> = SettingsSection::ALL
+                .iter()
+                .copied()
+                .filter(|section| {
+                    query.is_empty()
+                        || format!("{} {}", section.label(), settings_search_terms(*section))
+                            .to_lowercase()
+                            .contains(&query)
+                })
+                .collect();
+            let anchors: Vec<_> = GeneralAnchor::ALL
+                .into_iter()
+                .filter(|anchor| query.is_empty() || anchor.label().to_lowercase().contains(&query))
+                .collect();
+            let mut destinations: Vec<_> = (0..chats.len())
+                .map(GlobalSearchDestination::Chat)
+                .collect();
+            destinations.extend(
+                sections
+                    .iter()
+                    .copied()
+                    .map(GlobalSearchDestination::Settings),
+            );
+            destinations.extend(
+                anchors
+                    .iter()
+                    .copied()
+                    .map(GlobalSearchDestination::General),
+            );
+            let active = self
+                .global_search_active
+                .min(destinations.len().saturating_sub(1));
+            let key_destinations = destinations.clone();
+            let key_query = query.clone();
             let input = self.global_search_input.clone();
-            let card = div()
+            let mut card = div()
                 .w(px(760.0))
                 .max_h(px(620.0))
                 .flex()
@@ -1614,11 +1673,57 @@ impl Shell {
                 })
                 .shadow_lg()
                 .occlude()
-                .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
-                    if ev.keystroke.key == "escape" {
-                        this.global_search_open = false;
-                        cx.notify();
+                .on_key_down(cx.listener(move |this, ev: &gpui::KeyDownEvent, _, cx| {
+                    match ev.keystroke.key.as_str() {
+                        "escape" => this.global_search_open = false,
+                        "down" if !key_destinations.is_empty() => {
+                            // Step from the CLAMPED index: rendering already
+                            // clamps a stale stored value, so transitioning
+                            // from the raw one would freeze or mis-wrap.
+                            let current = this.global_search_active.min(key_destinations.len() - 1);
+                            this.global_search_active = (current + 1) % key_destinations.len();
+                        }
+                        "up" if !key_destinations.is_empty() => {
+                            let current = this.global_search_active.min(key_destinations.len() - 1);
+                            this.global_search_active =
+                                current.checked_sub(1).unwrap_or(key_destinations.len() - 1);
+                        }
+                        "enter" if !key_destinations.is_empty() => {
+                            this.global_search_open = false;
+                            match key_destinations[active] {
+                                GlobalSearchDestination::Chat(index) => {
+                                    let id = this
+                                        .state
+                                        .read(cx)
+                                        .chats
+                                        .iter()
+                                        .filter(|chat| !chat.archived)
+                                        .filter(|chat| {
+                                            key_query.is_empty()
+                                                || chat
+                                                    .title
+                                                    .as_deref()
+                                                    .unwrap_or("New chat")
+                                                    .to_lowercase()
+                                                    .contains(&key_query)
+                                        })
+                                        .nth(index)
+                                        .map(|chat| chat.id.clone());
+                                    if let Some(id) = id {
+                                        this.open_chat(id, cx);
+                                    }
+                                }
+                                GlobalSearchDestination::Settings(section) => {
+                                    this.open_settings(section, cx)
+                                }
+                                GlobalSearchDestination::General(anchor) => {
+                                    this.open_general(anchor, cx)
+                                }
+                            }
+                        }
+                        _ => return,
                     }
+                    cx.notify();
                 }))
                 .child(
                     div()
@@ -1641,91 +1746,170 @@ impl Shell {
                                 .text_color(theme.text_faint)
                                 .child("ESC"),
                         ),
+                );
+            let mut results = div()
+                .id("global-search-results")
+                .flex_1()
+                .overflow_y_scroll()
+                .px(px(8.0))
+                .py(px(10.0))
+                .child(popover::menu_heading(&theme, "Quick actions"))
+                .child(
+                    popover::menu_row(&theme, false, "global-search-new", cx.entity_id())
+                        .id("global-search-new")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.global_search_open = false;
+                            this.open_new_session(cx);
+                        }))
+                        .child(
+                            icon(icons::PLUS)
+                                .size(px(15.0))
+                                .text_color(theme.text_muted),
+                        )
+                        .child(div().flex_1().child("New session"))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_faint)
+                                .child("Ctrl+N"),
+                        ),
+                )
+                .child(
+                    popover::menu_row(&theme, false, "global-search-folder", cx.entity_id())
+                        .id("global-search-folder")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.global_search_open = false;
+                            this.open_project_folder_picker(cx);
+                        }))
+                        .child(
+                            icon(icons::FOLDER)
+                                .size(px(15.0))
+                                .text_color(theme.text_muted),
+                        )
+                        .child(div().flex_1().child("Open folder"))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_faint)
+                                .child("Ctrl+O"),
+                        ),
                 )
                 .child(
                     div()
-                        .id("global-search-results")
-                        .flex_1()
-                        .overflow_y_scroll()
                         .px(px(8.0))
-                        .py(px(10.0))
-                        .child(popover::menu_heading(&theme, "Quick actions"))
-                        .child(
-                            popover::menu_row(&theme, false, "global-search-new", cx.entity_id())
-                                .id("global-search-new")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.global_search_open = false;
-                                    this.open_new_session(cx);
-                                }))
-                                .child(
-                                    icon(icons::PLUS)
-                                        .size(px(15.0))
-                                        .text_color(theme.text_muted),
-                                )
-                                .child(div().flex_1().child("New session"))
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .text_color(theme.text_faint)
-                                        .child("Ctrl+N"),
-                                ),
-                        )
-                        .child(
-                            popover::menu_row(
-                                &theme,
-                                false,
-                                "global-search-folder",
-                                cx.entity_id(),
-                            )
-                            .id("global-search-folder")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.global_search_open = false;
-                                this.open_project_folder_picker(cx);
-                            }))
-                            .child(
-                                icon(icons::FOLDER)
-                                    .size(px(15.0))
-                                    .text_color(theme.text_muted),
-                            )
-                            .child(div().flex_1().child("Open folder"))
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(theme.text_faint)
-                                    .child("Ctrl+O"),
-                            ),
-                        )
-                        .child(
-                            div()
-                                .px(px(8.0))
-                                .pt(px(12.0))
-                                .pb(px(5.0))
-                                .text_size(px(11.0))
-                                .text_color(theme.text_faint)
-                                .child("Chats"),
-                        )
-                        .children(chats.into_iter().map(|(id, title)| {
-                            let row_id = id.clone();
-                            popover::menu_row(
-                                &theme,
-                                false,
-                                format!("global-search-chat-{id}"),
-                                cx.entity_id(),
-                            )
-                            .id(SharedString::from(format!("global-search-chat-{id}")))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.global_search_open = false;
-                                this.open_chat(row_id.clone(), cx);
-                            }))
-                            .child(
-                                icon(icons::CHAT_ROUND_LINE)
-                                    .size(px(15.0))
-                                    .text_color(theme.text_muted),
-                            )
-                            .child(div().flex_1().truncate().child(title))
-                            .into_any_element()
-                        })),
+                        .pt(px(12.0))
+                        .pb(px(5.0))
+                        .text_size(px(11.0))
+                        .text_color(theme.text_faint)
+                        .child("Chats"),
+                )
+                .children(chats.into_iter().enumerate().map(|(ix, (id, title))| {
+                    let row_id = id.clone();
+                    popover::menu_row(
+                        &theme,
+                        active == ix,
+                        format!("global-search-chat-{id}"),
+                        cx.entity_id(),
+                    )
+                    .id(SharedString::from(format!("global-search-chat-{id}")))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.global_search_open = false;
+                        this.open_chat(row_id.clone(), cx);
+                    }))
+                    .child(
+                        icon(icons::CHAT_ROUND_LINE)
+                            .size(px(15.0))
+                            .text_color(theme.text_muted),
+                    )
+                    .child(div().flex_1().truncate().child(title))
+                    .into_any_element()
+                }));
+            let settings_count = sections.len();
+            if !sections.is_empty() {
+                results = results.child(
+                    div()
+                        .px(px(8.0))
+                        .pt(px(12.0))
+                        .pb(px(5.0))
+                        .text_size(px(11.0))
+                        .text_color(theme.text_faint)
+                        .child("Settings"),
                 );
+                for (index, section) in sections.into_iter().enumerate() {
+                    let active_index = chat_count + index;
+                    results = results.child(
+                        popover::menu_row(
+                            &theme,
+                            active == active_index,
+                            format!("global-search-setting-{}", section.label()),
+                            cx.entity_id(),
+                        )
+                        .id(SharedString::from(format!(
+                            "global-search-setting-{}",
+                            section.label()
+                        )))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.global_search_open = false;
+                            this.open_settings(section, cx);
+                        }))
+                        .child(
+                            icon(section.nav_icon())
+                                .size(px(15.0))
+                                .text_color(theme.text_muted),
+                        )
+                        .child(div().flex_1().truncate().child(section.label())),
+                    );
+                }
+            }
+            if !anchors.is_empty() {
+                results = results.child(
+                    div()
+                        .px(px(8.0))
+                        .pt(px(12.0))
+                        .pb(px(5.0))
+                        .text_size(px(11.0))
+                        .text_color(theme.text_faint)
+                        .child("General settings"),
+                );
+                for (index, anchor) in anchors.into_iter().enumerate() {
+                    let active_index = chat_count + settings_count + index;
+                    results = results.child(
+                        popover::menu_row(
+                            &theme,
+                            active == active_index,
+                            format!("global-search-anchor-{}", anchor.label()),
+                            cx.entity_id(),
+                        )
+                        .id(SharedString::from(format!(
+                            "global-search-anchor-{}",
+                            anchor.label()
+                        )))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.global_search_open = false;
+                            this.open_general(anchor, cx);
+                        }))
+                        .child(
+                            icon(SettingsSection::General.nav_icon())
+                                .size(px(15.0))
+                                .text_color(theme.text_muted),
+                        )
+                        .child(div().flex_1().truncate().child(anchor.label())),
+                    );
+                }
+            }
+            if !query.is_empty() && destinations.is_empty() {
+                results = results.child(
+                    div()
+                        .px(px(16.0))
+                        .py(px(18.0))
+                        .text_size(px(12.0))
+                        .text_color(theme.text_muted)
+                        .child("No matching sessions or settings."),
+                );
+            }
+            // Settings/General rows live INSIDE the scroll container so an
+            // empty query's long unfiltered list stays reachable.
+            card = card.child(results);
             let backdrop = div()
                 .absolute()
                 .inset_0()

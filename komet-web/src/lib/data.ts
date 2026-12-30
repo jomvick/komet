@@ -79,63 +79,100 @@ export const faq = [
   },
 ];
 
-export const releases = [
+export type ChangelogCategory = "bugs" | "improvements" | "features";
+
+export const CHANGELOG_CATEGORY_ORDER: readonly ChangelogCategory[] = [
+  "bugs",
+  "improvements",
+  "features",
+] as const;
+
+export function isChangelogCategory(value: string): value is ChangelogCategory {
+  return (CHANGELOG_CATEGORY_ORDER as readonly string[]).includes(value);
+}
+
+export const CHANGELOG_CATEGORY_LABELS: Record<ChangelogCategory, string> = {
+  bugs: "Bugs",
+  improvements: "Improvements",
+  features: "Features",
+};
+
+export interface ChangelogEntry {
+  category: ChangelogCategory;
+  text: string;
+}
+
+export interface Release {
+  version: string;
+  date: string;
+  entries: ChangelogEntry[];
+}
+
+export function groupChangelogEntries(entries: readonly ChangelogEntry[]) {
+  return CHANGELOG_CATEGORY_ORDER.map((category) => ({
+    category,
+    label: CHANGELOG_CATEGORY_LABELS[category],
+    items: entries.filter((entry) => entry.category === category),
+  })).filter((group) => group.items.length > 0);
+}
+
+export const releases: Release[] = [
   {
     version: "v1.3.9",
     date: "Dec 12, 2026",
-    highlights: [
-      "Standalone threads and a device switcher for moving between machines",
-      "Local speech dictation for prompts",
-      "Browser history and profile import",
-      "Live quota for Antigravity via `agy usage --json`",
-      "Redesigned settings, theme controls and model picker",
-      "Project quick actions; simplified voice and shell navigation",
+    entries: [
+      { category: "features", text: "Standalone threads and a device switcher for moving between machines" },
+      { category: "features", text: "Local speech dictation for prompts" },
+      { category: "features", text: "Browser history and profile import" },
+      { category: "features", text: "Live quota for Antigravity via `agy usage --json`" },
+      { category: "improvements", text: "Redesigned settings, theme controls and model picker" },
+      { category: "improvements", text: "Project quick actions; simplified voice and shell navigation" },
     ],
   },
   {
     version: "v1.3.8",
     date: "Dec 6, 2026",
-    highlights: [
-      "Local automation workflows — scheduled and event-triggered runs with read-only and edit modes",
-      "Model selection and run history per automation",
-      "CodexBar-style usage pace and live usage motion",
-      "Sharper frames on HiDPI displays; fused model and traits pickers",
+    entries: [
+      { category: "features", text: "Local automation workflows — scheduled and event-triggered runs with read-only and edit modes" },
+      { category: "features", text: "Model selection and run history per automation" },
+      { category: "improvements", text: "CodexBar-style usage pace and live usage motion" },
+      { category: "improvements", text: "Sharper frames on HiDPI displays; fused model and traits pickers" },
     ],
   },
   {
     version: "v1.3.7",
     date: "Nov 27, 2026",
-    highlights: [
-      "Browser surface rewritten on CDP — downloads, network log, agent-driven browsing and user annotations",
-      "`komet sync migrate` drives the s2 → chat2 cutover on demand",
-      "Second chat, context surfaces and responsive panes",
+    entries: [
+      { category: "features", text: "Browser surface rewritten on CDP — downloads, network log, agent-driven browsing and user annotations" },
+      { category: "features", text: "`komet sync migrate` drives the s2 → chat2 cutover on demand" },
+      { category: "features", text: "Second chat, context surfaces and responsive panes" },
     ],
   },
   {
     version: "v1.3.6",
     date: "Nov 18, 2026",
-    highlights: [
-      "First-run onboarding flow",
-      "ASCII wallpaper and background effect controls",
-      "Settings consolidated into General, plus a dedicated Browser page",
-      "Account-aware local usage for all agents; native folder picker",
+    entries: [
+      { category: "features", text: "First-run onboarding flow" },
+      { category: "features", text: "ASCII wallpaper and background effect controls" },
+      { category: "improvements", text: "Settings consolidated into General, plus a dedicated Browser page" },
+      { category: "features", text: "Account-aware local usage for all agents; native folder picker" },
     ],
   },
   {
     version: "v1.3.5",
     date: "Nov 13, 2026",
-    highlights: [
-      "Opt-in semantic memory and predictive context",
-      "Multi-account switching for CLI providers with hardened login flows",
-      "Usage dashboard gauges, per-account attribution and quota history",
+    entries: [
+      { category: "features", text: "Opt-in semantic memory and predictive context" },
+      { category: "features", text: "Multi-account switching for CLI providers with hardened login flows" },
+      { category: "features", text: "Usage dashboard gauges, per-account attribution and quota history" },
     ],
   },
   {
     version: "v1.3.4",
     date: "Nov 10, 2026",
-    highlights: [
-      "Browser rewritten on CDP — Chrome headless plus screencast",
-      "Bounded CPU and RAM: wake channels, CDP parking, shared Chrome pool",
+    entries: [
+      { category: "features", text: "Browser rewritten on CDP — Chrome headless plus screencast" },
+      { category: "improvements", text: "Bounded CPU and RAM: wake channels, CDP parking, shared Chrome pool" },
     ],
   },
 ];

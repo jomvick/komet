@@ -4246,7 +4246,7 @@ async fn run_session(session: Session) {
         mut incoming,
         event_tx,
         controls,
-        request,
+        mut request,
         harness,
         agent_name,
         prompt_complete_extension,
@@ -4297,11 +4297,11 @@ async fn run_session(session: Session) {
             harness,
             &crate::ext::load_overlay(),
         );
-        let (session_id, session_response) = if let Some(resume) = &request.resume {
+        let (session_id, session_response, fresh_session) = if let Some(resume) = &request.resume {
             let mut load = session_params.clone();
             load["sessionId"] = Value::String(resume.clone());
             match request_draining(&client, &mut incoming, "session/load", load).await {
-                Ok(resp) => (resume.clone(), resp),
+                Ok(resp) => (resume.clone(), resp, false),
                 // A missing/foreign session falls back to a fresh one.
                 Err(e) => {
                     tracing::debug!(
@@ -4317,6 +4317,7 @@ async fn run_session(session: Session) {
                             .unwrap_or_default()
                             .to_owned(),
                         new,
+                        true,
                     )
                 }
             }
@@ -4328,6 +4329,7 @@ async fn run_session(session: Session) {
                     .unwrap_or_default()
                     .to_owned(),
                 new,
+                true,
             )
         };
         if session_id.is_empty() {
@@ -4493,13 +4495,14 @@ async fn run_session(session: Session) {
                 }
             }
         }
-        Ok::<(String, bool, Vec<SlashCommand>), HarnessError>((
+        Ok::<(String, bool, Vec<SlashCommand>, bool), HarnessError>((
             session_id,
             steer_ext,
             init_commands,
+            fresh_session,
         ))
     };
-    let (session_id, steer_ext, init_commands) = tokio::select! {
+    let (session_id, steer_ext, init_commands, fresh_session) = tokio::select! {
         res = tokio::time::timeout(handshake_timeout, setup) => {
             let res = res.unwrap_or_else(|_| {
                 // A hung handshake (agent waiting on a login it can never
@@ -4585,6 +4588,14 @@ async fn run_session(session: Session) {
             return;
         }
     };
+
+    // A rejected `session/load` starts a fresh session the engine never saw:
+    // it skipped the Komet environment block because the request carried a
+    // resume id. Inject it here, at the actual fresh-session boundary —
+    // idempotent, so a block the engine already added stays single.
+    if fresh_session {
+        crate::context::inject_komet_environment(&mut request, harness);
+    }
 
     let mut assistant_message_id = new_message_id();
     // Startup line: one info per run (harness, provider, model, session) so a

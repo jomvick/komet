@@ -2785,7 +2785,7 @@ impl BrowserSurface {
                                 .px(px(6.0))
                                 .flex()
                                 .items_center()
-                                .child(search),
+                                .child(div().flex_1().min_w_0().child(search)),
                             )
                         })
                         .when(panel.tab == PanelTab::History, |el| {

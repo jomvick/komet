@@ -8315,6 +8315,44 @@ mod tests {
         assert!(rows_for_entry(&noop, false, &mut parse).is_empty());
     }
 
+    #[test]
+    fn aborted_entry_omits_interrupted_banner_but_keeps_real_errors() {
+        let mut parse = |_: &str, text: &str| -> Arc<BlockTree> { Arc::new(parse_full(text)) };
+        let aborted = SessionMessageEntry {
+            id: "e-aborted".into(),
+            role: MessageRole::Assistant,
+            parts: vec![text_part("t1", "Partial response")],
+            created_at: 1,
+            device_id: "dev".into(),
+            status: Some(MessageStatus::Aborted),
+            continuation_of: None,
+        };
+        let rows = rows_for_entry(&aborted, false, &mut parse);
+        assert_eq!(rows.len(), 1);
+        assert!(
+            matches!(rows[0].kind, RowKind::Markdown { .. }),
+            "aborted turn should only render its content, not an interrupted banner"
+        );
+
+        let mut aborted_with_error = aborted;
+        aborted_with_error.id = "e-aborted-err".into();
+        aborted_with_error.parts.push(MessagePart::Error {
+            id: "err-1".into(),
+            message: "Rate limit exceeded".into(),
+            kind: komet_proto::ErrorKind::RateLimit,
+            detail: None,
+            retryable: true,
+            cause: None,
+            exit_code: None,
+        });
+        let rows = rows_for_entry(&aborted_with_error, false, &mut parse);
+        assert!(
+            rows.iter()
+                .any(|r| matches!(r.kind, RowKind::ErrorChip { .. })),
+            "genuine errors must still render their error chip"
+        );
+    }
+
     fn tool_part(id: &str, command: &str) -> MessagePart {
         MessagePart::Tool {
             id: id.into(),

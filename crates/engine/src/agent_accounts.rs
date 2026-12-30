@@ -78,6 +78,7 @@ const CLAUDE_TOKEN_URL: &str = "https://console.anthropic.com/v1/oauth/token";
 const CLAUDE_PROFILE_URL: &str = "https://api.anthropic.com/api/oauth/profile";
 const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+const GROK_USAGE_URL: &str = "https://cli-chat-proxy.grok.com/v1/billing?format=credits";
 const COPILOT_USAGE_URL: &str =
     "https://api.github.com/users/{username}/settings/billing/ai_credit/usage";
 // Cursor's usage dashboard API — returns `{usage: {requestCount, requestLimit,
@@ -5402,6 +5403,7 @@ impl AgentAccounts {
         let usage = match harness {
             HarnessId::ClaudeCode => self.claude_usage(slot, is_active).await,
             HarnessId::Codex => self.codex_usage(slot, is_active).await,
+            HarnessId::Grok => self.grok_usage().await,
             HarnessId::Antigravity => self.antigravity_usage(slot, is_active).await,
             HarnessId::Cursor => self.cursor_usage(slot, is_active).await,
             HarnessId::Copilot => self.copilot_usage(slot).await,
@@ -5568,6 +5570,29 @@ impl AgentAccounts {
             .await
             .ok()?;
         let windows = parse_codex_usage_response(&body);
+        (!windows.is_empty()).then_some(windows)
+    }
+
+    async fn grok_usage(&self) -> Option<Vec<AgentUsageWindow>> {
+        let auth: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&self.inner.config.cli_files.grok_auth).ok()?,
+        )
+        .ok()?;
+        let token = grok_access_token(&auth)?;
+        let body: serde_json::Value = self
+            .inner
+            .http
+            .get(GROK_USAGE_URL)
+            .bearer_auth(token)
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?
+            .json()
+            .await
+            .ok()?;
+        let windows = parse_grok_usage_response(&body);
         (!windows.is_empty()).then_some(windows)
     }
 
@@ -6234,6 +6259,50 @@ impl AgentAccounts {
         }
         Some(access_token)
     }
+}
+
+/// The one Grok `auth.json` entry both account identity and usage probing
+/// must share. `auth.json` maps `issuer::client_id` to login entries; the
+/// live login is the newest `create_time` among `auth.x.ai` entries that
+/// carry an email. Splitting the rules (identity vs token) let the billing
+/// probe send one account's token while caching under another account's key.
+fn grok_auth_entry(auth: &serde_json::Value) -> Option<&serde_json::Value> {
+    let mut best: Option<(&serde_json::Value, &str)> = None;
+    for (issuer, entry) in auth.as_object()? {
+        if !issuer.contains("auth.x.ai") {
+            continue;
+        }
+        let has_email = entry
+            .get("email")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|email| !email.is_empty());
+        if !has_email {
+            continue;
+        }
+        let created = entry
+            .get("create_time")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        // Strict `>` keeps the first entry on a `create_time` tie, matching
+        // the historical identity selection.
+        if best.is_none_or(|(_, best_created)| created > best_created) {
+            best = Some((entry, created));
+        }
+    }
+    best.map(|(entry, _)| entry)
+}
+
+fn grok_access_token(auth: &serde_json::Value) -> Option<&str> {
+    let entry = grok_auth_entry(auth)?;
+    entry
+        .get("key")
+        .or_else(|| entry.get("access_token"))
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            entry
+                .pointer("/token/access_token")
+                .and_then(serde_json::Value::as_str)
+        })
 }
 
 fn antigravity_slot_access_token(credentials: &serde_json::Value) -> Option<String> {
@@ -7051,6 +7120,46 @@ fn parse_codex_usage_response(body: &serde_json::Value) -> Vec<AgentUsageWindow>
     windows
 }
 
+fn parse_grok_usage_response(body: &serde_json::Value) -> Vec<AgentUsageWindow> {
+    // The billing endpoint nests the payload under `config`; accept the
+    // top-level shape too for older/proxied responses.
+    let body = body.get("config").unwrap_or(body);
+    let period = body.get("currentPeriod");
+    let end = period.and_then(|period| {
+        ["end", "endTime", "endsAt"]
+            .into_iter()
+            .find_map(|key| parse_when(period.get(key)))
+    });
+    if let Some(used) = body.get("creditUsagePercent").and_then(json_f64) {
+        return vec![AgentUsageWindow {
+            label: period
+                .and_then(|period| period.get("type"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("Plan")
+                .to_string(),
+            used_fraction: (used / 100.0).clamp(0.0, 1.0) as f32,
+            resets_at: end,
+            display_value: None,
+            window_seconds: None,
+        }];
+    }
+    if let (Some(used), Some(limit)) = (
+        body.pointer("/monthlyCredits/used").and_then(json_f64),
+        body.pointer("/monthlyCredits/limit").and_then(json_f64),
+    ) && limit > 0.0
+    {
+        vec![AgentUsageWindow {
+            label: "Month".into(),
+            used_fraction: (used / limit).clamp(0.0, 1.0) as f32,
+            resets_at: end,
+            display_value: None,
+            window_seconds: None,
+        }]
+    } else {
+        Vec::new()
+    }
+}
+
 /// Cursor `/api/usage` → request-count and token-count meters.
 ///
 /// Response shape (as of 2026-09):
@@ -7250,24 +7359,9 @@ fn parse_grok_auth(auth: &serde_json::Value) -> Option<Detected> {
     // browser login's. Map order is alphabetical, NOT recency, so picking the
     // first entry could detect the stale account and adopt the login into the
     // wrong slot. The entry with the newest `create_time` is the live login.
-    let mut best: Option<(&serde_json::Value, &str)> = None;
-    for entry in auth.as_object()?.values() {
-        let has_email = entry
-            .get("email")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|email| !email.is_empty());
-        if !has_email {
-            continue;
-        }
-        let created = entry
-            .get("create_time")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-        if best.is_none_or(|(_, best_created)| created > best_created) {
-            best = Some((entry, created));
-        }
-    }
-    let (entry, _) = best?;
+    // Identity and the usage token must resolve the SAME entry — see
+    // `grok_auth_entry`.
+    let entry = grok_auth_entry(auth)?;
     let email = entry
         .get("email")
         .and_then(serde_json::Value::as_str)
@@ -8541,6 +8635,100 @@ mod tests {
             }))
             .is_none()
         );
+    }
+
+    #[test]
+    fn grok_usage_maps_provider_credit_percent_and_reset() {
+        let windows = parse_grok_usage_response(&serde_json::json!({
+            "creditUsagePercent": 42,
+            "currentPeriod": {"type": "weekly", "end": "2026-12-31T00:00:00Z"}
+        }));
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].label, "weekly");
+        assert!((windows[0].used_fraction - 0.42).abs() < 0.001);
+        assert!(windows[0].resets_at.is_some());
+    }
+
+    #[test]
+    fn grok_usage_unwraps_the_config_object() {
+        let windows = parse_grok_usage_response(&serde_json::json!({
+            "config": {
+                "creditUsagePercent": 17,
+                "currentPeriod": {"type": "monthly", "end": "2027-01-01T00:00:00Z"}
+            }
+        }));
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].label, "monthly");
+        assert!((windows[0].used_fraction - 0.17).abs() < 0.001);
+    }
+
+    #[test]
+    fn grok_usage_reads_monthly_credits() {
+        let windows = parse_grok_usage_response(&serde_json::json!({
+            "monthlyCredits": {"used": 25, "limit": 100}
+        }));
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].label, "Month");
+        assert!((windows[0].used_fraction - 0.25).abs() < 0.001);
+    }
+
+    #[test]
+    fn grok_usage_uses_the_newest_xai_login_token() {
+        let auth = serde_json::json!({
+            "https://auth.x.ai::old": {
+                "email": "old@b.c",
+                "access_token": "old",
+                "create_time": "2026-01-01T00:00:00Z"
+            },
+            "https://auth.x.ai::new": {
+                "email": "new@b.c",
+                "key": "cli-key",
+                "create_time": "2026-06-01T00:00:00Z"
+            },
+            "https://other.example::wrong": {
+                "email": "wrong@b.c",
+                "access_token": "wrong",
+                "create_time": "2026-12-01T00:00:00Z"
+            }
+        });
+        assert_eq!(grok_access_token(&auth), Some("cli-key"));
+    }
+
+    #[test]
+    fn grok_identity_and_token_pick_the_same_entry() {
+        // The newest x.ai entry has no email (device-auth login): identity
+        // must NOT fall back to it, and the token must come from the same
+        // entry the identity resolves.
+        let auth = serde_json::json!({
+            "https://auth.x.ai::newest-no-email": {
+                "access_token": "no-email-token",
+                "create_time": "2026-12-01T00:00:00Z"
+            },
+            "https://auth.x.ai::older": {
+                "email": "a@b.c", "user_id": "u-1",
+                "access_token": "older-token",
+                "create_time": "2026-01-01T00:00:00Z"
+            }
+        });
+        let detected = parse_grok_auth(&auth).expect("grok identity");
+        assert_eq!(detected.profile.email, "a@b.c");
+        assert_eq!(grok_access_token(&auth), Some("older-token"));
+
+        // Equal `create_time`: identity keeps the first entry in key order,
+        // and the token must follow the same entry.
+        let tied = serde_json::json!({
+            "https://auth.x.ai::aaa": {
+                "email": "first@b.c", "access_token": "first-token",
+                "create_time": "2026-06-01T00:00:00Z"
+            },
+            "https://auth.x.ai::zzz": {
+                "email": "second@b.c", "access_token": "second-token",
+                "create_time": "2026-06-01T00:00:00Z"
+            }
+        });
+        let detected = parse_grok_auth(&tied).expect("tied grok identity");
+        assert_eq!(detected.profile.email, "first@b.c");
+        assert_eq!(grok_access_token(&tied), Some("first-token"));
     }
 
     #[test]

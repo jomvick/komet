@@ -212,6 +212,7 @@ pub mod antigravity;
 pub mod capabilities;
 pub mod claude;
 pub mod codex;
+pub mod context;
 pub mod cursor;
 pub mod errors;
 pub mod ext;

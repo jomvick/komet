@@ -37,7 +37,18 @@ mod tests {
                         .child(div().w(px(72.0)).h(px(24.0)))
                         .child(div().w(px(72.0)).h(px(24.0)))
                         .child(div().w(px(72.0)).h(px(24.0)))
-                        .child(field("browser-search-field", 200.0, 96.0, 200.0).h(px(24.0)))
+                        .child(
+                            field("browser-search-field", 200.0, 96.0, 200.0)
+                                .h(px(24.0))
+                                .child(
+                                    div().flex_1().min_w_0().child(
+                                        div()
+                                            .debug_selector(|| "browser-search-content".into())
+                                            .w_full()
+                                            .h(px(18.0)),
+                                    ),
+                                ),
+                        )
                         .child(div().w(px(72.0)).h(px(24.0))),
                 )
                 .child(
@@ -50,7 +61,18 @@ mod tests {
                         .child(div().w(px(96.0)).h(px(30.0)))
                         .child(div().w(px(64.0)).h(px(30.0)))
                         .child(div().w(px(96.0)).h(px(30.0)))
-                        .child(field("providers-search-field", 190.0, 120.0, 190.0).h(px(30.0))),
+                        .child(
+                            field("providers-search-field", 190.0, 120.0, 190.0)
+                                .h(px(30.0))
+                                .child(
+                                    div().flex_1().min_w_0().child(
+                                        div()
+                                            .debug_selector(|| "providers-search-content".into())
+                                            .w_full()
+                                            .h(px(18.0)),
+                                    ),
+                                ),
+                        ),
                 )
         }
     }
@@ -72,6 +94,25 @@ mod tests {
             assert!(
                 bounds.bottom() <= px(160.0),
                 "{id} is outside the window: {bounds:?}"
+            );
+        }
+        for (content, field) in [
+            ("browser-search-content", "browser-search-field"),
+            ("providers-search-content", "providers-search-field"),
+        ] {
+            let content_bounds = visual
+                .debug_bounds(content)
+                .expect("search content was rendered");
+            let field_bounds = visual
+                .debug_bounds(field)
+                .expect("search field was rendered");
+            assert!(
+                content_bounds.left() >= field_bounds.left(),
+                "{content} escapes left: {content_bounds:?}"
+            );
+            assert!(
+                content_bounds.right() <= field_bounds.right(),
+                "{content} is clipped: {content_bounds:?}"
             );
         }
     }

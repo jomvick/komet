@@ -53,6 +53,19 @@ impl AntigravityHarness {
         Self::new().resolve_executable().ok()
     }
 
+    /// Catalog for run-time model-id resolution: the fresh in-session live
+    /// cache when present, else the curated static list. Never probes — a
+    /// cold `agy models` spawn must not delay a run the engine already
+    /// validated.
+    async fn resolution_catalog(&self) -> Vec<Model> {
+        if let Some((at, models)) = self.models.lock().await.as_ref()
+            && at.elapsed() < std::time::Duration::from_secs(60)
+        {
+            return models.clone();
+        }
+        catalog::static_models()
+    }
+
     fn resolve_executable(&self) -> Result<PathBuf, HarnessError> {
         if let Some(path) = &self.executable {
             return Ok(path.clone());
@@ -300,10 +313,16 @@ impl Harness for AntigravityHarness {
         if let Some(conversation) = request.resume.as_deref().filter(|id| !id.is_empty()) {
             command.args(["--conversation", conversation]);
         }
-        let model = match request.model.as_deref() {
-            Some(m) if !m.is_empty() => m,
-            _ => catalog::default_model(),
+        let requested = match request.model.as_deref() {
+            Some(m) if !m.is_empty() => m.to_string(),
+            _ => catalog::default_model().to_string(),
         };
+        // Variant families carry effort in the model id (`gemini-3.1-pro` +
+        // High → `gemini-3.1-pro-high`). The engine validated the FAMILY id
+        // against the live catalog; translate to the wire id here. The
+        // catalog is cache/static only — `run` must not block on `agy models`.
+        let catalog = self.resolution_catalog().await;
+        let model = catalog::wire_model_id(&catalog, &requested, request.reasoning);
         if model != catalog::default_model() {
             command.args(["--model", model]);
         }
