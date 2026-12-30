@@ -1160,9 +1160,11 @@ impl Pickers {
             return;
         }
         let force = load == ModelsLoad::Force;
-        if force || !matches!(self.models.get(&harness), Some(Loadable::Ready(_))) {
-            self.models.insert(harness, Loadable::Loading);
-        }
+        // Engine check BEFORE the Loading insert: the picker renders (and
+        // prefetches) while the engine is still bootstrapping — marking the
+        // slot Loading here without firing the RPC would wedge it forever,
+        // since every later Fill early-returns on `contains_key` (eternal
+        // skeleton, user report). An absent slot simply retries next render.
         let Some(engine) = self.engine(cx) else {
             if force {
                 self.models
@@ -1171,6 +1173,9 @@ impl Pickers {
             }
             return;
         };
+        if force || !matches!(self.models.get(&harness), Some(Loadable::Ready(_))) {
+            self.models.insert(harness, Loadable::Loading);
+        }
         let target = self.space_target(cx);
         let started = std::time::Instant::now();
         cx.spawn(async move |this, cx| {
