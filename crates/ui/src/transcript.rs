@@ -2219,9 +2219,8 @@ fn format_kb(bytes: u64) -> String {
 // Working indicator flavour (pure; rendered by the shell strip)
 // ---------------------------------------------------------------------------
 
-/// Rotating flavour vocabulary (20 words / 7s, seeded per chat).
-pub const FLAVOUR_WORDS: [&str; 20] = [
-    "Thinking",
+/// Rotating flavour vocabulary (19 words / 7s, seeded per chat).
+pub const FLAVOUR_WORDS: [&str; 19] = [
     "Pondering",
     "Scheming",
     "Brewing",
@@ -2612,9 +2611,6 @@ pub struct Transcript {
     /// Deliberately NOT cleared on chat switch: refs are chat-qualified and a
     /// fetched blob stays valid.
     blob_details: HashMap<SharedString, BlobFetch>,
-    /// Whether this turn has emitted reasoning. The provider text is never
-    /// retained or shown; the transcript only displays a generic activity row.
-    reasoning_active: bool,
     /// Ephemeral tool output per running tool (`WatchActivity`), keyed by the
     /// doc part id. The engine already coalesced it into one tail per tool, so
     /// a frame REPLACES the previous value. Rendered only inside an open chip
@@ -2644,11 +2640,6 @@ pub struct Transcript {
     /// The chat the live-output watch belongs to (`None` = no watch running).
     activity_chat: Option<String>,
     activity_task: Option<Task<()>>,
-    /// The chat the live reasoning belongs to (`None` = no watch running).
-    reasoning_chat: Option<String>,
-    /// The live reasoning subscription task. Dropped on chat switch, which
-    /// cancels the server-side stream like every other watch in this file.
-    reasoning_task: Option<Task<()>>,
     /// Per-tool journal detail (issue #10, complement of #31), keyed
     /// `{chatId}/{partId}`: request/response rebuilt from the run journal
     /// via `GetToolDetail`. `Unavailable` renders nothing — the chip falls
@@ -2823,7 +2814,6 @@ impl Transcript {
             attachment_loads: HashMap::new(),
             attachment_retries: HashMap::new(),
             blob_details: HashMap::new(),
-            reasoning_active: false,
             tool_progress: HashMap::new(),
             shell_tails: Vec::new(),
             subagent_live: HashMap::new(),
@@ -2831,8 +2821,6 @@ impl Transcript {
             working_orb,
             activity_chat: None,
             activity_task: None,
-            reasoning_chat: None,
-            reasoning_task: None,
             journal_details: HashMap::new(),
             compaction_recaps: HashMap::new(),
             todo_cursor: None,
@@ -2887,7 +2875,6 @@ impl Transcript {
         self.rows.clear();
         self.rail_pairs = None;
         self.list.reset(0);
-        self.stop_reasoning();
         self.stop_activity();
         self.sync(cx);
         cx.notify();
@@ -2915,7 +2902,6 @@ impl Transcript {
         self.veils.clear();
         self.shell_tails.clear();
         self.list.reset(0);
-        self.stop_reasoning();
         self.stop_activity();
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             cx.notify();
@@ -3732,12 +3718,8 @@ impl Transcript {
             self.live_parsers.clear();
             self.tree_cache.clear();
             self.folds.clear();
-            // A chat switch drops the live reasoning watch: its stream
-            // belongs to the previous chat (same rule as every watch here —
-            // dropping the task cancels the subscription).
-            self.stop_reasoning();
-            // …and the live tool-output watch with it: its frames are keyed by
-            // the previous chat's tool ids.
+            // A chat switch drops the live tool-output watch: its frames are
+            // keyed by the previous chat's tool ids.
             self.stop_activity();
             // The shell panel's tails are chat-qualified keys too — a new chat
             // must not inherit the previous one's command output.
@@ -3944,10 +3926,8 @@ impl Transcript {
             }
             self.spring_kick = true;
         }
-        // Live reasoning watch follows the selected chat's Working state:
+        // Live tool-output watch follows the selected chat's Working state:
         // starts it mid-turn, clears it at Done, never subscribes otherwise.
-        self.maybe_start_reasoning(cx);
-        // Same lifecycle for the live tool-output watch (Task 7).
         self.maybe_start_activity(cx);
         cx.notify();
     }
@@ -4235,123 +4215,6 @@ impl Transcript {
         SharedString::from(format!("{chat_id}/recap/{compaction_id}"))
     }
 
-    /// Drop the live reasoning subscription and clear its text (chat switch,
-    /// end of turn, unmount-equivalent paths). Render-local like `folds`.
-    fn stop_reasoning(&mut self) {
-        self.reasoning_task = None;
-        self.reasoning_chat = None;
-        self.reasoning_active = false;
-    }
-
-    /// Start the live reasoning watch (issue #31) when the selected chat is
-    /// Working and no watch runs for it; clear the text when the turn ended.
-    /// Called from [`Self::sync`]: guarded so a frame never restarts a live
-    /// watch, and never subscribes for a finished chat.
-    fn maybe_start_reasoning(&mut self, cx: &mut Context<Self>) {
-        let Some(chat_id) = self.chat_id.clone() else {
-            if self.reasoning_active || self.reasoning_task.is_some() {
-                self.stop_reasoning();
-            }
-            return;
-        };
-        let working = self
-            .state
-            .read(cx)
-            .indicator_for(&chat_id, chrono::Utc::now())
-            == crate::state::Indicator::Working;
-        if !working {
-            if self.reasoning_active || self.reasoning_task.is_some() {
-                self.stop_reasoning();
-                cx.notify();
-            }
-            return;
-        }
-        if self.reasoning_chat.as_deref() == Some(chat_id.as_str()) {
-            return;
-        }
-        let Some(engine) = self.state.read(cx).engine().cloned() else {
-            return;
-        };
-        let target = {
-            let state = self.state.read(cx);
-            state
-                .selected_chat_row()
-                .and_then(|chat| state.rpc_target_for_device(&chat.device_id))
-        };
-        self.reasoning_task = None;
-        self.reasoning_chat = Some(chat_id.clone());
-        self.reasoning_active = false;
-        let task = cx.spawn(async move |this, cx| {
-            const RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
-            loop {
-                let mut payload = serde_json::json!({ "chatId": chat_id });
-                if let Some(target) = target.clone()
-                    && let Some(obj) = payload.as_object_mut()
-                {
-                    obj.insert(
-                        "targetDeviceId".to_string(),
-                        serde_json::Value::String(target),
-                    );
-                }
-                let mut rx = match engine
-                    .client()
-                    .subscribe(komet_rpc::methods::WATCH_REASONING, payload)
-                    .await
-                {
-                    Ok(rx) => rx,
-                    Err(_) => {
-                        cx.background_executor().timer(RETRY_DELAY).await;
-                        let alive = this
-                            .update(cx, |this, _| {
-                                this.reasoning_chat.as_deref() == Some(chat_id.as_str())
-                            })
-                            .unwrap_or(false);
-                        if !alive {
-                            return;
-                        }
-                        continue;
-                    }
-                };
-                while let Some(value) = rx.recv().await {
-                    let alive = this
-                        .update(cx, |this, cx| {
-                            if this.reasoning_chat.as_deref() != Some(chat_id.as_str()) {
-                                return false;
-                            }
-                            if value
-                                .get("text")
-                                .and_then(|text| text.as_str())
-                                .is_some_and(|text| !text.is_empty())
-                            {
-                                this.reasoning_active = true;
-                                cx.notify();
-                            }
-                            true
-                        })
-                        .unwrap_or(false);
-                    if !alive {
-                        return;
-                    }
-                }
-                // Stream ended: the turn is Done (the server closes the
-                // stream there) — clear the block and stop, no resubscribe.
-                let cleared = this
-                    .update(cx, |this, cx| {
-                        if this.reasoning_chat.as_deref() == Some(chat_id.as_str()) {
-                            this.stop_reasoning();
-                            cx.notify();
-                        }
-                    })
-                    .is_ok();
-                if !cleared {
-                    return;
-                }
-                return;
-            }
-        });
-        self.reasoning_task = Some(task);
-    }
-
     /// The device that ran the selected chat, when it is not this machine: the
     /// `targetDeviceId` every live watch sends so the host answers from its own
     /// journal. `None` for a local chat (and for a new-chat canvas).
@@ -4407,8 +4270,7 @@ impl Transcript {
     }
 
     /// Start the live tool-output watch (transparency plan Task 7) while the
-    /// selected chat has a run going; clear it when the turn ends. Mirrors
-    /// [`Self::maybe_start_reasoning`], with a bounded retry budget: an older
+    /// selected chat has a run going; clear it when the turn ends. An older
     /// engine on the other end of a relay simply has no `WatchActivity`
     /// method, and a permanently re-subscribing loop would be pure churn.
     fn maybe_start_activity(&mut self, cx: &mut Context<Self>) {
@@ -4988,42 +4850,6 @@ impl Transcript {
         )
     }
 
-    /// Show activity without exposing the provider's private reasoning text.
-    fn render_reasoning_block(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.reasoning_active {
-            return None;
-        }
-        let theme = Theme::of(cx).clone();
-        Some(
-            div()
-                .w_full()
-                .flex()
-                .child(
-                    div()
-                        .h(px(TOOL_ACTIVITY_HEADER_HEIGHT))
-                        .px(px(4.0))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(9.0))
-                        .child(
-                            crate::icons::icon(crate::icons::THINKING)
-                                .size(px(14.0))
-                                .text_color(theme.text_muted),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .text_size(px(10.5))
-                                .text_color(theme.text_muted)
-                                .child(SharedString::from("Thinking…")),
-                        ),
-                )
-                .into_any_element(),
-        )
-    }
-
     /// The agent-switch line above a user bubble: brand marks only (zcode's
     /// "agent → agent" divider), with the stored labels as the fallback for
     /// markers written before harness slugs existed.
@@ -5232,12 +5058,6 @@ impl Transcript {
         let trailer = (ix + 1 == self.rows.len())
             .then(|| self.render_working_trailer(cx))
             .flatten();
-        // Live reasoning (issue #31) rides just above the loader: muted,
-        // italic, gone at Done. Render-local state — never doc-derived.
-        let reasoning = (ix + 1 == self.rows.len())
-            .then(|| self.render_reasoning_block(cx))
-            .flatten();
-
         let inner: AnyElement = match &row.kind {
             RowKind::User {
                 text,
@@ -5604,7 +5424,6 @@ impl Transcript {
                     .min_w_0()
                     .child(inner)
                     .children(strip)
-                    .children(reasoning)
                     .children(trailer),
             )
             .into_any_element()
