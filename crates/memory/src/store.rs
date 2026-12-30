@@ -3239,6 +3239,69 @@ fn delete_fts_rows(conn: &Connection, ids: &[i64]) -> Result<(), MemoryError> {
 
 // ── schema ────────────────────────────────────────────────────────────────
 
+/// The v9 schema objects — compaction rollups (#123), composite hot-path
+/// indexes, and the durable coordination tables (claims + messages). Every
+/// statement is `IF NOT EXISTS`, so the v10 heal migration re-runs this
+/// batch verbatim on databases stamped 9 before the tables landed.
+const SCHEMA_V9: &str = "CREATE INDEX IF NOT EXISTS idx_memory_events_project_agent_time
+           ON memory_events(project_id, agent, occurred_at_ms DESC);
+         CREATE INDEX IF NOT EXISTS idx_memory_events_project_kind_time
+           ON memory_events(project_id, kind, occurred_at_ms DESC);
+
+         CREATE TABLE IF NOT EXISTS memory_rollups (
+           project_id TEXT NOT NULL,
+           chat_id TEXT NOT NULL,
+           agent TEXT NOT NULL,
+           kind TEXT NOT NULL,
+           tool_name TEXT NOT NULL DEFAULT '',
+           relative_path TEXT NOT NULL DEFAULT '',
+           bucket_day INTEGER NOT NULL,
+           count INTEGER NOT NULL DEFAULT 0,
+           error_count INTEGER NOT NULL DEFAULT 0,
+           first_ms INTEGER NOT NULL,
+           last_ms INTEGER NOT NULL,
+           last_outcome TEXT,
+           total_input_tokens INTEGER NOT NULL DEFAULT 0,
+           total_output_tokens INTEGER NOT NULL DEFAULT 0,
+           total_duration_ms INTEGER NOT NULL DEFAULT 0,
+           PRIMARY KEY(project_id, chat_id, agent, kind, tool_name, relative_path, bucket_day)
+         );
+         CREATE INDEX IF NOT EXISTS idx_memory_rollups_project_last
+           ON memory_rollups(project_id, last_ms DESC);
+
+         CREATE TABLE IF NOT EXISTS memory_claims (
+           project_id TEXT NOT NULL,
+           run_id TEXT NOT NULL,
+           chat_id TEXT NOT NULL DEFAULT '',
+           agent TEXT NOT NULL,
+           claim_key TEXT NOT NULL,
+           paths_json TEXT NOT NULL DEFAULT '[]',
+           intent TEXT NOT NULL DEFAULT '',
+           mode TEXT NOT NULL DEFAULT 'advisory' CHECK(mode IN ('advisory', 'exclusive')),
+           created_at_ms INTEGER NOT NULL,
+           updated_at_ms INTEGER NOT NULL,
+           expires_at_ms INTEGER NOT NULL,
+           PRIMARY KEY(project_id, run_id, claim_key)
+         );
+         CREATE INDEX IF NOT EXISTS idx_memory_claims_project_expires
+           ON memory_claims(project_id, expires_at_ms);
+
+         CREATE TABLE IF NOT EXISTS memory_messages (
+           id INTEGER PRIMARY KEY,
+           project_id TEXT NOT NULL,
+           from_run_id TEXT NOT NULL,
+           from_agent TEXT NOT NULL,
+           to_agent TEXT,
+           to_run_id TEXT,
+           kind TEXT NOT NULL DEFAULT 'note',
+           paths_json TEXT NOT NULL DEFAULT '[]',
+           body TEXT NOT NULL,
+           created_at_ms INTEGER NOT NULL,
+           expires_at_ms INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_memory_messages_project_time
+           ON memory_messages(project_id, created_at_ms DESC);";
+
 fn migrate(conn: &mut Connection) -> Result<(), MemoryError> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if version < 1 {
@@ -3462,67 +3525,17 @@ fn migrate(conn: &mut Connection) -> Result<(), MemoryError> {
     if version < 9 {
         // v9: memory compaction rollups (#123), composite hot-path indexes,
         // and durable multi-agent coordination tables (claims + messages).
-        conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_memory_events_project_agent_time
-               ON memory_events(project_id, agent, occurred_at_ms DESC);
-             CREATE INDEX IF NOT EXISTS idx_memory_events_project_kind_time
-               ON memory_events(project_id, kind, occurred_at_ms DESC);
-
-             CREATE TABLE IF NOT EXISTS memory_rollups (
-               project_id TEXT NOT NULL,
-               chat_id TEXT NOT NULL,
-               agent TEXT NOT NULL,
-               kind TEXT NOT NULL,
-               tool_name TEXT NOT NULL DEFAULT '',
-               relative_path TEXT NOT NULL DEFAULT '',
-               bucket_day INTEGER NOT NULL,
-               count INTEGER NOT NULL DEFAULT 0,
-               error_count INTEGER NOT NULL DEFAULT 0,
-               first_ms INTEGER NOT NULL,
-               last_ms INTEGER NOT NULL,
-               last_outcome TEXT,
-               total_input_tokens INTEGER NOT NULL DEFAULT 0,
-               total_output_tokens INTEGER NOT NULL DEFAULT 0,
-               total_duration_ms INTEGER NOT NULL DEFAULT 0,
-               PRIMARY KEY(project_id, chat_id, agent, kind, tool_name, relative_path, bucket_day)
-             );
-             CREATE INDEX IF NOT EXISTS idx_memory_rollups_project_last
-               ON memory_rollups(project_id, last_ms DESC);
-
-             CREATE TABLE IF NOT EXISTS memory_claims (
-               project_id TEXT NOT NULL,
-               run_id TEXT NOT NULL,
-               chat_id TEXT NOT NULL DEFAULT '',
-               agent TEXT NOT NULL,
-               claim_key TEXT NOT NULL,
-               paths_json TEXT NOT NULL DEFAULT '[]',
-               intent TEXT NOT NULL DEFAULT '',
-               mode TEXT NOT NULL DEFAULT 'advisory' CHECK(mode IN ('advisory', 'exclusive')),
-               created_at_ms INTEGER NOT NULL,
-               updated_at_ms INTEGER NOT NULL,
-               expires_at_ms INTEGER NOT NULL,
-               PRIMARY KEY(project_id, run_id, claim_key)
-             );
-             CREATE INDEX IF NOT EXISTS idx_memory_claims_project_expires
-               ON memory_claims(project_id, expires_at_ms);
-
-             CREATE TABLE IF NOT EXISTS memory_messages (
-               id INTEGER PRIMARY KEY,
-               project_id TEXT NOT NULL,
-               from_run_id TEXT NOT NULL,
-               from_agent TEXT NOT NULL,
-               to_agent TEXT,
-               to_run_id TEXT,
-               kind TEXT NOT NULL DEFAULT 'note',
-               paths_json TEXT NOT NULL DEFAULT '[]',
-               body TEXT NOT NULL,
-               created_at_ms INTEGER NOT NULL,
-               expires_at_ms INTEGER NOT NULL
-             );
-             CREATE INDEX IF NOT EXISTS idx_memory_messages_project_time
-               ON memory_messages(project_id, created_at_ms DESC);
-             PRAGMA user_version = 9;",
-        )?;
+        conn.execute_batch(SCHEMA_V9)?;
+        conn.execute_batch("PRAGMA user_version = 9;")?;
+    }
+    if version < 10 {
+        // v10: heal databases stamped `user_version = 9` by a build whose v9
+        // batch predated the rollup/claims/messages tables — `version < 9`
+        // never ran for them and writers hit "no such table: memory_claims".
+        // SCHEMA_V9 is fully idempotent (every statement is IF NOT EXISTS),
+        // so on a complete v9 database this is a no-op.
+        conn.execute_batch(SCHEMA_V9)?;
+        conn.execute_batch("PRAGMA user_version = 10;")?;
     }
     // Databases created while the optional embeddings tier existed may carry
     // triggers that reference its vector table. That module is gone, so such
@@ -4971,11 +4984,11 @@ mod tests {
     #[test]
     fn usage_metrics_aggregate_per_day_and_tool() {
         let (svc, _dir) = svc();
-        // Fresh databases migrate straight to v9 (rollups + durable coord tables).
+        // Fresh databases migrate straight to v10 (v9 objects + heal pass).
         let version: i64 = lock(&svc.conn)
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 9);
+        assert_eq!(version, 10);
 
         let now = now_ms();
         svc.bump_metric("p_test", "claude-code", "call.memory.search", 1, now)
@@ -5005,6 +5018,39 @@ mod tests {
                 ("call.memory.why".to_string(), 1),
             ]
         );
+    }
+
+    #[test]
+    fn v9_stamp_without_coordination_tables_is_healed() {
+        // A dev build stamped user_version=9 before the v9 batch gained the
+        // rollup/claims/messages tables; `version < 9` then never ran for
+        // that database and writers failed with "no such table". v10 replays
+        // the idempotent batch.
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = Connection::open(dir.path().join("heal.sqlite")).unwrap();
+        migrate(&mut conn).unwrap();
+        conn.execute_batch(
+            "DROP TABLE memory_claims;
+             DROP TABLE memory_messages;
+             DROP TABLE memory_rollups;
+             PRAGMA user_version = 9;",
+        )
+        .unwrap();
+        migrate(&mut conn).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 10);
+        for table in ["memory_claims", "memory_messages", "memory_rollups"] {
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    [table],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(exists, 1, "{table} missing after the v10 heal");
+        }
     }
 
     #[test]
