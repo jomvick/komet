@@ -398,6 +398,12 @@ struct CompactionSummaryParams {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct CompactSessionParams {
+    chat_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct SubagentWatchParams {
     chat_id: String,
     parent_tool_use_id: String,
@@ -2476,6 +2482,7 @@ fn forwardable(method: &str) -> bool {
             // The recap lives in the host's run journal, so the fetch has to
             // reach the host rather than answer empty on the asking device.
             | methods::GET_COMPACTION_SUMMARY
+            | methods::COMPACT_SESSION
             // Repos/worktrees/folders are device-local filesystem state.
             | methods::LIST_REPOS
             | methods::ADD_REPO
@@ -3574,6 +3581,14 @@ impl RpcService for EngineRpc {
                     .sessions
                     .compaction_summary(&p.chat_id, &p.compaction_id);
                 RpcReply::value(&compaction_summary_reply(summary))
+            }
+            methods::COMPACT_SESSION => {
+                let p: CompactSessionParams = parse_params(params)?;
+                let reply = self
+                    .sessions
+                    .compact_session(&p.chat_id)
+                    .map_err(RpcError::Failed)?;
+                RpcReply::value(&reply)
             }
             methods::PROBE_SYNC => {
                 self.workspace.probe();

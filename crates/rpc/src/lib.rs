@@ -117,6 +117,12 @@ pub mod methods {
     /// without it has nothing to offer, and an empty string would read as "the
     /// agent summarized nothing").
     pub const GET_COMPACTION_SUMMARY: &str = "GetCompactionSummary";
+    /// Trigger a Komet-managed session compaction: snapshots durable project
+    /// state into `komet-memory`, records a compaction boundary in the chat
+    /// doc, and resets the active context window for the next turn.
+    /// Params `{chatId}`. Reply `{status, compactionId, snapshotSaved,
+    /// snapshotFactId, tokensBefore}`.
+    pub const COMPACT_SESSION: &str = "CompactSession";
     /// Nudge every open room client to verify liveness NOW (window focus,
     /// app foregrounded). No params; IPC-only. Each room ignores the hint
     /// unless it has been broadcast-quiet ≥30s, so this is cheap to spam.

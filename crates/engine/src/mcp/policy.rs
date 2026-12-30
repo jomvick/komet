@@ -123,7 +123,11 @@ fn is_read_tool(tool: &str) -> bool {
 /// fresh human decision. Explicit durable rules still apply (Deny wins);
 /// only the per-session memo is bypassed.
 fn always_asks(server: &str, tool: &str) -> bool {
-    server == "komet" && matches!(tool, "memory.note" | "memory.claim" | "delegate_task")
+    server == "komet"
+        && matches!(
+            tool,
+            "memory.note" | "memory.claim" | "memory.message" | "delegate_task"
+        )
 }
 
 impl Default for McpPolicy {

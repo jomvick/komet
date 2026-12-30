@@ -683,6 +683,9 @@ struct Inner {
     /// Local project-memory indexer (issue #78 Ph.1): allow-listed event
     /// projection → bounded queue → SQLite writer. Absent in bare tests.
     memory: OnceLock<Arc<crate::memory::MemoryIndexer>>,
+    /// Chats manually compacted via Komet (`CompactSession`) whose next turn
+    /// drops provider `resume` and starts fresh with a `<komet-memory>` briefing.
+    pending_compact_reset: Mutex<std::collections::HashSet<String>>,
     /// Local automation definitions exposed through the internal Komet MCP.
     automations: OnceLock<Arc<crate::AutomationService>>,
     /// Device-local repository manager used to create isolated delegated-task
@@ -750,6 +753,7 @@ impl SessionsEngine {
                 )),
                 subagent_feeds: SubagentFeeds::default(),
                 memory: OnceLock::new(),
+                pending_compact_reset: Mutex::new(std::collections::HashSet::new()),
                 automations: OnceLock::new(),
                 repos: OnceLock::new(),
             }),
@@ -1671,6 +1675,96 @@ impl SessionsEngine {
             .compaction_summary(chat_id, compaction_id)
     }
 
+    /// Komet-native session compaction (`CompactSession` RPC): snapshots the
+    /// session's durable state into `komet-memory`, records a completed manual
+    /// compaction boundary in the chat doc, and marks the next turn to start
+    /// from a clean context window seeded by `<komet-memory>`.
+    pub fn compact_session(&self, chat_id: &str) -> Result<serde_json::Value, String> {
+        if self.is_running(chat_id) {
+            return Err("wait for the active run to finish before compacting".into());
+        }
+        let now = now_ms();
+        let (cwd, agent) = {
+            let last = lock(&self.inner.last_requests);
+            last.get(chat_id)
+                .map(|r| {
+                    (
+                        r.cwd.clone(),
+                        r.harness
+                            .as_ref()
+                            .map(|harness| harness.as_str().to_string())
+                            .unwrap_or_else(|| "unknown".to_string()),
+                    )
+                })
+                .unwrap_or_else(|| (String::new(), "unknown".to_string()))
+        };
+        let mut snapshot_saved = false;
+        let mut snapshot_fact_id: Option<i64> = None;
+        if !cwd.is_empty()
+            && let Some(indexer) = self.inner.memory.get()
+        {
+            match indexer.snapshot_session_state(&cwd, chat_id, &agent) {
+                Ok(Some(id)) => {
+                    snapshot_saved = true;
+                    snapshot_fact_id = Some(id);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(chat = %chat_id, error = %error, "compact_session: memory snapshot failed");
+                }
+            }
+            indexer.reset_delta_cursor(chat_id);
+        }
+
+        // Capture last known context window fill before resetting.
+        let tokens_before = {
+            let usage = lock(&self.inner.usage_stats);
+            usage.get(chat_id).map(|u| u.used())
+        };
+        let compaction_id = format!("komet-compact-{now}");
+        let part = MessagePart::Compaction {
+            id: format!("cmp-{compaction_id}"),
+            compaction_id: compaction_id.clone(),
+            status: komet_proto::CompactionStatus::Completed,
+            trigger: Some("manual".to_string()),
+            tokens_before,
+            tokens_after: None,
+            error: None,
+            summary: None,
+            summary_bytes: None,
+            summary_in_journal: false,
+        };
+        let host = lock(&self.inner.doc_host).clone();
+        if let Some(host) = host {
+            match host.open(chat_id) {
+                Ok(doc) => {
+                    if let Err(err) =
+                        doc.doc()
+                            .record_compaction_part(&part, &self.inner.device_id, now)
+                    {
+                        tracing::warn!(chat = %chat_id, error = %err, "compact_session: failed to record boundary part");
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(chat = %chat_id, error = %err, "compact_session: failed to open chat doc");
+                }
+            }
+        }
+
+        // Drop the cached harness session resume token so the next turn opens
+        // a clean context window backed by Komet's compacted memory handoff.
+        lock(&self.inner.harness_sessions).remove(chat_id);
+        lock(&self.inner.pending_compact_reset).insert(chat_id.to_string());
+
+        Ok(serde_json::json!({
+            "status": "ok",
+            "compactionId": compaction_id,
+            "snapshotSaved": snapshot_saved,
+            "snapshotFactId": snapshot_fact_id,
+            "tokensBefore": tokens_before,
+        }))
+    }
+
     /// One subagent's feed, projected from this host's run journal — the only
     /// copy of a child's content that exists (there is no child doc, and the
     /// parent's doc holds nothing but its spawn chip). `None` means "this host
@@ -2165,6 +2259,10 @@ impl SessionsEngine {
             }
         }
         handle.doc().set_active_provider(harness_id.as_str())?;
+        let force_compact_briefing = lock(&self.inner.pending_compact_reset).remove(chat_id);
+        if force_compact_briefing {
+            request.resume = None;
+        }
 
         // Engine-owned resume (komet sessions.ts:736 — every dispatch read the
         // chat's stored harness session): callers always send `resume: None`;
@@ -2174,7 +2272,7 @@ impl SessionsEngine {
         // problem now (`session/load` falls back to `session/new` internally),
         // and starting the retry fresh silently dropped a good conversation.
         let mut resume_injected = false;
-        if request.resume.is_none() {
+        if request.resume.is_none() && !force_compact_briefing {
             request.resume = if handle.doc().provider_switched() {
                 handle
                     .doc()
@@ -2229,8 +2327,12 @@ impl SessionsEngine {
         let memory_briefing = if request.prompt.trim_start().starts_with('/') {
             None
         } else {
-            let fresh_or_switched = request.resume.is_none() || switched_from.is_some();
+            let fresh_or_switched =
+                force_compact_briefing || request.resume.is_none() || switched_from.is_some();
             if fresh_or_switched && let Some(indexer) = self.inner.memory.get() {
+                // Seed the delta cursor so the next follow-up turn reports
+                // changes occurring AFTER this briefing.
+                let _ = indexer.live_delta(&request.cwd, chat_id, harness_id.as_str());
                 match indexer.briefing(
                     &request.cwd,
                     Some((chat_id, harness_id.as_str())),
@@ -2240,6 +2342,17 @@ impl SessionsEngine {
                     Ok(None) => None,
                     Err(error) => {
                         memory_warning = Some(format!("Project memory unavailable: {error}"));
+                        None
+                    }
+                }
+            } else if let Some(indexer) = self.inner.memory.get() {
+                // Follow-up turn: inject an ultra-compact delta ONLY when
+                // other parallel agents acted, collided, or sent messages.
+                match indexer.live_delta(&request.cwd, chat_id, harness_id.as_str()) {
+                    Ok(Some(delta)) => Some(crate::memory::memory_delta_block(&delta)),
+                    Ok(None) => None,
+                    Err(error) => {
+                        tracing::debug!(chat = %chat_id, error = %error, "memory live delta failed");
                         None
                     }
                 }
