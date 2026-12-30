@@ -78,6 +78,7 @@ const CLAUDE_TOKEN_URL: &str = "https://console.anthropic.com/v1/oauth/token";
 const CLAUDE_PROFILE_URL: &str = "https://api.anthropic.com/api/oauth/profile";
 const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+const GROK_USAGE_URL: &str = "https://cli-chat-proxy.grok.com/v1/billing?format=credits";
 const COPILOT_USAGE_URL: &str =
     "https://api.github.com/users/{username}/settings/billing/ai_credit/usage";
 // Cursor's usage dashboard API — returns `{usage: {requestCount, requestLimit,
@@ -5402,6 +5403,7 @@ impl AgentAccounts {
         let usage = match harness {
             HarnessId::ClaudeCode => self.claude_usage(slot, is_active).await,
             HarnessId::Codex => self.codex_usage(slot, is_active).await,
+            HarnessId::Grok => self.grok_usage().await,
             HarnessId::Antigravity => self.antigravity_usage(slot, is_active).await,
             HarnessId::Cursor => self.cursor_usage(slot, is_active).await,
             HarnessId::Copilot => self.copilot_usage(slot).await,
@@ -5568,6 +5570,29 @@ impl AgentAccounts {
             .await
             .ok()?;
         let windows = parse_codex_usage_response(&body);
+        (!windows.is_empty()).then_some(windows)
+    }
+
+    async fn grok_usage(&self) -> Option<Vec<AgentUsageWindow>> {
+        let auth: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&self.inner.config.cli_files.grok_auth).ok()?,
+        )
+        .ok()?;
+        let token = grok_access_token(&auth)?;
+        let body: serde_json::Value = self
+            .inner
+            .http
+            .get(GROK_USAGE_URL)
+            .bearer_auth(token)
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?
+            .json()
+            .await
+            .ok()?;
+        let windows = parse_grok_usage_response(&body);
         (!windows.is_empty()).then_some(windows)
     }
 
@@ -6234,6 +6259,27 @@ impl AgentAccounts {
         }
         Some(access_token)
     }
+}
+
+fn grok_access_token(auth: &serde_json::Value) -> Option<&str> {
+    let (_, entry) = auth
+        .as_object()?
+        .iter()
+        .filter(|(issuer, _)| issuer.contains("auth.x.ai"))
+        .max_by_key(|(_, entry)| {
+            entry
+                .get("create_time")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+        })?;
+    entry
+        .get("access_token")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            entry
+                .pointer("/token/access_token")
+                .and_then(serde_json::Value::as_str)
+        })
 }
 
 fn antigravity_slot_access_token(credentials: &serde_json::Value) -> Option<String> {
@@ -7049,6 +7095,43 @@ fn parse_codex_usage_response(body: &serde_json::Value) -> Vec<AgentUsageWindow>
         }
     }
     windows
+}
+
+fn parse_grok_usage_response(body: &serde_json::Value) -> Vec<AgentUsageWindow> {
+    let period = body.get("currentPeriod");
+    let end = period.and_then(|period| {
+        ["end", "endTime", "endsAt"]
+            .into_iter()
+            .find_map(|key| parse_when(period.get(key)))
+    });
+    if let Some(used) = body.get("creditUsagePercent").and_then(json_f64) {
+        return vec![AgentUsageWindow {
+            label: period
+                .and_then(|period| period.get("type"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("Plan")
+                .to_string(),
+            used_fraction: (used / 100.0).clamp(0.0, 1.0) as f32,
+            resets_at: end,
+            display_value: None,
+            window_seconds: None,
+        }];
+    }
+    if let (Some(used), Some(limit)) = (
+        body.pointer("monthlyCredits.used").and_then(json_f64),
+        body.pointer("monthlyCredits.limit").and_then(json_f64),
+    ) && limit > 0.0
+    {
+        vec![AgentUsageWindow {
+            label: "Month".into(),
+            used_fraction: (used / limit).clamp(0.0, 1.0) as f32,
+            resets_at: end,
+            display_value: None,
+            window_seconds: None,
+        }]
+    } else {
+        Vec::new()
+    }
 }
 
 /// Cursor `/api/usage` → request-count and token-count meters.
@@ -8541,6 +8624,28 @@ mod tests {
             }))
             .is_none()
         );
+    }
+
+    #[test]
+    fn grok_usage_maps_provider_credit_percent_and_reset() {
+        let windows = parse_grok_usage_response(&serde_json::json!({
+            "creditUsagePercent": 42,
+            "currentPeriod": {"type": "weekly", "end": "2026-12-31T00:00:00Z"}
+        }));
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].label, "weekly");
+        assert!((windows[0].used_fraction - 0.42).abs() < 0.001);
+        assert!(windows[0].resets_at.is_some());
+    }
+
+    #[test]
+    fn grok_usage_uses_the_newest_xai_login_token() {
+        let auth = serde_json::json!({
+            "https://auth.x.ai::old": {"access_token": "old", "create_time": "2026-01-01T00:00:00Z"},
+            "https://auth.x.ai::new": {"access_token": "new", "create_time": "2026-06-01T00:00:00Z"},
+            "https://other.example::wrong": {"access_token": "wrong", "create_time": "2026-12-01T00:00:00Z"}
+        });
+        assert_eq!(grok_access_token(&auth), Some("new"));
     }
 
     #[test]

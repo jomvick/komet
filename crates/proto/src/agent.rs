@@ -1373,6 +1373,34 @@ pub struct Model {
     pub options: Vec<ModelOption>,
 }
 
+/// Internal model option carrying the provider's model-id variants for each
+/// reasoning level. It is metadata for the picker/send path, never a CLI option.
+pub const REASONING_MODEL_VARIANTS: &str = "__reasoning_model_variants";
+
+impl Model {
+    /// Resolve a reasoning choice to the provider model id when effort is
+    /// encoded in the id; ordinary models keep their catalog id.
+    pub fn id_for_reasoning(&self, level: Option<ReasoningLevel>) -> &str {
+        let Some(level) = level else { return &self.id };
+        let level_id = match level {
+            ReasoningLevel::Minimal => "minimal",
+            ReasoningLevel::Low => "low",
+            ReasoningLevel::Medium => "medium",
+            ReasoningLevel::High => "high",
+            ReasoningLevel::XHigh => "xhigh",
+            ReasoningLevel::Max => "max",
+            ReasoningLevel::Ultra => "ultra",
+            ReasoningLevel::Ultracode => "ultracode",
+            ReasoningLevel::Ultrathink => "ultrathink",
+        };
+        self.options
+            .iter()
+            .find(|option| option.id == REASONING_MODEL_VARIANTS)
+            .and_then(|option| option.choices.iter().find(|choice| choice.id == level_id))
+            .map_or(&self.id, |choice| choice.label.as_str())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelOption {

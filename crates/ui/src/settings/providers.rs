@@ -9,6 +9,7 @@
 //! retargets every RPC (`targetDeviceId` passthrough). Every call surfaces
 //! failures as inline UI states rather than assuming the methods exist.
 
+use chrono::{DateTime, Utc};
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, SharedString, Subscription, Task, Window, div,
     prelude::*, px,
@@ -392,13 +393,49 @@ fn usage_period_label(window: &AgentUsageWindow) -> String {
 }
 
 fn account_usage_badge(account: &AgentAccount) -> Option<(String, Option<u8>)> {
-    let window = account_usage_window(account)?;
+    account_usage_badge_at(account, Utc::now())
+}
+
+fn reset_countdown(resets_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> String {
+    let Some(resets_at) = resets_at else {
+        return "reset unavailable".into();
+    };
+    let seconds = (resets_at - now).num_seconds();
+    if seconds <= 0 {
+        return "reset due".into();
+    }
+    let minutes = (seconds + 59) / 60;
+    let days = minutes / (24 * 60);
+    let hours = minutes % (24 * 60) / 60;
+    let minutes = minutes % 60;
+    let duration = if days > 0 {
+        format!("{days} d {} h", hours)
+    } else if hours > 0 {
+        format!("{hours} h {} min", minutes)
+    } else {
+        format!("{minutes} min")
+    };
+    format!("resets in {duration}")
+}
+
+fn account_usage_badge_at(
+    account: &AgentAccount,
+    now: DateTime<Utc>,
+) -> Option<(String, Option<u8>)> {
+    let Some(window) = account_usage_window(account) else {
+        return (account.active && matches!(account.harness, HarnessId::Codex | HarnessId::Grok))
+            .then(|| ("Usage unavailable".into(), None));
+    };
     let period = usage_period_label(window);
+    let reset = reset_countdown(window.resets_at, now);
     if let Some(value) = &window.display_value {
-        return Some((format!("{value} · {period}"), None));
+        return Some((format!("{value} · {period} · {reset}"), None));
     }
     let remaining = ((1.0 - window.used_fraction.clamp(0.0, 1.0)) * 100.0).round() as u8;
-    Some((format!("{remaining} % left · {period}"), Some(remaining)))
+    Some((
+        format!("{remaining} % left · {period} · {reset}"),
+        Some(remaining),
+    ))
 }
 
 /// Mono-account providers replace the active login; the button must say so
@@ -644,6 +681,7 @@ pub struct ProvidersPage {
     _observe: Subscription,
     _code_events: Subscription,
     _search_events: Subscription,
+    _usage_ticker: Task<()>,
 }
 
 impl ProvidersPage {
@@ -684,6 +722,16 @@ impl ProvidersPage {
                 }
             },
         );
+        let usage_ticker = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(30))
+                    .await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        });
         let custom_id_input = cx.new(|cx| ComposerInput::new("agent-id (e.g. my-agent)", cx));
         let custom_name_input = cx.new(|cx| ComposerInput::new("Display name", cx));
         let custom_command_input =
@@ -759,6 +807,7 @@ impl ProvidersPage {
             _observe: observe,
             _code_events: code_events,
             _search_events: search_events,
+            _usage_ticker: usage_ticker,
         };
         page.load_harnesses(cx);
         page.load_accounts(cx);
@@ -4390,13 +4439,28 @@ mod tests {
         );
         assert_eq!(
             account_usage_badge(&account),
-            Some(("5 % left · Mensuelle".into(), Some(5)))
+            Some(("5 % left · Mensuelle · reset unavailable".into(), Some(5)))
+        );
+    }
+
+    #[test]
+    fn usage_reset_countdown_formats_missing_future_and_expired_times() {
+        let now = Utc::now();
+        assert_eq!(reset_countdown(None, now), "reset unavailable");
+        assert_eq!(
+            reset_countdown(Some(now + chrono::Duration::minutes(135)), now),
+            "resets in 2 h 15 min"
+        );
+        assert_eq!(
+            reset_countdown(Some(now - chrono::Duration::seconds(1)), now),
+            "reset due"
         );
     }
 
     #[test]
     fn usage_badge_is_absent_without_reported_usage_or_for_retired_antigravity_windows() {
-        let grok = account_with_usage(HarnessId::Grok, vec![]);
+        let mut grok = account_with_usage(HarnessId::Grok, vec![]);
+        grok.active = false;
         let antigravity = account_with_usage(
             HarnessId::Antigravity,
             vec![usage_window("Claude model", 0.9, Some(7 * 24 * 60 * 60))],
@@ -4404,6 +4468,17 @@ mod tests {
 
         assert_eq!(account_usage_badge(&grok), None);
         assert_eq!(account_usage_badge(&antigravity), None);
+    }
+
+    #[test]
+    fn active_codex_and_grok_show_unavailable_when_usage_cannot_be_read() {
+        for harness in [HarnessId::Codex, HarnessId::Grok] {
+            let account = account_with_usage(harness, vec![]);
+            assert_eq!(
+                account_usage_badge(&account),
+                Some(("Usage unavailable".into(), None))
+            );
+        }
     }
 
     #[test]

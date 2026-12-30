@@ -247,6 +247,7 @@ pub struct Shell {
     global_search_open: bool,
     global_search_input: Entity<ComposerInput>,
     global_search_focus_pending: bool,
+    global_search_active: usize,
     _global_search_subscription: Subscription,
     /// External file drag hovering the conversation column — shows the
     /// "Drop files or images to attach" veil; a drop stages them in the composer.
@@ -595,8 +596,10 @@ impl Shell {
             input.set_single_line(true, cx);
             input
         });
-        let _global_search_subscription =
-            cx.subscribe(&global_search_input, |_this, _, _, cx| cx.notify());
+        let _global_search_subscription = cx.subscribe(&global_search_input, |this, _, _, cx| {
+            this.global_search_active = 0;
+            cx.notify();
+        });
         transcript.update(cx, |t, _| t.bind_composer(composer.downgrade()));
         let transcript_events = cx.subscribe(
             &transcript,
@@ -788,6 +791,7 @@ impl Shell {
             global_search_open: false,
             global_search_input,
             global_search_focus_pending: false,
+            global_search_active: 0,
             _global_search_subscription,
             file_drag_active: false,
             file_drag_bounds: Bounds::default(),

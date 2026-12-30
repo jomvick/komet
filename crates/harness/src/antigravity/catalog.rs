@@ -3,7 +3,9 @@
 //! Exposes the real models supported by the Antigravity CLI / Gemini runtime,
 //! with reasoning ladders and context options.
 
-use komet_proto::{Model, ModelOption, ModelOptionChoice, ReasoningLevel};
+use komet_proto::{
+    Model, ModelOption, ModelOptionChoice, REASONING_MODEL_VARIANTS, ReasoningLevel,
+};
 
 pub fn default_model() -> &'static str {
     "gemini-3.8-flash-high"
@@ -39,6 +41,14 @@ pub(crate) const MINIMAL_LADDER: &[ReasoningLevel] = &[ReasoningLevel::Low];
 const HIGH_ONLY: &[ReasoningLevel] = &[ReasoningLevel::High];
 const MEDIUM_ONLY: &[ReasoningLevel] = &[ReasoningLevel::Medium];
 const LOW_ONLY: &[ReasoningLevel] = &[ReasoningLevel::Low];
+const XHIGH_ONLY: &[ReasoningLevel] = &[ReasoningLevel::XHigh];
+
+const BAKED_SUFFIXES: &[(&str, ReasoningLevel)] = &[
+    ("-low", ReasoningLevel::Low),
+    ("-medium", ReasoningLevel::Medium),
+    ("-high", ReasoningLevel::High),
+    ("-xhigh", ReasoningLevel::XHigh),
+];
 
 fn model(id: &str, label: &str, description: &str, options: Vec<ModelOption>) -> Model {
     Model {
@@ -58,16 +68,10 @@ fn retired_model(id: &str) -> bool {
     id.contains("claude") || id.contains("gpt")
 }
 
-fn baked_effort(model: &str) -> Option<&'static str> {
-    if model.ends_with("-high") {
-        Some("high")
-    } else if model.ends_with("-medium") {
-        Some("medium")
-    } else if model.ends_with("-low") {
-        Some("low")
-    } else {
-        None
-    }
+fn baked_effort(model: &str) -> Option<ReasoningLevel> {
+    BAKED_SUFFIXES
+        .iter()
+        .find_map(|(suffix, level)| model.ends_with(suffix).then_some(*level))
 }
 
 /// Reasoning ladder advertised for a model. Suffixed Gemini ids expose the
@@ -77,9 +81,10 @@ pub(crate) fn ladder_for(id: &str) -> &'static [ReasoningLevel] {
         return &[];
     }
     match baked_effort(id) {
-        Some("high") => HIGH_ONLY,
-        Some("medium") => MEDIUM_ONLY,
-        Some("low") => LOW_ONLY,
+        Some(ReasoningLevel::High) => HIGH_ONLY,
+        Some(ReasoningLevel::Medium) => MEDIUM_ONLY,
+        Some(ReasoningLevel::Low) => LOW_ONLY,
+        Some(ReasoningLevel::XHigh) => XHIGH_ONLY,
         _ if id.contains("lite") => MINIMAL_LADDER,
         _ => STANDARD_LADDER,
     }
@@ -94,7 +99,7 @@ pub fn to_effort(level: Option<ReasoningLevel>, model: Option<&str>) -> Option<&
         Some(m) if !m.is_empty() => m,
         _ => default_model(),
     };
-    if retired_model(model) || baked_effort(model).is_some() {
+    if retired_model(model) || baked_effort(model).is_some() || model_has_variants(model) {
         return None;
     }
     match level? {
@@ -107,6 +112,16 @@ pub fn to_effort(level: Option<ReasoningLevel>, model: Option<&str>) -> Option<&
         | ReasoningLevel::Ultracode
         | ReasoningLevel::Ultrathink => Some("high"),
     }
+}
+
+fn model_has_variants(id: &str) -> bool {
+    static_models().iter().any(|model| {
+        model.id == id
+            && model
+                .options
+                .iter()
+                .any(|option| option.id == REASONING_MODEL_VARIANTS)
+    })
 }
 
 fn strip_ansi(input: &str) -> String {
@@ -187,14 +202,98 @@ pub fn parse_models(output: &str) -> Vec<Model> {
     // No static fallback: an empty parse means the probe found nothing, and
     // the caller surfaces that as a Protocol error. `static_list` above only
     // enriches labels/descriptions of LIVE-discovered ids.
-    models
+    collapse_variants(models)
+}
+
+fn level_id(level: ReasoningLevel) -> &'static str {
+    match level {
+        ReasoningLevel::Low => "low",
+        ReasoningLevel::Medium => "medium",
+        ReasoningLevel::High => "high",
+        ReasoningLevel::XHigh => "xhigh",
+        _ => unreachable!("baked suffixes only represent low through xhigh"),
+    }
+}
+
+fn collapse_variants(models: Vec<Model>) -> Vec<Model> {
+    let mut output: Vec<Model> = Vec::new();
+    for model in models {
+        let Some((suffix, level)) = BAKED_SUFFIXES
+            .iter()
+            .find(|(suffix, _)| model.id.ends_with(*suffix))
+        else {
+            output.push(model);
+            continue;
+        };
+        let family = model.id.trim_end_matches(*suffix);
+        let ix = output.iter().position(|row| row.id == family);
+        if ix.is_none() {
+            let label = model
+                .label
+                .rsplit_once(" (")
+                .filter(|(_, tier)| tier.ends_with(')'))
+                .map_or_else(|| model.label.clone(), |(base, _)| base.to_string());
+            output.push(Model {
+                id: family.into(),
+                label,
+                description: model.description.clone(),
+                reasoning_levels: Vec::new(),
+                options: model.options.clone(),
+            });
+        }
+        let row_ix = ix.unwrap_or_else(|| output.len() - 1);
+        let row = &mut output[row_ix];
+        row.reasoning_levels.push(*level);
+        let variant = ModelOptionChoice {
+            id: level_id(*level).into(),
+            label: model.id,
+        };
+        if let Some(option) = row
+            .options
+            .iter_mut()
+            .find(|o| o.id == REASONING_MODEL_VARIANTS)
+        {
+            option.choices.push(variant);
+            if *level == ReasoningLevel::High {
+                option.default_choice = "high".into();
+            }
+        } else {
+            row.options.push(ModelOption {
+                id: REASONING_MODEL_VARIANTS.into(),
+                label: String::new(),
+                choices: vec![variant],
+                default_choice: level_id(*level).into(),
+            });
+        }
+    }
+    for row in &mut output {
+        row.reasoning_levels.sort_by_key(|level| {
+            BAKED_SUFFIXES
+                .iter()
+                .position(|(_, candidate)| candidate == level)
+                .unwrap_or(usize::MAX)
+        });
+        if let Some(option) = row
+            .options
+            .iter_mut()
+            .find(|option| option.id == REASONING_MODEL_VARIANTS)
+        {
+            option.choices.sort_by_key(|choice| {
+                BAKED_SUFFIXES
+                    .iter()
+                    .position(|(_, level)| level_id(*level) == choice.id)
+                    .unwrap_or(usize::MAX)
+            });
+        }
+    }
+    output
 }
 
 /// Curated official Antigravity CLI models (matching live `agy models` output —
 /// keep in sync; stale ids are rejected by agy with "Requested model is not
 /// valid").
 pub fn static_models() -> Vec<Model> {
-    vec![
+    collapse_variants(vec![
         model(
             "gemini-3.8-flash-high",
             "Gemini 3.8 Flash (High)",
@@ -211,6 +310,12 @@ pub fn static_models() -> Vec<Model> {
             "gemini-3.8-flash-low",
             "Gemini 3.8 Flash (Low)",
             "Fast frontier model with low reasoning & coding",
+            vec![context_window()],
+        ),
+        model(
+            "gemini-3.8-flash-xhigh",
+            "Gemini 3.8 Flash (X-High)",
+            "Fast frontier model with extra high reasoning & coding",
             vec![context_window()],
         ),
         model(
@@ -261,7 +366,55 @@ pub fn static_models() -> Vec<Model> {
             "Advanced reasoning and deep code analysis (fast)",
             vec![context_window()],
         ),
-    ]
+        model(
+            "gemini-helium-low",
+            "Gemini Helium (Low)",
+            "Gemini Helium reasoning model",
+            vec![context_window()],
+        ),
+        model(
+            "gemini-helium-medium",
+            "Gemini Helium (Medium)",
+            "Gemini Helium reasoning model",
+            vec![context_window()],
+        ),
+        model(
+            "gemini-helium-high",
+            "Gemini Helium (High)",
+            "Gemini Helium reasoning model",
+            vec![context_window()],
+        ),
+        model(
+            "gemini-helium-xhigh",
+            "Gemini Helium (X-High)",
+            "Gemini Helium reasoning model",
+            vec![context_window()],
+        ),
+        model(
+            "gemini-4-hydrogen-low",
+            "Gemini 4 Hydrogen (Low)",
+            "Gemini 4 Hydrogen reasoning model",
+            vec![context_window()],
+        ),
+        model(
+            "gemini-4-hydrogen-medium",
+            "Gemini 4 Hydrogen (Medium)",
+            "Gemini 4 Hydrogen reasoning model",
+            vec![context_window()],
+        ),
+        model(
+            "gemini-4-hydrogen-high",
+            "Gemini 4 Hydrogen (High)",
+            "Gemini 4 Hydrogen reasoning model",
+            vec![context_window()],
+        ),
+        model(
+            "gemini-4-hydrogen-xhigh",
+            "Gemini 4 Hydrogen (X-High)",
+            "Gemini 4 Hydrogen reasoning model",
+            vec![context_window()],
+        ),
+    ])
 }
 
 #[cfg(test)]
@@ -341,7 +494,7 @@ mod tests {
                 .iter()
                 .map(|model| model.id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["gemini-3.8-flash-high"]
+            vec!["gemini-3.8-flash"]
         );
 
         let static_ids: Vec<String> = static_models().into_iter().map(|model| model.id).collect();
@@ -354,11 +507,30 @@ mod tests {
     #[test]
     fn static_models_contain_defaults_and_flash() {
         let models = static_models();
-        assert!(models.iter().any(|m| m.id == "gemini-3.8-flash-high"));
-        assert!(models.iter().any(|m| m.id == "gemini-3.7-flash-high"));
-        assert!(models.iter().any(|m| m.id == "gemini-3.1-pro-high"));
+        assert!(models.iter().any(|m| m.id == "gemini-3.8-flash"));
+        assert!(models.iter().any(|m| m.id == "gemini-3.7-flash"));
+        assert!(models.iter().any(|m| m.id == "gemini-3.1-pro"));
         assert!(!models.iter().any(|m| retired_model(&m.id)));
-        assert!(models.iter().any(|m| m.id == default_model()));
+        assert!(models.iter().any(|m| m.id == "gemini-3.8-flash"));
+        for family in ["gemini-helium", "gemini-4-hydrogen"] {
+            let model = models.iter().find(|model| model.id == family).unwrap();
+            assert_eq!(
+                model.reasoning_levels,
+                [
+                    ReasoningLevel::Low,
+                    ReasoningLevel::Medium,
+                    ReasoningLevel::High,
+                    ReasoningLevel::XHigh,
+                ]
+            );
+            for level in model.reasoning_levels.iter().copied() {
+                assert!(
+                    model
+                        .id_for_reasoning(Some(level))
+                        .ends_with(level_id(level))
+                );
+            }
+        }
     }
 
     #[test]
@@ -368,24 +540,27 @@ mod tests {
         assert!(
             parsed
                 .iter()
-                .any(|m| m.id == "gemini-3.8-flash-high" && m.label == "Gemini 3.8 Flash (High)")
+                .any(|m| m.id == "gemini-3.8-flash" && m.label == "Gemini 3.8 Flash")
         );
-        assert!(parsed.iter().any(|m| m.id == "gemini-3.8-flash-medium"));
-        assert!(parsed.iter().any(|m| m.id == default_model()));
-        let flash_high = parsed
-            .iter()
-            .find(|m| m.id == "gemini-3.8-flash-high")
-            .unwrap();
-        assert_eq!(flash_high.reasoning_levels, vec![ReasoningLevel::High]);
+        assert_eq!(
+            parsed.iter().filter(|m| m.id == "gemini-3.8-flash").count(),
+            1
+        );
+        let flash_high = parsed.iter().find(|m| m.id == "gemini-3.8-flash").unwrap();
+        assert_eq!(
+            flash_high.reasoning_levels,
+            vec![ReasoningLevel::Medium, ReasoningLevel::High]
+        );
     }
 
     #[test]
     fn static_gemini_models_have_baked_effort_ladders() {
         let models = static_models();
-        let pro_high = models
-            .iter()
-            .find(|m| m.id == "gemini-3.1-pro-high")
-            .unwrap();
-        assert_eq!(pro_high.reasoning_levels, vec![ReasoningLevel::High]);
+        let pro_high = models.iter().find(|m| m.id == "gemini-3.1-pro").unwrap();
+        assert_eq!(
+            pro_high.reasoning_levels,
+            vec![ReasoningLevel::Low, ReasoningLevel::High]
+        );
+        assert_eq!(ladder_for("gemini-helium-xhigh"), XHIGH_ONLY);
     }
 }

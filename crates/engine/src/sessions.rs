@@ -2559,6 +2559,7 @@ impl SessionsEngine {
                 user_message_id: user_id,
                 resume_injected,
                 startup_retry,
+                switched: switched_from.is_some(),
             },
             internal_mcp,
             memory_briefing,
@@ -3747,6 +3748,7 @@ struct RunResumeState {
     user_message_id: String,
     resume_injected: bool,
     startup_retry: bool,
+    switched: bool,
 }
 
 /// Broadcast every buffered tool-output tail as one snapshot per tool, and
@@ -3818,6 +3820,12 @@ async fn drive_run(
     // `user_prompt` stays clean: the doc's user message was already written
     // from the unmodified prompt upstream.
     let mut request = request;
+    // Tell the agent it is running inside Komet on fresh sessions and switches
+    // (after `retry_request` is cloned so retries never stack blocks, and never
+    // written into the user's persisted message).
+    if request.resume.is_none() || resume_state.switched {
+        komet_harness::context::inject_komet_environment(&mut request, harness_id);
+    }
     if let Some(block) = memory_briefing {
         request.prompt = format!("{block}\n\n{}", request.prompt);
     }
