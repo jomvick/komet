@@ -772,6 +772,7 @@ pub struct EngineRpc {
     /// Project-transfer staging (archives + imports) on this device.
     transfers: Option<std::sync::Arc<crate::project_transfer::TransferStore>>,
     automations: Option<std::sync::Arc<crate::AutomationService>>,
+    orchestrator: Option<crate::orchestrator::OrchestratorStore>,
 }
 
 impl EngineRpc {
@@ -816,6 +817,7 @@ impl EngineRpc {
             envs: None,
             transfers: None,
             automations: None,
+            orchestrator: None,
         }
     }
 
@@ -855,6 +857,11 @@ impl EngineRpc {
         self
     }
 
+    pub fn with_orchestrator(mut self, store: crate::orchestrator::OrchestratorStore) -> Self {
+        self.orchestrator = Some(store);
+        self
+    }
+
     fn automations(&self) -> Result<&crate::AutomationService, RpcError> {
         if self.environment.is_some() {
             return Err(RpcError::Failed("local_only: automations".into()));
@@ -862,6 +869,675 @@ impl EngineRpc {
         self.automations
             .as_deref()
             .ok_or_else(|| RpcError::Failed("automations unavailable".into()))
+    }
+
+    fn orchestrator(&self) -> Result<&crate::orchestrator::OrchestratorStore, RpcError> {
+        if self.environment.is_some() {
+            return Err(RpcError::Failed("local_only: orchestrator".into()));
+        }
+        self.orchestrator
+            .as_ref()
+            .ok_or_else(|| RpcError::Failed("orchestrator unavailable".into()))
+    }
+
+    async fn validate_orchestrator_role(
+        &self,
+        role: &komet_proto::OrchestratorRoleConfig,
+    ) -> Result<(), RpcError> {
+        if role.account_id.is_some() {
+            let active = self.agent_accounts.active_account_key(role.harness);
+            if active.as_deref() != role.account_id.as_deref() {
+                return Err(RpcError::Failed(format!(
+                    "{} account is not the currently active account; switch accounts before starting",
+                    role.harness.as_str()
+                )));
+            }
+        }
+        let descriptor = self
+            .registry
+            .descriptors()
+            .into_iter()
+            .find(|item| item.id == role.harness)
+            .ok_or_else(|| {
+                RpcError::Failed(format!("provider {:?} is unavailable", role.harness))
+            })?;
+        if !descriptor.installed || !descriptor.enabled.unwrap_or(false) {
+            return Err(RpcError::Failed(format!(
+                "provider {:?} is disabled or not installed",
+                role.harness
+            )));
+        }
+        let models = self
+            .registry
+            .models(role.harness, false)
+            .await
+            .map_err(|error| RpcError::Failed(error.to_string()))?;
+        let model = models
+            .iter()
+            .find(|model| model.id == role.model)
+            .ok_or_else(|| {
+                RpcError::Failed(format!(
+                    "model {:?} is unavailable for {:?}",
+                    role.model, role.harness
+                ))
+            })?;
+        if role
+            .reasoning
+            .is_some_and(|reasoning| !model.reasoning_levels.contains(&reasoning))
+        {
+            return Err(RpcError::Failed(format!(
+                "reasoning level is unavailable for model {:?}",
+                role.model
+            )));
+        }
+        Ok(())
+    }
+
+    async fn start_orchestrator(
+        &self,
+        request: komet_proto::StartOrchestratorRequest,
+    ) -> Result<komet_proto::OrchestratorStatus, RpcError> {
+        let store = self.orchestrator()?;
+        if let Some(existing) = store.by_message(&request.message_id) {
+            return Ok(existing.status);
+        }
+        if !request.config.enabled {
+            return Err(RpcError::Failed("orchestrator is disabled".into()));
+        }
+        if request.config.max_attempts == 0 || request.config.max_attempts > 5 {
+            return Err(RpcError::Failed(
+                "maxAttempts must be between 1 and 5".into(),
+            ));
+        }
+        if request.prompt.trim().is_empty() || request.prompt.chars().count() > 12_000 {
+            return Err(RpcError::Failed(
+                "prompt must contain between 1 and 12000 characters".into(),
+            ));
+        }
+        if matches!(
+            request.config.mode,
+            komet_proto::OrchestratorMode::SameProvider
+        ) != (request.config.planner.harness == request.config.executor.harness)
+        {
+            return Err(RpcError::Failed(
+                "planner and executor providers do not match the selected orchestration mode"
+                    .into(),
+            ));
+        }
+        self.validate_orchestrator_role(&request.config.planner)
+            .await?;
+        self.validate_orchestrator_role(&request.config.executor)
+            .await?;
+        if let Some(role) = &request.config.fallback_executor {
+            self.validate_orchestrator_role(role).await?;
+        }
+        let parent = self
+            .workspace
+            .chat(&request.chat_id)
+            .map_err(|error| RpcError::Failed(error.to_string()))?
+            .ok_or_else(|| RpcError::Failed("parent chat was not found".into()))?;
+        if parent.archived || !self.doc_host.is_host(&request.chat_id) {
+            return Err(RpcError::Failed(
+                "orchestration requires an active parent chat hosted here".into(),
+            ));
+        }
+        if self
+            .sessions
+            .session_status(&request.chat_id)
+            .is_some_and(|s| s.status != komet_proto::SessionStatus::Idle)
+        {
+            return Err(RpcError::Failed(
+                "parent chat must be idle before orchestration starts".into(),
+            ));
+        }
+        let current_permission = parent
+            .config
+            .as_ref()
+            .map(|config| config.sandbox)
+            .unwrap_or(request.active_permission);
+        let active_permission = crate::orchestrator::restrictive_permission(
+            request.active_permission,
+            current_permission,
+        );
+        let parent_request = self
+            .sessions
+            .last_request(&request.chat_id)
+            .or_else(|| {
+                self.doc_host
+                    .request_from_chat_row(&request.chat_id, &request.prompt)
+            })
+            .ok_or_else(|| RpcError::Failed("parent chat request context is unavailable".into()))?;
+        let active_permission =
+            crate::orchestrator::restrictive_permission(active_permission, parent_request.sandbox);
+        // Provider-native options are a level-derived mirror (`SandboxOptions::from_level`),
+        // so the ceiling above is the whole permission story; the planner and every child
+        // run on plain level semantics (`sandbox_options: None`) rather than refusing the run
+        // just because the parent chat last ran with its provider's own option bundle.
+
+        let run_id = crate::new_id();
+        let mut status = komet_proto::OrchestratorStatus {
+            run_id: run_id.clone(),
+            chat_id: request.chat_id.clone(),
+            status: komet_proto::OrchestratorRunStatus::Planning,
+            plan: None,
+            tasks: Vec::new(),
+            active_permission,
+        };
+        store
+            .put(
+                run_id.clone(),
+                crate::orchestrator::OrchestratorRun {
+                    config: request.config.clone(),
+                    status: status.clone(),
+                    prompt: request.prompt.clone(),
+                    message_id: request.message_id.clone(),
+                    tokens_used: 0,
+                },
+            )
+            .map_err(RpcError::Failed)?;
+        let mut planner_request = parent_request;
+        planner_request.prompt = format!(
+            "Plan this request as JSON only. Return exactly {{\"tasks\":[{{\"id\":\"...\",\"objective\":\"...\",\"dependencies\":[],\"context\":[],\"requestedPermission\":\"workspace-write\",\"acceptanceCriteria\":[\"...\"]}}]}}.\nRun id: {run_id}\nActive permission ceiling: {active_permission:?}.\nRequest:\n{}",
+            request.prompt
+        );
+        planner_request.harness = Some(request.config.planner.harness);
+        planner_request.model = Some(request.config.planner.model.clone());
+        planner_request.reasoning = request.config.planner.reasoning;
+        planner_request.model_options.clear();
+        planner_request.sandbox = komet_proto::SandboxLevel::ReadOnly;
+        planner_request.sandbox_options = None;
+        planner_request.auto_approve = false;
+        planner_request.resume = None;
+        planner_request.attachments.clear();
+        planner_request.worktree = None;
+        planner_request.use_mcp = false;
+        planner_request.mcp = None;
+        planner_request.mcp_external.clear();
+        // Record the user's real request under their message id BEFORE the planner
+        // dispatches: `write_user_message` dedupes by id, so the planner turn (which
+        // carries the JSON envelope as its prompt, under the same id) then leaves the
+        // parent transcript showing the request the user actually typed.
+        if !request.message_id.is_empty()
+            && let Ok(handle) = self.doc_host.open(&request.chat_id)
+            && let Err(error) =
+                handle.write_user_message(&request.message_id, &request.prompt, crate::now_ms())
+        {
+            tracing::warn!(chat = %request.chat_id, error = %error, "orchestrator user message write failed");
+        }
+        let since = self.sessions.latest_seq(&request.chat_id);
+        if let Err(error) = self
+            .sessions
+            .dispatch(
+                &request.chat_id,
+                request.config.planner.harness,
+                planner_request,
+                Some(request.message_id.clone()),
+            )
+            .await
+        {
+            status.status = komet_proto::OrchestratorRunStatus::Failed;
+            let _ = store.put(
+                run_id.clone(),
+                crate::orchestrator::OrchestratorRun {
+                    config: request.config.clone(),
+                    status,
+                    prompt: request.prompt.clone(),
+                    message_id: request.message_id.clone(),
+                    tokens_used: 0,
+                },
+            );
+            return Err(RpcError::Failed(error.to_string()));
+        }
+        let budget = request
+            .config
+            .max_duration_ms
+            .unwrap_or(10 * 60 * 1000)
+            .min(30 * 60 * 1000);
+        let (planner_text, planner_tokens) = match self
+            .collect_orchestrator_turn(&request.chat_id, since, budget)
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                status.status = komet_proto::OrchestratorRunStatus::Failed;
+                let _ = store.put(
+                    run_id.clone(),
+                    crate::orchestrator::OrchestratorRun {
+                        config: request.config.clone(),
+                        status,
+                        prompt: request.prompt.clone(),
+                        message_id: request.message_id.clone(),
+                        tokens_used: 0,
+                    },
+                );
+                return Err(error);
+            }
+        };
+        if request
+            .config
+            .max_tokens
+            .is_some_and(|max| planner_tokens > max)
+        {
+            return Err(RpcError::Failed(
+                "planner exceeded the orchestration token limit".into(),
+            ));
+        }
+        let plan = crate::orchestrator::parse_plan(&planner_text, active_permission)
+            .map_err(RpcError::Failed)?;
+        let tasks = plan
+            .tasks
+            .iter()
+            .map(|task| komet_proto::OrchestratorTaskStatusEntry {
+                task_id: task.id.clone(),
+                status: komet_proto::OrchestratorTaskStatus::Pending,
+                child_chat_id: None,
+                executor: request.config.executor.clone(),
+                measured_cost: None,
+                result: None,
+            })
+            .collect();
+        status.plan = Some(plan);
+        status.tasks = tasks;
+        status.status = if request.config.require_plan_approval {
+            komet_proto::OrchestratorRunStatus::AwaitingPlanApproval
+        } else {
+            komet_proto::OrchestratorRunStatus::Running
+        };
+        store
+            .put(
+                run_id.clone(),
+                crate::orchestrator::OrchestratorRun {
+                    config: request.config,
+                    status: status.clone(),
+                    prompt: request.prompt,
+                    message_id: request.message_id,
+                    tokens_used: planner_tokens,
+                },
+            )
+            .map_err(RpcError::Failed)?;
+        if status.status == komet_proto::OrchestratorRunStatus::Running {
+            self.execute_orchestrator_tasks(&status.run_id).await?;
+        }
+        Ok(store
+            .get(&status.run_id)
+            .map(|run| run.status)
+            .unwrap_or(status))
+    }
+
+    async fn collect_orchestrator_turn(
+        &self,
+        chat_id: &str,
+        after_seq: u64,
+        timeout_ms: u64,
+    ) -> Result<(String, u64), RpcError> {
+        let (replay, mut rx) = self
+            .sessions
+            .subscribe(chat_id, after_seq)
+            .map_err(|error| RpcError::Failed(error.to_string()))?;
+        let mut output = String::new();
+        let mut tokens = 0u64;
+        let mut done = None;
+        for event in replay {
+            match event.event {
+                komet_proto::AgentEvent::TextDelta { text } => output.push_str(&text),
+                komet_proto::AgentEvent::Usage {
+                    input_tokens,
+                    output_tokens,
+                    reasoning_tokens,
+                    ..
+                } => {
+                    tokens = tokens
+                        .saturating_add(input_tokens)
+                        .saturating_add(output_tokens)
+                        .saturating_add(reasoning_tokens);
+                }
+                komet_proto::AgentEvent::Done { status, .. } => done = Some(status),
+                _ => {}
+            }
+        }
+        if done.is_none() {
+            let wait = async {
+                loop {
+                    let event = rx
+                        .recv()
+                        .await
+                        .map_err(|error| RpcError::Failed(error.to_string()))?;
+                    match event.event {
+                        komet_proto::AgentEvent::TextDelta { text } => {
+                            output.push_str(&text);
+                            if output.len() > 64 * 1024 {
+                                return Err(RpcError::Failed(
+                                    "orchestrator response exceeded its size limit".into(),
+                                ));
+                            }
+                        }
+                        komet_proto::AgentEvent::Usage {
+                            input_tokens,
+                            output_tokens,
+                            reasoning_tokens,
+                            ..
+                        } => {
+                            tokens = tokens
+                                .saturating_add(input_tokens)
+                                .saturating_add(output_tokens)
+                                .saturating_add(reasoning_tokens);
+                        }
+                        komet_proto::AgentEvent::Done { status, .. } => break Ok(status),
+                        komet_proto::AgentEvent::Error { message, .. } => {
+                            return Err(RpcError::Failed(message));
+                        }
+                        _ => {}
+                    }
+                }
+            };
+            done = Some(
+                tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), wait)
+                    .await
+                    .map_err(|_| RpcError::Failed("orchestrator run timed out".into()))??,
+            );
+        }
+        if done != Some(komet_proto::DoneStatus::Completed) {
+            return Err(RpcError::Failed(
+                "orchestrator provider run did not complete".into(),
+            ));
+        }
+        Ok((output, tokens))
+    }
+
+    async fn approve_orchestrator_plan(
+        &self,
+        run_id: &str,
+    ) -> Result<komet_proto::OrchestratorStatus, RpcError> {
+        let store = self.orchestrator()?;
+        let mut run = store
+            .get(run_id)
+            .ok_or_else(|| RpcError::Failed("no such orchestrator run".into()))?;
+        if run.status.status != komet_proto::OrchestratorRunStatus::AwaitingPlanApproval {
+            return Err(RpcError::Failed(
+                "orchestrator run is not waiting for plan approval".into(),
+            ));
+        }
+        run.status.status = komet_proto::OrchestratorRunStatus::Running;
+        store
+            .put(run_id.to_string(), run)
+            .map_err(RpcError::Failed)?;
+        self.execute_orchestrator_tasks(run_id).await?;
+        Ok(store.get(run_id).expect("run remains stored").status)
+    }
+
+    async fn execute_orchestrator_tasks(&self, run_id: &str) -> Result<(), RpcError> {
+        let store = self.orchestrator()?;
+        let mut run = store
+            .get(run_id)
+            .ok_or_else(|| RpcError::Failed("no such orchestrator run".into()))?;
+        let plan = run
+            .status
+            .plan
+            .clone()
+            .ok_or_else(|| RpcError::Failed("orchestrator plan is missing".into()))?;
+        let mut completed = run
+            .status
+            .tasks
+            .iter()
+            .filter(|task| task.status == komet_proto::OrchestratorTaskStatus::Succeeded)
+            .map(|task| task.task_id.clone())
+            .collect::<HashSet<_>>();
+        let mut results = Vec::new();
+        for task in plan.tasks {
+            if completed.contains(&task.id) {
+                continue;
+            }
+            if task
+                .dependencies
+                .iter()
+                .any(|dependency| !completed.contains(dependency))
+            {
+                run.status.status = komet_proto::OrchestratorRunStatus::Blocked;
+                store
+                    .put(run_id.to_string(), run)
+                    .map_err(RpcError::Failed)?;
+                return Err(RpcError::Failed(format!(
+                    "task {} is blocked by an unfinished dependency",
+                    task.id
+                )));
+            }
+            let parent_permission = self
+                .workspace
+                .chat_config(&run.status.chat_id)
+                .map(|config| config.sandbox)
+                .unwrap_or(run.status.active_permission);
+            let active = crate::orchestrator::restrictive_permission(
+                run.status.active_permission,
+                parent_permission,
+            );
+            if !crate::orchestrator::permission_within(task.requested_permission, active) {
+                let entry = run
+                    .status
+                    .tasks
+                    .iter_mut()
+                    .find(|entry| entry.task_id == task.id)
+                    .expect("validated task has status");
+                entry.status = komet_proto::OrchestratorTaskStatus::Blocked;
+                run.status.status = komet_proto::OrchestratorRunStatus::Blocked;
+                store
+                    .put(run_id.to_string(), run)
+                    .map_err(RpcError::Failed)?;
+                return Ok(());
+            }
+            let role = run.config.executor.clone();
+            let prompt = crate::orchestrator::task_prompt(&task, &results);
+            if let Some(entry) = run
+                .status
+                .tasks
+                .iter_mut()
+                .find(|entry| entry.task_id == task.id)
+            {
+                entry.status = komet_proto::OrchestratorTaskStatus::Running;
+            }
+            store
+                .put(run_id.to_string(), run.clone())
+                .map_err(RpcError::Failed)?;
+            let delegated = match self
+                .sessions
+                .delegate_orchestrator_task(
+                    &run.status.chat_id,
+                    &role,
+                    task.requested_permission,
+                    run_id,
+                    &task.id,
+                    &prompt,
+                )
+                .await
+            {
+                Ok(child) => child,
+                Err(first_error) => {
+                    if let Some(fallback) = &run.config.fallback_executor {
+                        self.validate_orchestrator_role(fallback).await?;
+                        self.sessions.delegate_orchestrator_task(&run.status.chat_id, fallback, task.requested_permission, run_id, &task.id, &prompt).await
+                        .map_err(|fallback_error| RpcError::Failed(format!("executor failed ({first_error}); fallback failed ({fallback_error})")))?
+                    } else {
+                        return Err(RpcError::Failed(first_error));
+                    }
+                }
+            };
+            if let Some(entry) = run
+                .status
+                .tasks
+                .iter_mut()
+                .find(|entry| entry.task_id == task.id)
+            {
+                entry.child_chat_id = Some(delegated.task_id.clone());
+            }
+            store
+                .put(run_id.to_string(), run.clone())
+                .map_err(RpcError::Failed)?;
+            let child_seq = self
+                .sessions
+                .latest_seq(&delegated.task_id)
+                .saturating_sub(1);
+            let timeout_ms = run
+                .config
+                .max_duration_ms
+                .unwrap_or(10 * 60 * 1000)
+                .min(30 * 60 * 1000);
+            let (mut output, mut tokens) = self
+                .collect_orchestrator_turn(&delegated.task_id, child_seq, timeout_ms)
+                .await?;
+            let mut attempts = 1;
+            let mut verification = self.verify_orchestrator_child(&delegated.task_id).await;
+            while verification.is_err() && attempts < run.config.max_attempts {
+                let current = self
+                    .workspace
+                    .chat_config(&run.status.chat_id)
+                    .map(|config| config.sandbox)
+                    .unwrap_or(run.status.active_permission);
+                if !crate::orchestrator::permission_within(
+                    task.requested_permission,
+                    crate::orchestrator::restrictive_permission(
+                        run.status.active_permission,
+                        current,
+                    ),
+                ) {
+                    break;
+                }
+                attempts += 1;
+                let feedback = format!(
+                    "Retry task {}. Previous worker output:\n{}\nVerification failed: {}",
+                    task.id,
+                    output.chars().take(2_000).collect::<String>(),
+                    verification.as_ref().err().unwrap()
+                );
+                let mut retry = self
+                    .doc_host
+                    .request_from_chat_row(&delegated.task_id, &feedback)
+                    .ok_or_else(|| {
+                        RpcError::Failed("child session request context is unavailable".into())
+                    })?;
+                retry.prompt = feedback;
+                retry.sandbox = task.requested_permission;
+                retry.sandbox_options = None;
+                retry.use_mcp = false;
+                retry.mcp = None;
+                retry.mcp_external.clear();
+                let since = self.sessions.latest_seq(&delegated.task_id);
+                self.sessions
+                    .dispatch(&delegated.task_id, role.harness, retry, None)
+                    .await
+                    .map_err(|error| RpcError::Failed(error.to_string()))?;
+                let (new_output, used) = self
+                    .collect_orchestrator_turn(&delegated.task_id, since, timeout_ms)
+                    .await?;
+                output = new_output;
+                tokens = tokens.saturating_add(used);
+                verification = self.verify_orchestrator_child(&delegated.task_id).await;
+            }
+            run = store.get(run_id).expect("run remains stored");
+            let succeeded = {
+                let entry = run
+                    .status
+                    .tasks
+                    .iter_mut()
+                    .find(|entry| entry.task_id == task.id)
+                    .expect("validated task has status");
+                entry.status = if verification.is_ok() {
+                    komet_proto::OrchestratorTaskStatus::Succeeded
+                } else {
+                    komet_proto::OrchestratorTaskStatus::Failed
+                };
+                entry.result = Some(komet_proto::OrchestratorTaskResult {
+                    summary: output.chars().take(2_000).collect(),
+                    files: Vec::new(),
+                    diff: None,
+                    confidence: None,
+                    error: verification.err(),
+                });
+                entry.measured_cost = None;
+                entry.status == komet_proto::OrchestratorTaskStatus::Succeeded
+            };
+            store
+                .put(run_id.to_string(), run.clone())
+                .map_err(RpcError::Failed)?;
+            if succeeded {
+                completed.insert(task.id.clone());
+                results.push((task.id, output.chars().take(1_000).collect()));
+            } else {
+                run.status.status = komet_proto::OrchestratorRunStatus::Failed;
+                store
+                    .put(run_id.to_string(), run)
+                    .map_err(RpcError::Failed)?;
+                return Ok(());
+            }
+            if run.config.max_tokens.is_some_and(|max| tokens > max) {
+                run.status.status = komet_proto::OrchestratorRunStatus::Failed;
+                store
+                    .put(run_id.to_string(), run)
+                    .map_err(RpcError::Failed)?;
+                return Err(RpcError::Failed(
+                    "orchestrator exceeded its token limit".into(),
+                ));
+            }
+        }
+        run = store.get(run_id).expect("run remains stored");
+        run.status.status = komet_proto::OrchestratorRunStatus::Completed;
+        store
+            .put(run_id.to_string(), run.clone())
+            .map_err(RpcError::Failed)?;
+        let synthesis_prompt = format!(
+            "Summarize orchestration run {run_id}. Plan: {}\nTask results: {}",
+            serde_json::to_string(&run.status.plan).unwrap_or_default(),
+            serde_json::to_string(&run.status.tasks).unwrap_or_default()
+        );
+        let mut request = self
+            .doc_host
+            .request_from_chat_row(&run.status.chat_id, &synthesis_prompt)
+            .ok_or_else(|| {
+                RpcError::Failed("parent session request context is unavailable".into())
+            })?;
+        request.prompt = synthesis_prompt;
+        request.harness = Some(run.config.planner.harness);
+        request.model = Some(run.config.planner.model.clone());
+        request.reasoning = run.config.planner.reasoning;
+        request.sandbox = komet_proto::SandboxLevel::ReadOnly;
+        request.sandbox_options = None;
+        request.use_mcp = false;
+        request.mcp = None;
+        request.mcp_external.clear();
+        self.sessions
+            .dispatch(
+                &run.status.chat_id,
+                run.config.planner.harness,
+                request,
+                None,
+            )
+            .await
+            .map_err(|error| RpcError::Failed(error.to_string()))?;
+        Ok(())
+    }
+
+    async fn verify_orchestrator_child(&self, chat_id: &str) -> Result<(), String> {
+        let chat = self
+            .workspace
+            .chat(chat_id)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "executor chat disappeared".to_string())?;
+        let cwd = chat
+            .cwd
+            .ok_or_else(|| "executor worktree path is missing".to_string())?;
+        let output = tokio::process::Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(["diff", "--check"])
+            .output()
+            .await
+            .map_err(|error| format!("git diff --check could not start: {error}"))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&output.stderr)
+                .chars()
+                .take(2_000)
+                .collect())
+        }
     }
 
     /// Prove an automation target is available to this owner engine. Do not
@@ -2772,6 +3448,41 @@ impl RpcService for EngineRpc {
                     .await
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
                 RpcReply::value(&models)
+            }
+            methods::START_ORCHESTRATOR => {
+                let request: komet_proto::StartOrchestratorRequest = parse_params(params)?;
+                let status = self.start_orchestrator(request).await?;
+                RpcReply::value(&status)
+            }
+            methods::APPROVE_ORCHESTRATOR_PLAN => {
+                let request: komet_proto::OrchestratorPlanDecisionRequest = parse_params(params)?;
+                let status = self.approve_orchestrator_plan(&request.run_id).await?;
+                RpcReply::value(&status)
+            }
+            methods::REJECT_ORCHESTRATOR_PLAN => {
+                let request: komet_proto::OrchestratorPlanDecisionRequest = parse_params(params)?;
+                let store = self.orchestrator()?;
+                let mut run = store
+                    .get(&request.run_id)
+                    .ok_or_else(|| RpcError::Failed("no such orchestrator run".into()))?;
+                if run.status.status != komet_proto::OrchestratorRunStatus::AwaitingPlanApproval {
+                    return Err(RpcError::Failed(
+                        "orchestrator run is not waiting for plan approval".into(),
+                    ));
+                }
+                run.status.status = komet_proto::OrchestratorRunStatus::Cancelled;
+                let run_id = request.run_id.clone();
+                store.put(run_id.clone(), run).map_err(RpcError::Failed)?;
+                RpcReply::value(&store.get(&run_id).expect("saved run is present").status)
+            }
+            methods::GET_ORCHESTRATOR_STATUS => {
+                let request: komet_proto::GetOrchestratorStatusRequest = parse_params(params)?;
+                let status = self
+                    .orchestrator()?
+                    .get(&request.run_id)
+                    .ok_or_else(|| RpcError::Failed("no such orchestrator run".into()))?
+                    .status;
+                RpcReply::value(&status)
             }
             methods::LIST_COMMANDS => {
                 let p: ListModelsParams = parse_params(params)?;

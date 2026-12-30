@@ -76,6 +76,9 @@ icon_assets![
     // Outlined calendar/list glyph for the Automations destination (drawn in
     // the Solar Linear style — the row mark and page heading share it).
     (AUTOMATION, "automation-mark"),
+    // Orchestrator view: planner/executor roles in the model picker and
+    // Settings → Orchestrator.
+    (ORCHESTRATOR, "orchestrator"),
     (TAG, "tag"),
     // Crosshair/target glyph for the browser's "Add element" picker.
     (TARGET, "target"),

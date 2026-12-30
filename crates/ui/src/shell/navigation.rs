@@ -511,14 +511,28 @@ impl Shell {
         }
     }
 
+    fn ensure_usage_page(&mut self, cx: &mut Context<Self>) {
+        if self.usage_page.is_some() {
+            return;
+        }
+        let state = self.state.clone();
+        let page = cx.new(|cx| UsagePage::new(state, cx));
+        self.usage_sub = Some(cx.subscribe(
+            &page,
+            |this: &mut Shell, _, _: &crate::settings::usage::UsageEvent, cx| {
+                this.sync_sidebar_usage(true, cx);
+            },
+        ));
+        self.usage_page = Some(page);
+    }
+
     fn settings_section_entered(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
         if section == SettingsSection::Usage {
             if let Some(page) = &self.usage_page {
                 page.update(cx, |page, cx| page.on_shown(cx));
             }
         } else if self.usage_page.is_none() && self.state.read(cx).engine().is_some() {
-            let state = self.state.clone();
-            self.usage_page = Some(cx.new(|cx| UsagePage::new(state, cx)));
+            self.ensure_usage_page(cx);
         }
     }
 
@@ -615,11 +629,7 @@ impl Shell {
                 }
             }
             SettingsSection::Usage => {
-                if self.usage_page.is_none() {
-                    let state = self.state.clone();
-                    let page = cx.new(|cx| UsagePage::new(state, cx));
-                    self.usage_page = Some(page);
-                }
+                self.ensure_usage_page(cx);
                 match &self.usage_page {
                     Some(page) => page.clone().into_any_element(),
                     None => Empty.into_any_element(),
@@ -1186,6 +1196,18 @@ impl Shell {
         self.settings
             .expanded_spaces
             .retain(|id| state.space_row(id).is_some());
-        pruned || self.settings.expanded_spaces.len() != before
+        // Same for a deleted session's subagent-collapse entry: a chat id that
+        // is gone has nothing left to collapse, and a later chat reusing the
+        // id would otherwise open hidden.
+        let collapsed_before = self.settings.collapsed_subagents.len();
+        self.settings
+            .collapsed_subagents
+            .retain(|id| state.chats.iter().any(|chat| &chat.id == id));
+        if self.settings.collapsed_subagents.len() != collapsed_before {
+            self.collapsed_subagents = self.settings.collapsed_subagents.clone();
+        }
+        pruned
+            || self.settings.expanded_spaces.len() != before
+            || self.settings.collapsed_subagents.len() != collapsed_before
     }
 }

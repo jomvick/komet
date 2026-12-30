@@ -203,6 +203,9 @@ pub struct AppState {
     /// `security-defaults.json`); set at
     /// bootstrap so child views can persist small preference files.
     pub data_dir: Option<PathBuf>,
+    /// Live planner/executor preferences — mirrored from `UiSettings` at boot
+    /// and written back by `Shell` when the model picker changes a role.
+    pub orchestrator_prefs: crate::settings::orchestrator::OrchestratorPrefs,
     pub workspace_state: Option<komet_proto::WorkspaceState>,
     /// The sandbox level the next message is sent with. It follows the open
     /// chat (see [`access_for_selection`]) and is updated by
@@ -312,6 +315,7 @@ impl AppState {
             review_comments: HashMap::new(),
             review_comment_flushes: HashMap::new(),
             data_dir: None,
+            orchestrator_prefs: crate::settings::orchestrator::OrchestratorPrefs::default(),
             workspace_state: None,
             access_mode: komet_proto::SandboxLevel::WorkspaceWrite,
             new_chat_access: komet_proto::SandboxLevel::WorkspaceWrite,

@@ -45,6 +45,7 @@ pub mod general;
 pub mod integrations;
 pub mod memory;
 pub mod notifications;
+pub mod orchestrator;
 pub mod prompts;
 pub mod providers;
 pub mod security;
@@ -220,6 +221,11 @@ pub struct UiSettings {
     /// spaces like the remembered-navigation map.
     #[serde(default, skip_serializing_if = "std::collections::HashSet::is_empty")]
     pub expanded_spaces: std::collections::HashSet<String>,
+    /// Sessions whose subagent rows are hidden in the sidebar, by chat id.
+    /// The double-click on a session row toggles membership; the choice
+    /// survives reopening the app. Pruned with the chats.
+    #[serde(default, skip_serializing_if = "std::collections::HashSet::is_empty")]
+    pub collapsed_subagents: std::collections::HashSet<String>,
     /// Whether the "Project" parent in the grouped sidebar shows its space
     /// folders. Defaults to expanded for settings files written before it
     /// existed.
@@ -295,6 +301,9 @@ pub struct UiSettings {
     /// Réglages du navigateur intégré (Settings → Browser).
     #[serde(default)]
     pub browser: BrowserPrefs,
+    /// Device-local planner/executor defaults; disabled for existing installs.
+    #[serde(default)]
+    pub orchestrator: orchestrator::OrchestratorPrefs,
     /// Whether the first-run onboarding finished. `None` = the key is absent,
     /// which is ambiguous: an existing file that predates the flag belongs to
     /// a user who has been driving Komet already (migrated to done at load,
@@ -402,6 +411,7 @@ impl Default for UiSettings {
             tab_order: std::collections::HashMap::new(),
             space_order: Vec::new(),
             expanded_spaces: std::collections::HashSet::new(),
+            collapsed_subagents: std::collections::HashSet::new(),
             project_tree_expanded: true,
             threads_expanded: true,
             sound_enabled: true,
@@ -430,6 +440,7 @@ impl Default for UiSettings {
             files_show_all: false,
             usage_agents: default_usage_agents(),
             browser: BrowserPrefs::default(),
+            orchestrator: orchestrator::OrchestratorPrefs::default(),
             browser_urls: Vec::new(),
             onboarding_completed: None,
             onboarding_key_absent: false,
@@ -795,6 +806,7 @@ mod tests {
             )]),
             space_order: vec!["space-2".to_string(), "space-1".to_string()],
             expanded_spaces: std::collections::HashSet::from(["space-1".to_string()]),
+            collapsed_subagents: std::collections::HashSet::from(["chat-1".to_string()]),
             project_tree_expanded: false,
             threads_expanded: false,
             sound_enabled: false,
@@ -841,6 +853,7 @@ mod tests {
                 download_dir: Some("/tmp/dl".into()),
                 emulation_preset: Some("iphone-se".into()),
             },
+            orchestrator: orchestrator::OrchestratorPrefs::default(),
             browser_urls: vec!["https://example.com".into()],
             onboarding_completed: Some(true),
             onboarding_key_absent: false,
@@ -851,6 +864,10 @@ mod tests {
         assert_eq!(
             saved["expandedSpaces"][0], "space-1",
             "expanded folder state is written under the camelCase key"
+        );
+        assert_eq!(
+            saved["collapsedSubagents"][0], "chat-1",
+            "subagent-collapse state is written under the camelCase key"
         );
         assert_eq!(saved["projectTreeExpanded"], false);
         assert_eq!(saved["threadsExpanded"], false);
@@ -871,6 +888,7 @@ mod tests {
         assert_eq!(loaded.sidebar_width, 300.0);
         assert!(!loaded.reduce_motion);
         assert!(loaded.threads_expanded);
+        assert!(loaded.collapsed_subagents.is_empty());
     }
 
     #[test]
@@ -1312,6 +1330,7 @@ mod tests {
         assert!(!loaded.sidebar_grouped);
         // A file without the key means "every folder collapsed".
         assert!(loaded.expanded_spaces.is_empty());
+        assert!(loaded.collapsed_subagents.is_empty());
     }
 
     #[test]

@@ -726,6 +726,40 @@ impl DocHost {
         &self.inner.config.device_id
     }
 
+    /// Durable, idempotent orchestration progress in the parent transcript.
+    pub fn append_orchestrator_report(
+        &self,
+        chat_id: &str,
+        run_id: &str,
+        task_id: &str,
+        text: &str,
+    ) -> Result<(), EngineError> {
+        let handle = self.open(chat_id)?;
+        let id = format!("orchestrator-{run_id}-{task_id}");
+        if handle
+            .doc
+            .read_entries()?
+            .iter()
+            .any(|entry| entry.id == id)
+        {
+            return Ok(());
+        }
+        handle.doc.push_message(&komet_doc::SessionMessageEntry {
+            id,
+            role: komet_doc::MessageRole::System,
+            parts: vec![komet_doc::MessagePart::Text {
+                id: "t0".into(),
+                text: text.to_owned(),
+            }],
+            created_at: now_ms(),
+            device_id: self.inner.config.device_id.clone(),
+            status: Some(komet_doc::MessageStatus::Complete),
+            continuation_of: None,
+        })?;
+        handle.publish_messages_if_watched();
+        Ok(())
+    }
+
     /// Open (or return) the chat's doc handle: load the local snapshot (or init fresh),
     /// start the change-driven task, and join the edge room when configured.
     pub fn open(&self, chat_id: &str) -> Result<Arc<ChatDocHandle>, EngineError> {

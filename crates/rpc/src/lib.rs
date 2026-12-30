@@ -78,6 +78,11 @@ pub mod methods {
     pub const LIST_AUTOMATION_RUNS: &str = "ListAutomationRuns";
     pub const WATCH_AUTOMATION_RUNS: &str = "WatchAutomationRuns";
     pub const LIST_MODELS: &str = "ListModels";
+    pub const START_ORCHESTRATOR: &str = "StartOrchestrator";
+    pub const APPROVE_ORCHESTRATOR_PLAN: &str = "ApproveOrchestratorPlan";
+    pub const REJECT_ORCHESTRATOR_PLAN: &str = "RejectOrchestratorPlan";
+    pub const GET_ORCHESTRATOR_STATUS: &str = "GetOrchestratorStatus";
+    pub const SET_ORCHESTRATOR_PLANNER: &str = "SetOrchestratorPlanner";
     pub const LIST_COMMANDS: &str = "ListCommands";
     pub const QUEUE_COMMAND: &str = "QueueCommand";
     pub const WATCH_DOC_MESSAGES: &str = "WatchDocMessages";
