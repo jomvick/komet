@@ -171,7 +171,11 @@ impl Shell {
                 ),
             );
             let chat_id = chat.id.clone();
-            if super::sidebar_subagents_visible(status, &subagents) {
+            if super::sidebar_subagents_shown(
+                status,
+                &subagents,
+                self.collapsed_subagents.contains(&chat_id),
+            ) {
                 for (subagent, is_last) in
                     super::branch_rows(selected.as_deref(), &chat_id, &subagents)
                 {
@@ -1148,7 +1152,11 @@ impl Shell {
                 cx,
             );
             out.push((format!("c:{}", row.chat.id), height, element));
-            if super::sidebar_subagents_visible(row.status, &subagents) {
+            if super::sidebar_subagents_shown(
+                row.status,
+                &subagents,
+                self.collapsed_subagents.contains(&row.chat.id),
+            ) {
                 for (subagent, is_last) in
                     super::branch_rows(selected.as_deref(), &row.chat.id, &subagents)
                 {
@@ -1507,7 +1515,11 @@ impl Shell {
                     window,
                     cx,
                 ));
-                if super::sidebar_subagents_visible(status, &subagents) {
+                if super::sidebar_subagents_shown(
+                    status,
+                    &subagents,
+                    self.collapsed_subagents.contains(selected_id),
+                ) {
                     for (subagent, is_last) in
                         super::branch_rows(selected.as_deref(), selected_id, &subagents)
                     {
@@ -1583,7 +1595,11 @@ impl Shell {
                         cx,
                     );
                     rows_div = rows_div.child(element);
-                    if super::sidebar_subagents_visible(status, &subagents) {
+                    if super::sidebar_subagents_shown(
+                        status,
+                        &subagents,
+                        self.collapsed_subagents.contains(&chat_id),
+                    ) {
                         for (subagent, is_last) in
                             super::branch_rows(selected.as_deref(), &chat_id, &subagents)
                         {

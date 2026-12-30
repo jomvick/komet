@@ -98,6 +98,16 @@ pub(super) fn sidebar_subagents_visible(
         .any(crate::transcript::SubagentRowData::is_running)
 }
 
+/// Whether this session's subagent rows are shown: the sidebar visibility
+/// rule, unless the user collapsed them with a double-click on the session row.
+pub(super) fn sidebar_subagents_shown(
+    status: ChatIndicator,
+    rows: &[crate::transcript::SubagentRowData],
+    collapsed: bool,
+) -> bool {
+    !collapsed && sidebar_subagents_visible(status, rows)
+}
+
 /// Rest and hover backgrounds for a virtual subagent row: unselected rows
 /// rest transparent and only brighten on hover, like session rows.
 pub(super) fn subagent_row_backgrounds(
@@ -210,6 +220,29 @@ mod tests {
         assert!(super::sidebar_subagents_visible(
             ChatIndicator::Idle,
             &running
+        ));
+
+        // The double-click collapse overrides the visibility rule, even while
+        // a child is still running.
+        assert!(super::sidebar_subagents_shown(
+            ChatIndicator::Working,
+            &done,
+            false
+        ));
+        assert!(!super::sidebar_subagents_shown(
+            ChatIndicator::Working,
+            &done,
+            true
+        ));
+        assert!(!super::sidebar_subagents_shown(
+            ChatIndicator::Working,
+            &running,
+            true
+        ));
+        assert!(super::sidebar_subagents_shown(
+            ChatIndicator::Completed,
+            &running,
+            false
         ));
     }
 
@@ -560,7 +593,8 @@ impl Shell {
     /// One session row (komet session-row.tsx): status rail on the left
     /// (a live 2×3 mini spinner while working, a dot otherwise), title +
     /// relative time on the first line, "folder · device" underneath aligned
-    /// to the title. Click selects; right-click opens the context menu.
+    /// to the title. Click selects; double-click collapses/expands its subagent
+    /// rows; right-click opens the context menu.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render_chat_row(
         &self,
@@ -765,8 +799,12 @@ impl Shell {
                 })
             })
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.open_chat(select_id.clone(), cx);
+            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                if event.click_count() >= 2 {
+                    this.toggle_subagents_collapsed(select_id.clone(), cx);
+                } else {
+                    this.open_chat(select_id.clone(), cx);
+                }
             }))
             .on_mouse_down(
                 MouseButton::Right,

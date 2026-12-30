@@ -101,6 +101,15 @@ impl Shell {
         cx.notify();
     }
 
+    /// Double-click on a session row: hide its subagent rows in the sidebar,
+    /// double-click again to bring them back (session-transient).
+    pub(super) fn toggle_subagents_collapsed(&mut self, chat_id: String, cx: &mut Context<Self>) {
+        if !self.collapsed_subagents.remove(&chat_id) {
+            self.collapsed_subagents.insert(chat_id);
+        }
+        cx.notify();
+    }
+
     /// `+` (sidebar header, or the titlebar while the sidebar is collapsed):
     /// open the new-session canvas. A set sidebar filter takes precedence;
     /// under "All", use the last selected project as the current pick.

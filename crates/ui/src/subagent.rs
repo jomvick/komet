@@ -55,10 +55,18 @@ pub struct SubagentSpawn {
     pub tool_count: Option<u64>,
 }
 
+/// What a spawn without a task description is called. Such spawns carry no task
+/// identity to group by, so they keep one row each.
+pub(crate) const SUBAGENT_FALLBACK_TITLE: &str = "Subagent";
+
 /// A spawn's display title: its task description, or a generic label when the
 /// harness gave no description.
 pub(crate) fn spawn_title(call: &ToolCall) -> SharedString {
-    SharedString::from(call.subagent_title().unwrap_or("Subagent").to_string())
+    SharedString::from(
+        call.subagent_title()
+            .unwrap_or(SUBAGENT_FALLBACK_TITLE)
+            .to_string(),
+    )
 }
 
 /// What the panel's header shows about the child. The live watch frame is

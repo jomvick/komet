@@ -278,6 +278,9 @@ pub struct Shell {
     pub(super) expanded_spaces: std::collections::HashSet<String>,
     /// Space/filter keys whose session list has been expanded past the 5-row cap.
     pub(super) show_all_sessions: std::collections::HashSet<String>,
+    /// Sessions whose subagent rows are collapsed under the row by double-click
+    /// (session-transient: double-click again to expand).
+    pub(super) collapsed_subagents: std::collections::HashSet<String>,
     /// Lazy panes: no entity (and no RPC) until first opened.
     terminal: Option<Entity<TerminalPanel>>,
     /// Embedded terminal host for right-pane Terminal surfaces — a SEPARATE
@@ -908,6 +911,7 @@ impl Shell {
             data_dir,
             expanded_spaces: settings.expanded_spaces.clone(),
             show_all_sessions: std::collections::HashSet::new(),
+            collapsed_subagents: std::collections::HashSet::new(),
             settings,
             panels: SessionPanels::default(),
             active_chat: String::new(),

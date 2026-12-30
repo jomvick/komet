@@ -755,6 +755,32 @@ fn subagent_row_data_in_doc_order(
             }
         }
     }
+    group_subagent_rows(out)
+}
+
+/// Collapse spawns that share a task title into one row, so a task delegated
+/// repeatedly (`proto_contracts` three times over) does not pile up identical
+/// sidebar/Overview rows. The row keeps the place of the first spawn with that
+/// name and is represented by the newest one — or by the last one still
+/// running, since a settled rerun must not hide active work.
+fn group_subagent_rows(spawns: Vec<SubagentRowData>) -> Vec<SubagentRowData> {
+    let mut out: Vec<SubagentRowData> = Vec::new();
+    for spawn in spawns {
+        let titled = spawn.spawn.title.as_ref() != subagent::SUBAGENT_FALLBACK_TITLE;
+        let title = spawn.spawn.title.trim();
+        let group = titled.then(|| {
+            out.iter_mut()
+                .position(|row| row.spawn.title.trim().eq_ignore_ascii_case(title))
+        });
+        match group.flatten().and_then(|index| out.get_mut(index)) {
+            Some(slot) => {
+                if spawn.is_running() || !slot.is_running() {
+                    *slot = spawn;
+                }
+            }
+            None => out.push(spawn),
+        }
+    }
     out
 }
 
@@ -8333,7 +8359,7 @@ mod tests {
 
     fn spawn_tool_item(id: &str, status: komet_doc::SubagentStatus) -> ToolItem {
         let call = ToolCall::Unknown {
-            name: "Agent: scan".into(),
+            name: format!("Agent: {id}").into(),
             input: None,
         };
         let (chip_label, chip_detail) = tool_chip_content(&call);
@@ -8626,6 +8652,69 @@ mod tests {
             vec![
                 "spawn-0", "spawn-1", "spawn-2", "spawn-3", "spawn-4", "spawn-5", "spawn-6"
             ]
+        );
+    }
+
+    #[test]
+    fn subagent_row_data_groups_spawns_sharing_a_task_title() {
+        let spawn = |id: &str, name: &str, status: komet_doc::SubagentStatus| MessagePart::Tool {
+            id: id.into(),
+            call: ToolCall::Unknown {
+                name: name.into(),
+                input: None,
+            },
+            is_error: false,
+            resolved: true,
+            output: None,
+            diff: None,
+            output_ref: None,
+            output_bytes: None,
+            diff_ref: None,
+            diff_stats: None,
+            subagent_ref: None,
+            subagent_status: Some(status),
+            subagent_tail: None,
+            subagent_duration_ms: None,
+            subagent_tool_count: None,
+        };
+        let rows = rows_for_entry(
+            &assistant(
+                "m-groups",
+                MessageStatus::Complete,
+                vec![
+                    spawn(
+                        "a",
+                        "Agent: proto_contracts",
+                        komet_doc::SubagentStatus::Done,
+                    ),
+                    spawn("b", "Agent: engine_scan", komet_doc::SubagentStatus::Done),
+                    spawn(
+                        "c",
+                        "Agent: proto_contracts",
+                        komet_doc::SubagentStatus::Running,
+                    ),
+                    spawn(
+                        "d",
+                        "Agent: Proto_Contracts",
+                        komet_doc::SubagentStatus::Failed,
+                    ),
+                ],
+            ),
+            false,
+            &mut parse,
+        );
+        let out = subagent_row_data_all(&rows, &HashMap::new());
+        let ids: Vec<&str> = out
+            .iter()
+            .map(|row| row.spawn.parent_tool_use_id.as_ref())
+            .collect();
+        // First-appearance order, one row per task name, and the still-running
+        // spawn stays the group's representative over a settled rerun.
+        assert_eq!(ids, vec!["c", "b"]);
+        assert_eq!(out[0].spawn.title.as_ref(), "proto_contracts");
+        assert_eq!(
+            out[0].spawn.status,
+            Some(komet_doc::SubagentStatus::Running)
         );
     }
 
