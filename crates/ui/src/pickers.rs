@@ -1549,6 +1549,44 @@ impl Pickers {
         cx.notify();
     }
 
+    /// Rail click on the Orchestrator icon. Like a provider/model pick, a
+    /// remembered complete setup selects directly — one click turns the
+    /// orchestrator on for the current chat (or the new-chat draft). The
+    /// role pane only opens to finish a partial config or to edit a chat
+    /// that already runs orchestrated.
+    fn click_orchestrator_rail(&mut self, cx: &mut Context<Self>) {
+        if self.effective_orchestrator(cx).is_none() {
+            let mut config = self.orchestrator_config(cx);
+            let ready = !config.planner.model.is_empty() && !config.executor.model.is_empty();
+            if ready {
+                config.mode = if config.planner.harness == config.executor.harness {
+                    OrchestratorMode::SameProvider
+                } else {
+                    OrchestratorMode::CrossProvider
+                };
+                self.activate_orchestrator(config, cx);
+                self.animate_close(cx);
+                return;
+            }
+        }
+        self.model_rail = ModelRail::Orchestrator;
+        self.orchestrator_target = None;
+        self.viewed_harness = None;
+        self.hovered_model = None;
+        self.traits_preview_hovered = false;
+        self.search_reset_muted = !self.search.read(cx).text().is_empty();
+        self.search.update(cx, |input, cx| {
+            if !input.text().is_empty() {
+                input.set_text("", cx);
+            }
+        });
+        let config = self.orchestrator_config(cx);
+        self.ensure_models(config.planner.harness, ModelsLoad::Fill, cx);
+        self.ensure_models(config.executor.harness, ModelsLoad::Fill, cx);
+        self.active = 0;
+        cx.notify();
+    }
+
     fn back_to_orchestrator_pane(&mut self, cx: &mut Context<Self>) {
         self.orchestrator_target = None;
         self.viewed_harness = None;
@@ -1583,15 +1621,18 @@ impl Pickers {
             reasoning: default_reasoning(&model.reasoning_levels),
         };
         let mut config = self.orchestrator_config(cx);
+        match slot {
+            crate::settings::orchestrator::RoleSlot::Planner => config.planner = role,
+            crate::settings::orchestrator::RoleSlot::Executor => config.executor = role,
+        }
+        // Mode derives from the FINAL harness pair — computing it before the
+        // assignment above would keep a stale SameProvider when a role pick
+        // just moved one side to another provider (engine refuses that).
         config.mode = if config.planner.harness == config.executor.harness {
             OrchestratorMode::SameProvider
         } else {
             OrchestratorMode::CrossProvider
         };
-        match slot {
-            crate::settings::orchestrator::RoleSlot::Planner => config.planner = role,
-            crate::settings::orchestrator::RoleSlot::Executor => config.executor = role,
-        }
         let ready = !config.planner.model.is_empty() && !config.executor.model.is_empty();
 
         let chat_orchestrated = self
@@ -1608,21 +1649,29 @@ impl Pickers {
                 cx.notify();
             });
             if ready {
-                if self.state.read(cx).selected_chat.is_some() {
-                    self.apply_orchestrator_pick(config, cx);
-                } else {
-                    // Mirror the executor into the concrete draft fields, the
-                    // same shape `apply_orchestrator_pick` writes on a chat.
-                    self.config.harness = Some(config.executor.harness);
-                    self.config.model = Some(config.executor.model.clone());
-                    self.config.reasoning = config.executor.reasoning;
-                    self.config.orchestrator = Some(config.clone());
-                    self.defaults.orchestrator = Some(config);
-                    self.save_defaults();
-                }
+                self.activate_orchestrator(config, cx);
             }
         }
         self.back_to_orchestrator_pane(cx);
+    }
+
+    /// Turn the orchestrator on for the current selection once both roles
+    /// name a model: an existing chat rewrites its own config, the new-chat
+    /// canvas mirrors the executor into the draft fields and remembers the
+    /// pick as the sticky default.
+    fn activate_orchestrator(&mut self, config: OrchestratorConfig, cx: &mut Context<Self>) {
+        if self.state.read(cx).selected_chat.is_some() {
+            self.apply_orchestrator_pick(config, cx);
+        } else {
+            // Mirror the executor into the concrete draft fields, the same
+            // shape `apply_orchestrator_pick` writes on a chat.
+            self.config.harness = Some(config.executor.harness);
+            self.config.model = Some(config.executor.model.clone());
+            self.config.reasoning = config.executor.reasoning;
+            self.config.orchestrator = Some(config.clone());
+            self.defaults.orchestrator = Some(config);
+            self.save_defaults();
+        }
     }
 
     /// Activate (or re-role) the orchestrator on the selected chat: the
@@ -1633,6 +1682,13 @@ impl Pickers {
         orchestrator: OrchestratorConfig,
         cx: &mut Context<Self>,
     ) {
+        // Seed the draft harness from the executor when nothing else names
+        // one (fresh chat row, catalog still loading): `update_chat_config`
+        // builds its ChatConfig from `resolved()`, which returns early on a
+        // missing harness — the pick would silently do nothing.
+        if self.effective_harness(cx).is_none() {
+            self.config.harness = Some(orchestrator.executor.harness);
+        }
         let prev_draft = self.config.clone();
         self.update_chat_config(
             cx,
@@ -4115,6 +4171,10 @@ impl Pickers {
         let effective = self.effective_harness(cx);
         let viewed = self.viewed_harness(cx);
         let orchestrator_view = self.model_rail == ModelRail::Orchestrator;
+        // The orchestrator is a mode, not a provider tab: its rail icon wears
+        // the same selected bar a committed provider does while the current
+        // chat/draft runs orchestrated.
+        let orchestrator_active = self.effective_orchestrator(cx).is_some();
         let orchestrator_pane = orchestrator_view && self.orchestrator_target.is_none();
         let model_scroll = self.model_scroll.clone();
         let query = self.search.read(cx).text().trim().to_string();
@@ -4210,33 +4270,18 @@ impl Pickers {
                         el.hover(|s| s.bg(crate::theme::ink(0.06)))
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.model_rail = ModelRail::Orchestrator;
-                        this.orchestrator_target = None;
-                        this.viewed_harness = None;
-                        this.hovered_model = None;
-                        this.traits_preview_hovered = false;
-                        this.search_reset_muted = !this.search.read(cx).text().is_empty();
-                        this.search.update(cx, |input, cx| {
-                            if !input.text().is_empty() {
-                                input.set_text("", cx);
-                            }
-                        });
-                        let config = this.orchestrator_config(cx);
-                        this.ensure_models(config.planner.harness, ModelsLoad::Fill, cx);
-                        this.ensure_models(config.executor.harness, ModelsLoad::Fill, cx);
-                        this.active = 0;
-                        cx.notify();
+                        this.click_orchestrator_rail(cx);
                     }))
                     .child(
                         crate::icons::icon(crate::icons::ORCHESTRATOR)
                             .size(px(17.0))
-                            .text_color(if orchestrator_view {
+                            .text_color(if orchestrator_view || orchestrator_active {
                                 theme.text
                             } else {
                                 theme.text_muted.opacity(0.75)
                             }),
                     )
-                    .when(orchestrator_view, |el| {
+                    .when(orchestrator_view || orchestrator_active, |el| {
                         el.child(rail_indicator(picker_purple(&theme)))
                     }),
             );
