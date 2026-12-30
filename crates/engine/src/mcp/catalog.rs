@@ -173,6 +173,22 @@ impl MemoryBlackboard {
         if norm.is_empty() {
             return Vec::new();
         }
+        // Same gate the event writer applies to records (project enablement +
+        // user exclusions): an auto-claim persists the path and broadcasts
+        // overlap alerts, so an excluded or disabled-project path must never
+        // mint one. Fail closed on a policy read error.
+        let policy_ok = service.is_enabled(project_id).ok().unwrap_or(false)
+            && service
+                .exclusions(project_id)
+                .map(|exclusions| {
+                    !komet_memory::is_default_excluded(&norm)
+                        && !komet_memory::user_excluded(&norm, &exclusions)
+                        && !komet_memory::contains_secret_value(&norm)
+                })
+                .unwrap_or(false);
+        if !policy_ok {
+            return Vec::new();
+        }
         let run_id = format!("chat:{chat_id}");
         let claim = PersistedClaim {
             project_id: project_id.to_string(),

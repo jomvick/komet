@@ -708,6 +708,35 @@ impl MemoryService {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
+    /// [`Self::recent`] scoped to ONE chat and to tool activity BEFORE the row
+    /// limit: compaction snapshots must not lose this chat's edits to other
+    /// chats' event volume, nor spend the window on session/usage rows that
+    /// can never contribute a modified path or a tool error.
+    pub fn recent_tool_activity_for_chat(
+        &self,
+        project_id: &str,
+        chat_id: &str,
+        limit: usize,
+        since_ms: Option<i64>,
+    ) -> Result<Vec<MemoryEvent>, MemoryError> {
+        let conn = lock(&self.conn);
+        let limit = limit.clamp(1, 1000) as i64;
+        let mut stmt = conn.prepare(
+            "SELECT id, project_id, chat_id, source_seq, agent, model, kind,
+                    occurred_at_ms, tool_name, relative_path, outcome,
+                    input_tokens, cached_input_tokens, output_tokens,
+                    reasoning_tokens, duration_ms
+             FROM memory_events
+             WHERE project_id = ?1 AND chat_id = ?4
+               AND kind IN ('tool_call', 'tool_result')
+               AND (?2 IS NULL OR occurred_at_ms >= ?2)
+             ORDER BY occurred_at_ms DESC, id DESC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![project_id, since_ms, limit, chat_id], row_to_event)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
     /// Deterministic 300–500-token handoff briefing, or `None` when the
     /// project has no useful memory (disabled, empty, or all stale).
     /// `exclude` is the receiving (chat_id, agent) pair — see

@@ -683,9 +683,6 @@ struct Inner {
     /// Local project-memory indexer (issue #78 Ph.1): allow-listed event
     /// projection → bounded queue → SQLite writer. Absent in bare tests.
     memory: OnceLock<Arc<crate::memory::MemoryIndexer>>,
-    /// Chats manually compacted via Komet (`CompactSession`) whose next turn
-    /// drops provider `resume` and starts fresh with a `<komet-memory>` briefing.
-    pending_compact_reset: Mutex<std::collections::HashSet<String>>,
     /// Local automation definitions exposed through the internal Komet MCP.
     automations: OnceLock<Arc<crate::AutomationService>>,
     /// Device-local repository manager used to create isolated delegated-task
@@ -753,7 +750,6 @@ impl SessionsEngine {
                 )),
                 subagent_feeds: SubagentFeeds::default(),
                 memory: OnceLock::new(),
-                pending_compact_reset: Mutex::new(std::collections::HashSet::new()),
                 automations: OnceLock::new(),
                 repos: OnceLock::new(),
             }),
@@ -1679,10 +1675,38 @@ impl SessionsEngine {
     /// session's durable state into `komet-memory`, records a completed manual
     /// compaction boundary in the chat doc, and marks the next turn to start
     /// from a clean context window seeded by `<komet-memory>`.
-    pub fn compact_session(&self, chat_id: &str) -> Result<serde_json::Value, String> {
+    ///
+    /// Refuses while a turn is in flight. A PARKED steerable session (turn
+    /// completed, child + mailbox kept warm) is stopped and settled first —
+    /// otherwise the next routed message would enter the old context window
+    /// this compaction is about to invalidate. Refuses too when project
+    /// memory cannot hand anything back: without a usable `<komet-memory>`
+    /// briefing the reset would be pure amnesia (a never-switched chat gets
+    /// no transcript replay either).
+    pub async fn compact_session(&self, chat_id: &str) -> Result<serde_json::Value, String> {
         if self.is_running(chat_id) {
-            return Err("wait for the active run to finish before compacting".into());
+            let turn_active = self.session_status(chat_id).is_some_and(|s| {
+                matches!(
+                    s.status,
+                    SessionStatus::Working | SessionStatus::AwaitingInput
+                )
+            });
+            if turn_active {
+                return Err("wait for the active run to finish before compacting".into());
+            }
+            self.interrupt(chat_id)
+                .await
+                .map_err(|err| format!("failed to settle the parked session: {err}"))?;
         }
+        // The chat doc carries BOTH the visible boundary and the durable
+        // reset marker — without it the compaction cannot be recorded or
+        // enforced across restarts, so fail before touching memory state.
+        let doc = lock(&self.inner.doc_host)
+            .clone()
+            .ok_or_else(|| "chat document host unavailable".to_string())?
+            .open(chat_id)
+            .map_err(|err| format!("failed to open chat doc: {err}"))?;
+
         let now = now_ms();
         let (cwd, agent) = {
             let last = lock(&self.inner.last_requests);
@@ -1716,6 +1740,28 @@ impl SessionsEngine {
             indexer.reset_delta_cursor(chat_id);
         }
 
+        // Usable-handoff gate: the next dispatch drops `resume` and a
+        // never-switched chat gets no transcript replay, so compaction is
+        // only honest when project memory can actually inject a briefing.
+        // `briefing` returns None when memory is disabled or the project has
+        // nothing useful — and it already sees the snapshot fact just written
+        // (create_fact is synchronous).
+        let handoff_ready = !cwd.is_empty()
+            && self.inner.memory.get().is_some_and(|indexer| {
+                indexer
+                    .briefing(&cwd, Some((chat_id, agent.as_str())), None)
+                    .ok()
+                    .flatten()
+                    .is_some()
+            });
+        if !handoff_ready {
+            return Err(
+                "project memory has no handoff for this session — compaction \
+                 would drop the context with nothing to replace it"
+                    .into(),
+            );
+        }
+
         // Capture last known context window fill before resetting.
         let tokens_before = {
             let usage = lock(&self.inner.usage_stats);
@@ -1734,27 +1780,23 @@ impl SessionsEngine {
             summary_bytes: None,
             summary_in_journal: false,
         };
-        let host = lock(&self.inner.doc_host).clone();
-        if let Some(host) = host {
-            match host.open(chat_id) {
-                Ok(doc) => {
-                    if let Err(err) =
-                        doc.doc()
-                            .record_compaction_part(&part, &self.inner.device_id, now)
-                    {
-                        tracing::warn!(chat = %chat_id, error = %err, "compact_session: failed to record boundary part");
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(chat = %chat_id, error = %err, "compact_session: failed to open chat doc");
-                }
-            }
+        if let Err(err) = doc
+            .doc()
+            .record_compaction_part(&part, &self.inner.device_id, now)
+        {
+            return Err(format!("failed to record compaction boundary: {err}"));
         }
+        // Durable reset marker: survives engine restarts and failed first
+        // launches. Dispatch enforces it across BOTH resume sources (journal
+        // scan + provider-session marks) and it is cleared only when the
+        // replacement SessionStarted lands.
+        doc.doc()
+            .set_compact_reset_pending(true)
+            .map_err(|err| format!("failed to persist compaction reset: {err}"))?;
 
         // Drop the cached harness session resume token so the next turn opens
         // a clean context window backed by Komet's compacted memory handoff.
         lock(&self.inner.harness_sessions).remove(chat_id);
-        lock(&self.inner.pending_compact_reset).insert(chat_id.to_string());
 
         Ok(serde_json::json!({
             "status": "ok",
@@ -2087,8 +2129,39 @@ impl SessionsEngine {
             )
         });
         if let Some((run_id, steerable, steer_tx, ledger)) = routed {
+            // Live inter-agent delta on the routed path too: a steer bypasses
+            // the fresh-run prompt assembly below, so fetch the bounded delta
+            // here and prepend it to the STEERED text only — the doc's user
+            // message and the orphan re-dispatch ledger keep the raw prompt.
+            // `is_closed` avoids spending the delta cursor on a mailbox that
+            // cannot accept the message anyway.
+            let delta_block = if steerable
+                && !steer_tx.is_closed()
+                && !request.prompt.trim_start().starts_with('/')
+                && let Some(indexer) = self.inner.memory.get()
+            {
+                match indexer.live_delta(&request.cwd, chat_id, harness_id.as_str()) {
+                    Ok(Some(delta)) => {
+                        let block = crate::memory::memory_delta_block(&delta);
+                        indexer.note_briefing(
+                            &request.cwd,
+                            chat_id,
+                            harness_id.as_str(),
+                            block.chars().count(),
+                        );
+                        Some(block)
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let steered_prompt = match delta_block {
+                Some(block) => format!("{block}\n\n{}", request.prompt),
+                None => request.prompt.clone(),
+            };
             let message = SteerMessage {
-                prompt: request.prompt.clone(),
+                prompt: steered_prompt,
                 message_id: message_id.clone(),
             };
             if steerable && steer_tx.try_send(message).is_ok() {
@@ -2259,7 +2332,11 @@ impl SessionsEngine {
             }
         }
         handle.doc().set_active_provider(harness_id.as_str())?;
-        let force_compact_briefing = lock(&self.inner.pending_compact_reset).remove(chat_id);
+        // Durable compaction reset (chat doc meta): enforced on EVERY dispatch
+        // until the replacement SessionStarted clears it — survives restarts
+        // and failed first launches, and bypasses both resume sources below
+        // (provider-session marks AND the journal/map lookup in resume_for).
+        let force_compact_briefing = handle.doc().compact_reset_pending();
         if force_compact_briefing {
             request.resume = None;
         }
@@ -4633,6 +4710,19 @@ async fn drive_run(
                         provider = %started_harness.as_str(),
                         error = %error,
                         "failed to persist provider session mark"
+                    );
+                }
+                // The replacement provider session has started: the durable
+                // compaction reset has done its job — later turns resume
+                // normally. Cleared HERE (not at dispatch) so a failed first
+                // launch keeps every retry on the fresh-context path.
+                if doc.compact_reset_pending()
+                    && let Err(error) = doc.set_compact_reset_pending(false)
+                {
+                    tracing::warn!(
+                        chat = %chat_id,
+                        error = %error,
+                        "failed to clear compaction reset marker"
                     );
                 }
             }

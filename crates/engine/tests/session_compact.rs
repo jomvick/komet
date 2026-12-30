@@ -183,6 +183,117 @@ impl Harness for RecordingHarness {
     }
 }
 
+/// Seed one project fact so the usable-handoff gate has something to inject.
+fn seed_fact(core: &EngineCore, cwd: &str) {
+    let indexer = core.memory.as_ref().expect("memory indexer wired");
+    indexer
+        .service()
+        .create_fact(&komet_memory::NewMemoryFact {
+            project_id: komet_memory::project_id_for(cwd),
+            chat_id: None,
+            kind: komet_memory::FactKind::State,
+            scope: komet_memory::FactScope::Project,
+            content: "seeded handoff fact for compaction tests".into(),
+            source: komet_memory::FactSource::Observed,
+            source_agent: None,
+            source_model: None,
+            source_event_seq: None,
+            source_path: None,
+            confidence: 0.9,
+            user_confirmed: false,
+            valid_from_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64,
+        })
+        .expect("seed fact");
+}
+
+/// Steerable harness whose completed turn PARKS (child + mailbox stay warm,
+/// run handle kept) instead of ending — the persistent-session shape the
+/// compaction guard must settle before resetting the context.
+struct ParkedHarness {
+    seen: Mutex<Vec<(Option<String>, String)>>,
+    cwd: String,
+}
+
+impl ParkedHarness {
+    fn new(cwd: &str) -> Self {
+        Self {
+            seen: Mutex::new(Vec::new()),
+            cwd: cwd.to_string(),
+        }
+    }
+}
+
+#[async_trait]
+impl Harness for ParkedHarness {
+    fn id(&self) -> HarnessId {
+        HarnessId::Mock
+    }
+    fn display_name(&self) -> &str {
+        "Parked"
+    }
+    fn supports_steering(&self) -> bool {
+        true
+    }
+    fn steering_mode(&self) -> SteeringMode {
+        SteeringMode::TurnBoundary
+    }
+    fn reasoning_levels(&self) -> &[ReasoningLevel] {
+        &[ReasoningLevel::Medium]
+    }
+    async fn models(&self) -> Result<Vec<Model>, HarnessError> {
+        Ok(vec![])
+    }
+    async fn run(
+        &self,
+        request: RunRequest,
+        controls: RunControls,
+    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+        if request.cwd == self.cwd {
+            self.seen
+                .lock()
+                .await
+                .push((request.resume.clone(), request.prompt.clone()));
+        }
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<AgentEvent, HarnessError>>(8);
+        let events = vec![
+            session_started("hs-parked", &self.cwd),
+            AgentEvent::ToolCall {
+                id: "t1".into(),
+                call: ToolCall::EditFile {
+                    path: format!("{}/src/lib.rs", self.cwd),
+                    old_string: None,
+                    new_string: None,
+                },
+            },
+            AgentEvent::ToolResult {
+                id: "t1".into(),
+                is_error: false,
+                output: None,
+                diff: None,
+            },
+            done(DoneStatus::Completed, "hs-parked"),
+        ];
+        let interrupt = controls.interrupt.clone();
+        tokio::spawn(async move {
+            for event in events {
+                if tx.send(Ok(event)).await.is_err() {
+                    return;
+                }
+            }
+            // A real persistent session keeps its stream open after the turn
+            // parks — hold it until the engine interrupts the child.
+            interrupt.cancelled().await;
+        });
+        Ok(futures::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|event| (event, rx))
+        })
+        .boxed())
+    }
+}
+
 fn assemble(dir: &std::path::Path, harness: Arc<dyn Harness>) -> EngineCore {
     let registry = HarnessRegistry::new();
     registry.register(harness);
@@ -244,6 +355,7 @@ async fn compact_session_records_boundary_and_resets_the_next_turn() {
     let reply = core
         .sessions
         .compact_session(CHAT)
+        .await
         .expect("compact succeeds");
     assert_eq!(reply["status"], "ok");
     assert!(
@@ -270,6 +382,17 @@ async fn compact_session_records_boundary_and_resets_the_next_turn() {
     assert_eq!(compaction.0, komet_proto::CompactionStatus::Completed);
     assert_eq!(compaction.1.as_deref(), Some("manual"));
     assert!(compaction.2.starts_with("komet-compact-"));
+
+    // The reset marker is durable (chat doc meta), not process-local: it must
+    // still be pending until the replacement session actually starts.
+    assert!(
+        core.doc_host
+            .open(CHAT)
+            .expect("open chat")
+            .doc()
+            .compact_reset_pending(),
+        "compaction reset marker must be persisted in the chat doc"
+    );
 
     // Turn two must NOT resume the old provider session, and must be seeded
     // with a `<komet-memory>` briefing instead.
@@ -298,6 +421,17 @@ async fn compact_session_records_boundary_and_resets_the_next_turn() {
     assert!(
         !seen[1].1.contains("<komet-memory-delta>"),
         "a freshly compacted session gets a briefing, not a delta"
+    );
+
+    // The replacement SessionStarted cleared the durable marker.
+    assert!(
+        !core
+            .doc_host
+            .open(CHAT)
+            .expect("open chat")
+            .doc()
+            .compact_reset_pending(),
+        "compaction reset marker must clear once the new session starts"
     );
 
     // The snapshot fact survived into the store.
@@ -342,6 +476,7 @@ async fn compact_session_refuses_while_a_run_is_live() {
     let err = core
         .sessions
         .compact_session(CHAT)
+        .await
         .expect_err("compaction must be refused while a run is live");
     assert!(
         err.contains("active run"),
@@ -363,7 +498,8 @@ async fn compact_session_refuses_while_a_run_is_live() {
         "a refused compaction must not write a boundary part"
     );
 
-    // Once the run is gone, compaction is allowed again.
+    // Once the run is gone, compaction is allowed again — provided project
+    // memory can hand something back (the usable-handoff gate).
     core.sessions.interrupt(CHAT).await.expect("interrupt");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while core.sessions.is_running(CHAT) {
@@ -373,7 +509,155 @@ async fn compact_session_refuses_while_a_run_is_live() {
         );
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
+    seed_fact(&core, "/tmp");
     core.sessions
         .compact_session(CHAT)
+        .await
         .expect("compaction succeeds once the run is gone");
+}
+
+/// A completed turn on a steerable harness PARKS: the run handle stays in the
+/// map (idle reaper owns it for 30 min) with status Idle. Compaction must NOT
+/// refuse that as "run live" — it settles the parked child first, then resets.
+#[tokio::test(flavor = "multi_thread")]
+async fn compact_session_settles_a_parked_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(project.join("src/lib.rs"), "pub fn hello() {}\n").unwrap();
+    let cwd = project.to_string_lossy().to_string();
+
+    let harness = Arc::new(ParkedHarness::new(&cwd));
+    let core = assemble(dir.path(), harness.clone());
+
+    core.sessions
+        .dispatch(CHAT, HarnessId::Mock, run_request("first turn", &cwd), None)
+        .await
+        .expect("dispatch first turn");
+    // The turn completes but the run PARKS: still "running" (handle alive),
+    // status back to Idle.
+    wait_for(
+        || {
+            core.sessions.session_status(CHAT).map(|s| s.status)
+                == Some(komet_proto::SessionStatus::Idle)
+        },
+        "first turn to park",
+    )
+    .await;
+    assert!(
+        core.sessions.is_running(CHAT),
+        "a parked steerable session keeps its run handle"
+    );
+
+    // Compaction settles the parked child, then proceeds.
+    let reply = core
+        .sessions
+        .compact_session(CHAT)
+        .await
+        .expect("compaction settles the parked session");
+    assert_eq!(reply["status"], "ok");
+    wait_for(|| !core.sessions.is_running(CHAT), "parked run to settle").await;
+
+    // The next turn starts fresh: no resume token, memory briefing injected,
+    // and the durable marker clears on the new SessionStarted.
+    core.sessions
+        .dispatch(
+            CHAT,
+            HarnessId::Mock,
+            run_request("after compact", &cwd),
+            None,
+        )
+        .await
+        .expect("dispatch second turn");
+    wait_for(
+        || {
+            core.sessions.session_status(CHAT).map(|s| s.status)
+                == Some(komet_proto::SessionStatus::Idle)
+        },
+        "second turn to park",
+    )
+    .await;
+
+    let seen = harness.seen.lock().await.clone();
+    assert_eq!(seen.len(), 2, "two recorded runs: {seen:?}");
+    assert_eq!(
+        seen[1].0, None,
+        "the post-compaction turn must drop the provider resume token"
+    );
+    assert!(
+        seen[1].1.contains("<komet-memory>"),
+        "post-compaction prompt must carry the memory briefing: {}",
+        seen[1].1
+    );
+    assert!(
+        !core
+            .doc_host
+            .open(CHAT)
+            .expect("open chat")
+            .doc()
+            .compact_reset_pending(),
+        "compaction reset marker must clear once the new session starts"
+    );
+}
+
+/// The usable-handoff gate: with project memory disabled the next dispatch
+/// would inject NO briefing, so compaction must refuse instead of dropping
+/// the provider context into amnesia.
+#[tokio::test(flavor = "multi_thread")]
+async fn compact_session_refuses_when_memory_cannot_hand_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(project.join("src/lib.rs"), "pub fn hello() {}\n").unwrap();
+    let cwd = project.to_string_lossy().to_string();
+
+    let harness = Arc::new(RecordingHarness::new(&cwd));
+    let core = assemble(dir.path(), harness);
+
+    core.sessions
+        .dispatch(CHAT, HarnessId::Mock, run_request("first turn", &cwd), None)
+        .await
+        .expect("dispatch first turn");
+    wait_for(|| !core.sessions.is_running(CHAT), "first turn to finish").await;
+
+    // Memory off for this project → no briefing can be injected next turn.
+    let project_id = komet_memory::project_id_for(&cwd);
+    core.memory
+        .as_ref()
+        .expect("memory indexer wired")
+        .service()
+        .set_enabled(&project_id, false)
+        .expect("disable project memory");
+
+    let err = core
+        .sessions
+        .compact_session(CHAT)
+        .await
+        .expect_err("compaction must refuse without a usable handoff");
+    assert!(err.contains("handoff"), "unexpected refusal reason: {err}");
+
+    // Nothing was reset: no boundary part, no pending marker.
+    assert!(
+        core.doc_host
+            .open(CHAT)
+            .expect("open chat")
+            .doc()
+            .read_entries()
+            .expect("read entries")
+            .iter()
+            .all(|entry| !entry
+                .parts
+                .iter()
+                .any(|p| matches!(p, MessagePart::Compaction { .. }))),
+        "a refused compaction must not write a boundary part"
+    );
+    assert!(
+        !core
+            .doc_host
+            .open(CHAT)
+            .expect("open chat")
+            .doc()
+            .compact_reset_pending(),
+        "a refused compaction must not leave a pending reset marker"
+    );
 }

@@ -3587,6 +3587,7 @@ impl RpcService for EngineRpc {
                 let reply = self
                     .sessions
                     .compact_session(&p.chat_id)
+                    .await
                     .map_err(RpcError::Failed)?;
                 RpcReply::value(&reply)
             }

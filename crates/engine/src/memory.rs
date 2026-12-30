@@ -1336,13 +1336,15 @@ impl MemoryIndexer {
         self.flush_barrier(chat_id);
         let project_id = lock(&self.projector).project_id(cwd);
         let since = now_ms().saturating_sub(komet_memory::BRIEFING_WINDOW_MS);
-        let recent = self.svc.recent(&project_id, 80, Some(since))?;
+        // Chat + tool-kind scoping happens in SQL BEFORE the limit: other
+        // chats' event volume must not push this chat's edits out of the
+        // snapshot window.
+        let recent =
+            self.svc
+                .recent_tool_activity_for_chat(&project_id, chat_id, 80, Some(since))?;
         let mut modified: Vec<String> = Vec::new();
         let mut failures: Vec<String> = Vec::new();
         for event in recent {
-            if event.chat_id != chat_id {
-                continue;
-            }
             if event.outcome.as_deref() == Some("error")
                 && let Some(tool) = event.tool_name.as_deref()
             {

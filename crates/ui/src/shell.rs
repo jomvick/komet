@@ -1742,19 +1742,37 @@ impl Shell {
                         let pickers = composer.pickers().clone();
                         pickers.update(cx, |pickers, cx| pickers.close(cx));
                     });
-                    let (engine, chat_id) = {
+                    let (engine, chat_id, target_device) = {
                         let st = this.state.read(cx);
-                        (st.engine().cloned(), this.active_chat.clone())
+                        let target_device = st
+                            .chats
+                            .iter()
+                            .find(|c| c.id == this.active_chat)
+                            .and_then(|c| st.rpc_target_for_device(&c.device_id));
+                        (
+                            st.engine().cloned(),
+                            this.active_chat.clone(),
+                            target_device,
+                        )
                     };
                     if let Some(engine) = engine
                         && !chat_id.is_empty()
                     {
                         cx.spawn(async move |this, cx| {
+                            let mut params = serde_json::json!({ "chatId": chat_id });
+                            // The chat may live on a paired device: the engine
+                            // only answers for its own host unless the RPC is
+                            // relay-forwarded with targetDeviceId.
+                            if let Some(target) = target_device
+                                && let Some(map) = params.as_object_mut()
+                            {
+                                map.insert("targetDeviceId".into(), target.into());
+                            }
                             let result = crate::attachments::call_with_timeout(
                                 &engine,
                                 cx.background_executor(),
                                 komet_rpc::methods::COMPACT_SESSION,
-                                serde_json::json!({ "chatId": chat_id }),
+                                params,
                                 std::time::Duration::from_secs(20),
                             )
                             .await;
