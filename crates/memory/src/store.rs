@@ -1697,8 +1697,14 @@ impl MemoryService {
     /// Delete every retained record for a whole project. `horizons` maps
     /// each known chat to its journal tail (`u64::MAX` = journal gone, chat
     /// dead) so per-(chat, project) tombstones prevent catch-up AND queued
-    /// records from resurrecting rows; project settings (enable flag,
-    /// exclusions) are kept — forgetting activity is not a settings reset.
+    /// records from resurrecting rows.
+    ///
+    /// This is a full removal, not a settings reset: the `memory_projects`
+    /// row goes too, so the project disappears from Settings → Memory. A
+    /// kept row would leave the project listed forever with zero events —
+    /// `list_projects` seeds from it — which is why "Forget this project"
+    /// looked like it did nothing. Enabling memory for the project again
+    /// later simply re-creates the row at its defaults.
     pub fn forget_project(
         &self,
         project_id: &str,
@@ -1732,6 +1738,28 @@ impl MemoryService {
         )?;
         tx.execute(
             "DELETE FROM memory_metrics WHERE project_id = ?1",
+            params![project_id],
+        )?;
+        // Compaction rollups, live coordination claims and inter-agent
+        // messages all derive from the same activity: leaving them behind
+        // would keep a forgotten project's history in the store. (No
+        // `memory_files` delete needed — those rows reference
+        // `memory_graph_nodes` and foreign keys are ON, so they went with
+        // the nodes above.)
+        tx.execute(
+            "DELETE FROM memory_rollups WHERE project_id = ?1",
+            params![project_id],
+        )?;
+        tx.execute(
+            "DELETE FROM memory_claims WHERE project_id = ?1",
+            params![project_id],
+        )?;
+        tx.execute(
+            "DELETE FROM memory_messages WHERE project_id = ?1",
+            params![project_id],
+        )?;
+        tx.execute(
+            "DELETE FROM memory_projects WHERE project_id = ?1",
             params![project_id],
         )?;
         // Tombstones: jump every known chat's cursor past its journal tail
@@ -4313,7 +4341,7 @@ mod tests {
     }
 
     #[test]
-    fn forget_project_keeps_settings_and_tombstones_chats() {
+    fn forget_project_removes_the_project_and_tombstones_chats() {
         let (svc, _dir) = svc();
         svc.set_enabled("p_test", false).unwrap();
         svc.enqueue(MemoryItem::Record(Box::new(rec(1, "session_start"))))
@@ -4321,11 +4349,78 @@ mod tests {
         wait_for(|| svc.chat_cursor("chat-1").unwrap().last_seq == 1);
         svc.forget_project("p_test", &[("chat-1".into(), 9)])
             .unwrap();
-        // Forgetting activity is not a settings reset.
-        assert!(!svc.is_enabled("p_test").unwrap());
+        // The project is gone from the store, not merely emptied: its
+        // settings row is what kept it listed in Settings → Memory.
+        assert!(
+            svc.list_projects().unwrap().is_empty(),
+            "forgotten project must disappear from the project list"
+        );
+        // Defaults again — a forgotten project is a fresh project.
+        assert!(svc.is_enabled("p_test").unwrap());
         let cursor = svc.chat_cursor("chat-1").unwrap();
         assert_eq!(cursor.last_seq, 9);
         assert_eq!(cursor.gap_seq, None);
+    }
+
+    #[test]
+    fn forget_project_clears_rollups_claims_and_messages() {
+        let (svc, _dir) = svc();
+        let now = now_ms();
+        // Seed the three compaction/coordination tables through their real
+        // paths so the delete order (FK cascade, triggers) is exercised.
+        let mut event = rec(1, "tool_call");
+        event.tool_name = Some("read_file".into());
+        event.occurred_at_ms = now - 3 * 60 * 60 * 1000;
+        svc.enqueue(MemoryItem::Record(Box::new(event))).unwrap();
+        wait_for(|| svc.stats("p_test").unwrap().events == 1);
+        let policy = crate::compact::CompactionPolicy {
+            rollup_after_ms: 0,
+            keep_latest_per_group: 0,
+            ..Default::default()
+        };
+        svc.compact_project("p_test", &policy, now).unwrap();
+        assert!(
+            svc.try_upsert_claim(&crate::coord::PersistedClaim {
+                project_id: "p_test".into(),
+                run_id: "chat:chat-1".into(),
+                chat_id: "chat-1".into(),
+                agent: "codex".into(),
+                key: "k".into(),
+                paths: vec!["src/lib.rs".into()],
+                intent: "edit".into(),
+                mode: crate::coord::ClaimMode::Advisory,
+                created_at_ms: now,
+                updated_at_ms: now,
+                expires_at_ms: now + 60_000,
+            }),
+            "claim must be queued"
+        );
+        svc.post_agent_message(&crate::coord::NewAgentMessage {
+            project_id: "p_test".into(),
+            from_run_id: "chat:chat-1".into(),
+            from_agent: "codex".into(),
+            to_agent: Some("opencode".into()),
+            to_run_id: None,
+            kind: "note".into(),
+            paths: vec!["src/lib.rs".into()],
+            body: "watch out".into(),
+            created_at_ms: now,
+            expires_at_ms: now + 60_000,
+        })
+        .unwrap();
+        // The claim rides the async writer queue: wait for it to land so the
+        // test proves the DELETE removes a row, not a not-yet-written one.
+        wait_for(|| !svc.list_claims("p_test", now).unwrap().is_empty());
+
+        svc.forget_project("p_test", &[]).unwrap();
+
+        assert!(svc.rollups("p_test", 50).unwrap().is_empty());
+        assert!(svc.list_claims("p_test", now).unwrap().is_empty());
+        assert!(
+            svc.list_agent_messages_since("p_test", now - 1, now + 1, 50)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
