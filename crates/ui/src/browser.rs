@@ -1533,7 +1533,7 @@ impl BrowserSurface {
             self.annotation_drafts.push(AnnotationDraft {
                 id,
                 context: context.clone(),
-                selected: false,
+                selected: true,
             });
         }
         if let Err(error) = self.persist_annotation_drafts() {
@@ -1550,6 +1550,8 @@ impl BrowserSurface {
         let previous_drafts = self.annotation_drafts.clone();
         let selected = take_selected(&mut self.annotation_drafts);
         if selected.is_empty() {
+            self.flash_status("Select at least one annotation draft first", cx);
+            cx.notify();
             return;
         }
         let contexts = selected.into_iter().map(|draft| draft.context).collect();
@@ -1557,6 +1559,9 @@ impl BrowserSurface {
             self.annotation_drafts = previous_drafts;
             self.flash_status(error, cx);
             return;
+        }
+        if self.annotation_drafts.is_empty() {
+            self.annotation_list_open = false;
         }
         cx.emit(BrowserSurfaceEvent::AddAnnotations(contexts));
         self.flash_status("Selected annotations added to chat", cx);
