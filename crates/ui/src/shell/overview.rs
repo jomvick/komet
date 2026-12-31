@@ -671,7 +671,7 @@ impl Shell {
             })
             .on_hover(motion::hover_listener(fade, cx.entity_id()))
             .tab_index(0)
-            .aria_label("Overview: plan, terminal, pull request, commits and changes")
+            .aria_label("Overview: plan, pull request, commits and changes")
             // Inside the titlebar drag region: carve the rect out of it.
             .occlude()
             .on_mouse_down(
@@ -750,23 +750,6 @@ impl Shell {
                 state.workspace_switcher(),
             )
         };
-        let terminal_btn =
-            popover::menu_row(theme, false, "overview-terminal-toggle", cx.entity_id())
-                .id("overview-terminal-toggle")
-                .mx(px(4.0))
-                .mb(px(2.0))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.close_github_menu(cx);
-                    this.toggle_terminal(window, cx);
-                }))
-                .child(
-                    icon(icons::TERMINAL)
-                        .size(px(15.0))
-                        .text_color(theme.text_muted),
-                )
-                .child(SharedString::from("Terminal"));
-
         let mut body = div()
             .flex()
             .flex_col()
@@ -948,8 +931,6 @@ impl Shell {
                 .child(device_switcher)
                 .child(add_device),
         );
-        body = body.child(terminal_btn);
-
         let open_project = cx.listener(|this, _, _, cx| {
             cx.stop_propagation();
             this.close_github_menu(cx);

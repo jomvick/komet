@@ -316,10 +316,23 @@ impl Shell {
         } else {
             content_left
         };
-        // Overview (Terminal + GitHub PR/worktree/open-in-Cursor) controls sit
-        // just to the LEFT of the right pane while it is open, on the
+        // Overview (GitHub PR/worktree/open-in-Cursor) + Terminal controls
+        // sit just to the LEFT of the right pane while it is open, on the
         // workspace side of its boundary.
-        let overview = self.render_overview_button(&theme, cx);
+        let terminal_toggle = header_icon_button(
+            "toggle-terminal",
+            icons::TERMINAL,
+            &theme,
+            cx.entity_id(),
+            cx.listener(|this, _, window, cx| this.toggle_terminal(window, cx)),
+        );
+        let overview = div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .child(self.render_overview_button(&theme, cx))
+            .child(terminal_toggle)
+            .into_any_element();
         let panel_toggle = header_icon_button(
             "toggle-changes",
             icons::SIDEBAR_MINIMALISTIC,
@@ -347,10 +360,10 @@ impl Shell {
                 Theme::SPACE_LG,
             );
             // Reserve the space consumed before `trailing` inside `inner`
-            // (row_left + overview button 28px + gaps) so `trailing` can
-            // never overflow past `viewport_width` into the OS caption
-            // controls (`-`, `❐`, `×`) at top-right.
-            let prefix_budget = if takeover { 28.0 + 8.0 } else { 28.0 + 24.0 };
+            // (row_left + overview/terminal buttons ~60px + gaps) so
+            // `trailing` can never overflow past `viewport_width` into the OS
+            // caption controls (`-`, `❐`, `×`) at top-right.
+            let prefix_budget = if takeover { 60.0 + 8.0 } else { 60.0 + 24.0 };
             let avail = (self.viewport_width - row_left - prefix_budget).max(0.0);
             // Surface tabs stay inside the pane header; expand and close
             // controls sit beside them at the pane's right edge.
