@@ -1039,8 +1039,21 @@ impl EngineRpc {
             )
             .map_err(RpcError::Failed)?;
         let mut planner_request = parent_request;
+        let ceiling_wire = match active_permission {
+            komet_proto::SandboxLevel::ReadOnly => "read-only",
+            komet_proto::SandboxLevel::WorkspaceWrite => "workspace-write",
+            komet_proto::SandboxLevel::DangerFullAccess => "danger-full-access",
+        };
         planner_request.prompt = format!(
-            "Plan this request as JSON only. Return exactly {{\"tasks\":[{{\"id\":\"...\",\"objective\":\"...\",\"dependencies\":[],\"context\":[],\"requestedPermission\":\"workspace-write\",\"acceptanceCriteria\":[\"...\"]}}]}}.\nRun id: {run_id}\nActive permission ceiling: {active_permission:?}.\nRequest:\n{}",
+            "Plan this request as JSON only. Return exactly {{\"tasks\":[{{\"id\":\"...\",\"objective\":\"...\",\"dependencies\":[],\"context\":[],\"requestedPermission\":\"{ceiling_wire}\",\"acceptanceCriteria\":[\"...\"]}}]}}.\n\
+            Planning rules:\n\
+            - Simple single-goal request: return EXACTLY 1 task with empty dependencies.\n\
+            - Multi-part request: split into clear, non-overlapping tasks/phases.\n\
+            - Tasks with no dependencies between them MUST have empty \"dependencies\": [] so they run in parallel on separate executors.\n\
+            - Only list a task id in \"dependencies\" when a later phase genuinely depends on that earlier task's output.\n\
+            - Declare each task's \"requestedPermission\" as the minimum access it needs (\"read-only\" for analysis/review, \"workspace-write\" for edits/tests, \"danger-full-access\" only if needed and allowed), never above the orchestrator's user-granted ceiling \"{ceiling_wire}\"; every executor runs with that full granted access.\n\
+            - Keep each task \"objective\" concise and self-contained.\n\
+            Run id: {run_id}\nActive permission ceiling: {ceiling_wire}.\nRequest:\n{}",
             request.prompt
         );
         planner_request.harness = Some(request.config.planner.harness);
@@ -1278,6 +1291,7 @@ impl EngineRpc {
             .plan
             .clone()
             .ok_or_else(|| RpcError::Failed("orchestrator plan is missing".into()))?;
+        let waves = crate::orchestrator::execution_waves(&plan).map_err(RpcError::Failed)?;
         let mut completed = run
             .status
             .tasks
@@ -1286,23 +1300,15 @@ impl EngineRpc {
             .map(|task| task.task_id.clone())
             .collect::<HashSet<_>>();
         let mut results = Vec::new();
-        for task in plan.tasks {
-            if completed.contains(&task.id) {
+        let mut total_tokens = run.tokens_used;
+
+        for wave in waves {
+            let pending: Vec<_> = wave
+                .into_iter()
+                .filter(|task| !completed.contains(&task.id))
+                .collect();
+            if pending.is_empty() {
                 continue;
-            }
-            if task
-                .dependencies
-                .iter()
-                .any(|dependency| !completed.contains(dependency))
-            {
-                run.status.status = komet_proto::OrchestratorRunStatus::Blocked;
-                store
-                    .put(run_id.to_string(), run)
-                    .map_err(RpcError::Failed)?;
-                return Err(RpcError::Failed(format!(
-                    "task {} is blocked by an unfinished dependency",
-                    task.id
-                )));
             }
             let parent_permission = self
                 .workspace
@@ -1313,167 +1319,216 @@ impl EngineRpc {
                 run.status.active_permission,
                 parent_permission,
             );
-            if !crate::orchestrator::permission_within(task.requested_permission, active) {
-                let entry = run
-                    .status
-                    .tasks
-                    .iter_mut()
-                    .find(|entry| entry.task_id == task.id)
-                    .expect("validated task has status");
-                entry.status = komet_proto::OrchestratorTaskStatus::Blocked;
-                run.status.status = komet_proto::OrchestratorRunStatus::Blocked;
-                store
-                    .put(run_id.to_string(), run)
-                    .map_err(RpcError::Failed)?;
-                return Ok(());
-            }
-            let role = run.config.executor.clone();
-            let prompt = crate::orchestrator::task_prompt(&task, &results);
-            if let Some(entry) = run
-                .status
-                .tasks
-                .iter_mut()
-                .find(|entry| entry.task_id == task.id)
-            {
-                entry.status = komet_proto::OrchestratorTaskStatus::Running;
-            }
-            store
-                .put(run_id.to_string(), run.clone())
-                .map_err(RpcError::Failed)?;
-            let delegated = match self
-                .sessions
-                .delegate_orchestrator_task(
-                    &run.status.chat_id,
-                    &role,
-                    task.requested_permission,
-                    run_id,
-                    &task.id,
-                    &prompt,
-                )
-                .await
-            {
-                Ok(child) => child,
-                Err(first_error) => {
-                    if let Some(fallback) = &run.config.fallback_executor {
-                        self.validate_orchestrator_role(fallback).await?;
-                        self.sessions.delegate_orchestrator_task(&run.status.chat_id, fallback, task.requested_permission, run_id, &task.id, &prompt).await
-                        .map_err(|fallback_error| RpcError::Failed(format!("executor failed ({first_error}); fallback failed ({fallback_error})")))?
-                    } else {
-                        return Err(RpcError::Failed(first_error));
-                    }
+            for task in &pending {
+                if !crate::orchestrator::permission_within(task.requested_permission, active) {
+                    let _ = store.update(run_id, |r| {
+                        if let Some(entry) =
+                            r.status.tasks.iter_mut().find(|e| e.task_id == task.id)
+                        {
+                            entry.status = komet_proto::OrchestratorTaskStatus::Blocked;
+                        }
+                        r.status.status = komet_proto::OrchestratorRunStatus::Blocked;
+                    });
+                    return Ok(());
                 }
-            };
-            if let Some(entry) = run
-                .status
-                .tasks
-                .iter_mut()
-                .find(|entry| entry.task_id == task.id)
-            {
-                entry.child_chat_id = Some(delegated.task_id.clone());
             }
+
+            // Mark every task in the wave as Running before spawning executors in parallel.
+            let pending_ids: HashSet<String> = pending.iter().map(|t| t.id.clone()).collect();
             store
-                .put(run_id.to_string(), run.clone())
+                .update(run_id, |r| {
+                    for entry in &mut r.status.tasks {
+                        if pending_ids.contains(&entry.task_id) {
+                            entry.status = komet_proto::OrchestratorTaskStatus::Running;
+                        }
+                    }
+                })
                 .map_err(RpcError::Failed)?;
-            let child_seq = self
-                .sessions
-                .latest_seq(&delegated.task_id)
-                .saturating_sub(1);
+
+            let role = run.config.executor.clone();
+            let fallback_role = run.config.fallback_executor.clone();
+            let max_attempts = run.config.max_attempts;
             let timeout_ms = run
                 .config
                 .max_duration_ms
                 .unwrap_or(10 * 60 * 1000)
                 .min(30 * 60 * 1000);
-            let (mut output, mut tokens) = self
-                .collect_orchestrator_turn(&delegated.task_id, child_seq, timeout_ms)
-                .await?;
-            let mut attempts = 1;
-            let mut verification = self.verify_orchestrator_child(&delegated.task_id).await;
-            while verification.is_err() && attempts < run.config.max_attempts {
-                let current = self
-                    .workspace
-                    .chat_config(&run.status.chat_id)
-                    .map(|config| config.sandbox)
-                    .unwrap_or(run.status.active_permission);
-                if !crate::orchestrator::permission_within(
-                    task.requested_permission,
-                    crate::orchestrator::restrictive_permission(
-                        run.status.active_permission,
-                        current,
-                    ),
-                ) {
-                    break;
+            let parent_chat_id = run.status.chat_id.clone();
+            let run_active_permission = run.status.active_permission;
+
+            // Spawn every task in this phase concurrently. A single-task wave
+            // runs one executor; a multi-task wave runs them in parallel.
+            let futures = pending.into_iter().map(|task| {
+                let prompt = crate::orchestrator::task_prompt(&task, &results);
+                let role = role.clone();
+                let fallback_role = fallback_role.clone();
+                let parent_chat_id = parent_chat_id.clone();
+                async move {
+                    let delegated = match self
+                        .sessions
+                        .delegate_orchestrator_task(
+                            &parent_chat_id,
+                            &role,
+                            active,
+                            run_id,
+                            &task.id,
+                            &prompt,
+                        )
+                        .await
+                    {
+                        Ok(child) => child,
+                        Err(first_error) => {
+                            if let Some(fallback) = &fallback_role {
+                                self.validate_orchestrator_role(fallback).await?;
+                                self.sessions
+                                    .delegate_orchestrator_task(
+                                        &parent_chat_id,
+                                        fallback,
+                                        active,
+                                        run_id,
+                                        &task.id,
+                                        &prompt,
+                                    )
+                                    .await
+                                    .map_err(|fallback_error| {
+                                        RpcError::Failed(format!(
+                                            "executor failed ({first_error}); fallback failed ({fallback_error})"
+                                        ))
+                                    })?
+                            } else {
+                                return Err(RpcError::Failed(first_error));
+                            }
+                        }
+                    };
+                    let _ = store.update(run_id, |r| {
+                        if let Some(entry) =
+                            r.status.tasks.iter_mut().find(|e| e.task_id == task.id)
+                        {
+                            entry.child_chat_id = Some(delegated.task_id.clone());
+                        }
+                    });
+                    let child_seq = self
+                        .sessions
+                        .latest_seq(&delegated.task_id)
+                        .saturating_sub(1);
+                    let (mut output, mut tokens) = self
+                        .collect_orchestrator_turn(&delegated.task_id, child_seq, timeout_ms)
+                        .await?;
+                    let mut attempts = 1;
+                    let mut verification = self.verify_orchestrator_child(&delegated.task_id).await;
+                    while verification.is_err() && attempts < max_attempts {
+                        let current = self
+                            .workspace
+                            .chat_config(&parent_chat_id)
+                            .map(|config| config.sandbox)
+                            .unwrap_or(run_active_permission);
+                        let retry_permission = crate::orchestrator::restrictive_permission(
+                            run_active_permission,
+                            current,
+                        );
+                        if !crate::orchestrator::permission_within(
+                            task.requested_permission,
+                            retry_permission,
+                        ) {
+                            break;
+                        }
+                        attempts += 1;
+                        let feedback = format!(
+                            "Retry task {}. Previous worker output:\n{}\nVerification failed: {}",
+                            task.id,
+                            output.chars().take(2_000).collect::<String>(),
+                            verification.as_ref().err().unwrap()
+                        );
+                        let mut retry = self
+                            .doc_host
+                            .request_from_chat_row(&delegated.task_id, &feedback)
+                            .ok_or_else(|| {
+                                RpcError::Failed(
+                                    "child session request context is unavailable".into(),
+                                )
+                            })?;
+                        // Respect manual model/provider changes made directly on
+                        // the executor child session.
+                        let child_cfg = self.workspace.chat_config(&delegated.task_id);
+                        let retry_harness = child_cfg
+                            .as_ref()
+                            .map(|c| c.harness)
+                            .unwrap_or(role.harness);
+                        if let Some(cfg) = child_cfg {
+                            retry.harness = Some(cfg.harness);
+                            retry.model = cfg.model;
+                            retry.reasoning = cfg.reasoning;
+                        }
+                        retry.prompt = feedback;
+                        retry.sandbox = retry_permission;
+                        retry.sandbox_options = None;
+                        retry.use_mcp = false;
+                        retry.mcp = None;
+                        retry.mcp_external.clear();
+                        let since = self.sessions.latest_seq(&delegated.task_id);
+                        self.sessions
+                            .dispatch(&delegated.task_id, retry_harness, retry, None)
+                            .await
+                            .map_err(|error| RpcError::Failed(error.to_string()))?;
+                        let (new_output, used) = self
+                            .collect_orchestrator_turn(&delegated.task_id, since, timeout_ms)
+                            .await?;
+                        output = new_output;
+                        tokens = tokens.saturating_add(used);
+                        verification = self.verify_orchestrator_child(&delegated.task_id).await;
+                    }
+                    Ok::<_, RpcError>((task.id, output, tokens, verification))
                 }
-                attempts += 1;
-                let feedback = format!(
-                    "Retry task {}. Previous worker output:\n{}\nVerification failed: {}",
-                    task.id,
-                    output.chars().take(2_000).collect::<String>(),
-                    verification.as_ref().err().unwrap()
-                );
-                let mut retry = self
-                    .doc_host
-                    .request_from_chat_row(&delegated.task_id, &feedback)
-                    .ok_or_else(|| {
-                        RpcError::Failed("child session request context is unavailable".into())
-                    })?;
-                retry.prompt = feedback;
-                retry.sandbox = task.requested_permission;
-                retry.sandbox_options = None;
-                retry.use_mcp = false;
-                retry.mcp = None;
-                retry.mcp_external.clear();
-                let since = self.sessions.latest_seq(&delegated.task_id);
-                self.sessions
-                    .dispatch(&delegated.task_id, role.harness, retry, None)
-                    .await
-                    .map_err(|error| RpcError::Failed(error.to_string()))?;
-                let (new_output, used) = self
-                    .collect_orchestrator_turn(&delegated.task_id, since, timeout_ms)
-                    .await?;
-                output = new_output;
-                tokens = tokens.saturating_add(used);
-                verification = self.verify_orchestrator_child(&delegated.task_id).await;
-            }
-            run = store.get(run_id).expect("run remains stored");
-            let succeeded = {
-                let entry = run
-                    .status
-                    .tasks
-                    .iter_mut()
-                    .find(|entry| entry.task_id == task.id)
-                    .expect("validated task has status");
-                entry.status = if verification.is_ok() {
-                    komet_proto::OrchestratorTaskStatus::Succeeded
-                } else {
-                    komet_proto::OrchestratorTaskStatus::Failed
-                };
-                entry.result = Some(komet_proto::OrchestratorTaskResult {
-                    summary: output.chars().take(2_000).collect(),
-                    files: Vec::new(),
-                    diff: None,
-                    confidence: None,
-                    error: verification.err(),
-                });
-                entry.measured_cost = None;
-                entry.status == komet_proto::OrchestratorTaskStatus::Succeeded
-            };
-            store
-                .put(run_id.to_string(), run.clone())
-                .map_err(RpcError::Failed)?;
-            if succeeded {
-                completed.insert(task.id.clone());
-                results.push((task.id, output.chars().take(1_000).collect()));
-            } else {
-                run.status.status = komet_proto::OrchestratorRunStatus::Failed;
+            });
+
+            let outcomes = futures::future::join_all(futures).await;
+            let mut wave_failed = false;
+            for outcome in outcomes {
+                let (task_id, output, tokens, verification) = outcome?;
+                total_tokens = total_tokens.saturating_add(tokens);
+                let succeeded = verification.is_ok();
                 store
-                    .put(run_id.to_string(), run)
+                    .update(run_id, |r| {
+                        if let Some(entry) =
+                            r.status.tasks.iter_mut().find(|e| e.task_id == task_id)
+                        {
+                            entry.status = if succeeded {
+                                komet_proto::OrchestratorTaskStatus::Succeeded
+                            } else {
+                                komet_proto::OrchestratorTaskStatus::Failed
+                            };
+                            entry.result = Some(komet_proto::OrchestratorTaskResult {
+                                summary: output.chars().take(2_000).collect(),
+                                files: Vec::new(),
+                                diff: None,
+                                confidence: None,
+                                error: verification.err(),
+                            });
+                            entry.measured_cost = None;
+                        }
+                        r.tokens_used = total_tokens;
+                    })
+                    .map_err(RpcError::Failed)?;
+                if succeeded {
+                    completed.insert(task_id.clone());
+                    results.push((task_id, output.chars().take(1_000).collect()));
+                } else {
+                    wave_failed = true;
+                }
+            }
+            if wave_failed {
+                store
+                    .update(run_id, |r| {
+                        r.status.status = komet_proto::OrchestratorRunStatus::Failed;
+                    })
                     .map_err(RpcError::Failed)?;
                 return Ok(());
             }
-            if run.config.max_tokens.is_some_and(|max| tokens > max) {
-                run.status.status = komet_proto::OrchestratorRunStatus::Failed;
+            if run.config.max_tokens.is_some_and(|max| total_tokens > max) {
                 store
-                    .put(run_id.to_string(), run)
+                    .update(run_id, |r| {
+                        r.status.status = komet_proto::OrchestratorRunStatus::Failed;
+                    })
                     .map_err(RpcError::Failed)?;
                 return Err(RpcError::Failed(
                     "orchestrator exceeded its token limit".into(),
@@ -1486,7 +1541,20 @@ impl EngineRpc {
             .put(run_id.to_string(), run.clone())
             .map_err(RpcError::Failed)?;
         let synthesis_prompt = format!(
-            "Summarize orchestration run {run_id}. Plan: {}\nTask results: {}",
+            "Write the final report for orchestration run {run_id} in markdown, in the user's language.\n\
+             Required structure:\n\
+             ## Summary\n\
+             <2-3 sentences: what was requested and what was delivered>\n\
+             ## Tasks\n\
+             <one bullet per task: id, status, executor provider/model, one-line result>\n\
+             ## Changes\n\
+             <key files changed per task, or \"none\" for read-only tasks>\n\
+             ## Verification\n\
+             <what was checked and how, including retries>\n\
+             ## Issues\n\
+             <errors, blocked tasks, unknown costs — or \"none\">\n\
+             Report only what the data shows; never invent files, results or costs.\n\
+             Plan: {}\nTask results: {}",
             serde_json::to_string(&run.status.plan).unwrap_or_default(),
             serde_json::to_string(&run.status.tasks).unwrap_or_default()
         );

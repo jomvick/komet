@@ -146,6 +146,60 @@ pub fn validate_plan(
     Ok(())
 }
 
+/// Group validated plan tasks into ordered execution phases (waves).
+/// Tasks in the same wave have no unfinished dependencies and may run in
+/// parallel; later waves wait for all prior waves to succeed. Preserves the
+/// planner's relative order within each wave.
+pub fn execution_waves(plan: &OrchestratorPlan) -> Result<Vec<Vec<OrchestratorTask>>, String> {
+    let ids: HashSet<&str> = plan.tasks.iter().map(|t| t.id.as_str()).collect();
+    let mut remaining: Vec<&OrchestratorTask> = plan.tasks.iter().collect();
+    let mut completed: HashSet<&str> = HashSet::new();
+    let mut waves: Vec<Vec<OrchestratorTask>> = Vec::new();
+
+    while !remaining.is_empty() {
+        let mut wave: Vec<OrchestratorTask> = Vec::new();
+        let mut next_remaining: Vec<&OrchestratorTask> = Vec::new();
+        for task in remaining {
+            if let Some(unknown) = task
+                .dependencies
+                .iter()
+                .find(|dep| !ids.contains(dep.as_str()))
+            {
+                return Err(format!(
+                    "task {} has unknown dependency {unknown:?}",
+                    task.id
+                ));
+            }
+            if task
+                .dependencies
+                .iter()
+                .all(|dep| completed.contains(dep.as_str()))
+            {
+                wave.push(task.clone());
+            } else {
+                next_remaining.push(task);
+            }
+        }
+        if wave.is_empty() {
+            return Err("plan dependencies contain a cycle".into());
+        }
+        for task in &wave {
+            completed.insert(
+                plan.tasks
+                    .iter()
+                    .find(|t| t.id == task.id)
+                    .expect("wave task comes from plan")
+                    .id
+                    .as_str(),
+            );
+        }
+        waves.push(wave);
+        remaining = next_remaining;
+    }
+
+    Ok(waves)
+}
+
 /// Preserve the task objective and acceptance contract while bounding carried run memory.
 pub fn task_prompt(task: &OrchestratorTask, prior_results: &[(String, String)]) -> String {
     let mut prompt = format!("Task {}\n{}\n", task.id, task.objective);
@@ -240,6 +294,30 @@ impl OrchestratorStore {
         std::fs::rename(temp, &self.path).map_err(|error| error.to_string())?;
         *runs = next;
         Ok(())
+    }
+
+    /// Atomically mutate a stored run under the store lock so concurrent
+    /// executors in the same wave never clobber sibling task updates.
+    pub fn update<F, R>(&self, run_id: &str, f: F) -> Result<Option<R>, String>
+    where
+        F: FnOnce(&mut OrchestratorRun) -> R,
+    {
+        let mut runs = lock(&self.runs);
+        let Some(mut next_run) = runs.get(run_id).cloned() else {
+            return Ok(None);
+        };
+        let result = f(&mut next_run);
+        let mut next = runs.clone();
+        next.insert(run_id.to_string(), next_run);
+        let bytes = serde_json::to_vec(&next).map_err(|error| error.to_string())?;
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        let temp = self.path.with_extension("json.tmp");
+        std::fs::write(&temp, bytes).map_err(|error| error.to_string())?;
+        std::fs::rename(temp, &self.path).map_err(|error| error.to_string())?;
+        *runs = next;
+        Ok(Some(result))
     }
 }
 
