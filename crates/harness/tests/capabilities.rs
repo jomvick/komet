@@ -40,7 +40,7 @@ const GOLDEN: &[(HarnessId, AccountMode, IdentityDetection, UsageSurface)] = &[
         HarnessId::Grok,
         AccountMode::MultiAccount,
         IdentityDetection::Detectable,
-        UsageSurface::LocalLogs,
+        UsageSurface::ProviderQuota,
     ),
     (
         HarnessId::Hermes,

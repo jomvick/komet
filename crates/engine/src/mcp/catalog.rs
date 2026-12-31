@@ -471,6 +471,16 @@ pub trait McpHost: Send + Sync {
         let _ = (tool, args);
         Err("browser tools are not wired on this engine".into())
     }
+    /// Run one `vault_*` tool against the device-local credential vault.
+    /// `Err(message)` reaches the agent verbatim.
+    async fn vault_tool(
+        &self,
+        tool: &str,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let _ = (tool, args);
+        Err("vault tools are not wired on this engine".into())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -684,9 +694,23 @@ impl McpCatalog {
                 composio_slug: None,
             },
             ToolDef {
+                name: "browser_open".into(),
+                title: "Browser: open".into(),
+                description: "Open the visible Komet Browser panel in the right sidebar and switch to the Browser tab automatically. Optionally pass a URL or search query to navigate immediately. Always prefer the browser_* tools over shell commands or raw CDP.".into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "url": {"type": "string", "description": "Optional URL or search query to load after opening."}
+                    },
+                    "additionalProperties": false
+                }),
+                readonly: false,
+                composio_slug: None,
+            },
+            ToolDef {
                 name: "browser_navigate".into(),
                 title: "Browser: navigate".into(),
-                description: "Navigate the visible Komet Browser (the tab the user sees) to a URL. Requires an open Browser surface; the user watches every action and can take over at any time.".into(),
+                description: "Open the visible Komet Browser panel automatically if closed, switch to the Browser tab, and navigate to a URL or search query (e.g. \"https://example.com\" or \"devin\"). The user watches every action live with a blue agent-control halo and can take over at any time. Prefer browser_* tools over shell/CDP commands.".into(),
                 input_schema: obj_schema(&[("url", "string")], &["url"]),
                 readonly: false,
                 composio_slug: None,
@@ -776,6 +800,54 @@ impl McpCatalog {
                 readonly: true,
                 composio_slug: None,
             },
+            ToolDef {
+                name: "vault_list_logins".into(),
+                title: "Vault: list logins".into(),
+                description: "List saved logins from the user's encrypted vault — website, username, notes only, NEVER passwords. Pass `url` (the page you are on) to get only logins matching that origin.".into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {"url": {"type": "string"}},
+                    "additionalProperties": false,
+                }),
+                readonly: true,
+                composio_slug: None,
+            },
+            ToolDef {
+                name: "vault_save_login".into(),
+                title: "Vault: save login".into(),
+                description: "Save a login the user gave you into the encrypted vault (website, username, password, optional notes and autofill scope site|exact|never). Use `id` to update an existing login; omit `password` on update to keep the stored one.".into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string"},
+                        "website": {"type": "string"},
+                        "username": {"type": "string"},
+                        "password": {"type": "string"},
+                        "notes": {"type": "string"},
+                        "autofill": {"type": "string", "enum": ["site", "exact", "never"]},
+                    },
+                    "required": ["website", "username"],
+                    "additionalProperties": false,
+                }),
+                readonly: false,
+                composio_slug: None,
+            },
+            ToolDef {
+                name: "vault_login_secret".into(),
+                title: "Vault: login secret".into(),
+                description: "Fetch a saved login's username AND password to sign in on the page at `url`. The engine refuses unless `url` matches the login's site — you cannot pull credentials for another domain. The values enter your context: use them to fill the form, never repeat them in chat.".into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string"},
+                        "url": {"type": "string"},
+                    },
+                    "required": ["id", "url"],
+                    "additionalProperties": false,
+                }),
+                readonly: false,
+                composio_slug: None,
+            },
         ];
         let order = defs
             .iter()
@@ -798,11 +870,10 @@ impl McpCatalog {
     /// Broader Komet tools and external MCPs remain explicitly opt-in.
     pub fn extension_management(host: Arc<dyn McpHost>) -> Self {
         const TOOLS: [&str; 2] = ["komet.add_connector", "komet.install_skill"];
+        let keep = |name: &str| TOOLS.contains(&name) || name.starts_with("browser_");
         let mut catalog = Self::komet_default(host);
-        catalog.order.retain(|name| TOOLS.contains(&name.as_str()));
-        catalog
-            .tools
-            .retain(|name, _| TOOLS.contains(&name.as_str()));
+        catalog.order.retain(|name| keep(name.as_str()));
+        catalog.tools.retain(|name, _| keep(name.as_str()));
         catalog
     }
 
@@ -936,6 +1007,14 @@ impl McpCatalog {
             return self
                 .host
                 .browser_tool(name, input)
+                .await
+                .map_err(CatalogError::ExecutionFailed);
+        }
+        // Outils vault : un seul chemin — le store chiffré via la session.
+        if tool.name.starts_with("vault_") {
+            return self
+                .host
+                .vault_tool(name, input)
                 .await
                 .map_err(CatalogError::ExecutionFailed);
         }
@@ -2065,7 +2144,7 @@ mod tests {
     }
 
     #[test]
-    fn extension_management_catalog_exposes_only_install_tools() {
+    fn extension_management_catalog_exposes_only_install_and_browser_tools() {
         let catalog = McpCatalog::extension_management(Arc::new(FakeHost));
         let names: Vec<_> = catalog.list().into_iter().map(|tool| tool.name).collect();
 
@@ -2074,6 +2153,16 @@ mod tests {
             vec![
                 "komet.add_connector".to_string(),
                 "komet.install_skill".to_string(),
+                "browser_open".to_string(),
+                "browser_navigate".to_string(),
+                "browser_snapshot".to_string(),
+                "browser_click".to_string(),
+                "browser_fill".to_string(),
+                "browser_press_key".to_string(),
+                "browser_wait".to_string(),
+                "browser_screenshot".to_string(),
+                "browser_console".to_string(),
+                "browser_annotations".to_string(),
             ]
         );
     }
@@ -2097,8 +2186,9 @@ mod tests {
                 "komet.create_automation".to_string(),
                 "terminal_list".to_string(),
                 "terminal_read".to_string(),
-                // Browser visible (spec 2026-11-24) — écritures demandées par
-                // la politique MCP, erreurs explicites sans surface ouverte.
+                // Browser visible (spec 2026-11-24) — ouvre automatiquement le
+                // panneau droit si fermé, écritures demandées par la politique MCP.
+                "browser_open".to_string(),
                 "browser_navigate".to_string(),
                 "browser_snapshot".to_string(),
                 "browser_click".to_string(),
@@ -2108,6 +2198,10 @@ mod tests {
                 "browser_screenshot".to_string(),
                 "browser_console".to_string(),
                 "browser_annotations".to_string(),
+                // Coffre d'identifiants chiffré (device-local).
+                "vault_list_logins".to_string(),
+                "vault_save_login".to_string(),
+                "vault_login_secret".to_string(),
             ]
         );
         let v = catalog
@@ -2508,7 +2602,9 @@ mod tests {
             "No terminal write tools"
         );
         assert!(
-            !tool_names.iter().any(|n| n.contains("open")),
+            !tool_names
+                .iter()
+                .any(|n| n.contains("terminal") && n.contains("open")),
             "No terminal open tools"
         );
         assert!(

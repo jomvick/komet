@@ -269,7 +269,7 @@ pub fn dot_ring_spinner(
                 .top(px(radius - radius * angle.cos()))
                 .size(px(dot))
                 .rounded_full()
-                .bg(color.opacity(color.a * alpha)),
+                .bg(color.opacity(alpha)),
         );
     }
     ring.into_any_element()

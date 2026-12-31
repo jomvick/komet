@@ -37,6 +37,8 @@ tokio-util = { workspace = true, features = ["rt"] }
 sha2.workspace = true
 dirs.workspace = true
 keyring.workspace = true
+# AES-256-GCM for the local credential vault (same version komet-update uses).
+ring = "0.17"
 tempfile.workspace = true
 reqwest.workspace = true
 semver.workspace = true

@@ -34,7 +34,7 @@ use komet_rpc::{RpcError, methods};
 use crate::attachments::{self, StagedAttachment};
 use crate::browser::ElementContext;
 use crate::icons::{self, icon};
-use crate::motion;
+use crate::motion::{self, AnimationExt as _};
 use crate::pickers::Pickers;
 use crate::state::{AppState, Indicator, QueuedSend};
 use crate::theme::Theme;
@@ -427,6 +427,56 @@ pub fn flip_morph_step(
         from: last_height,
         start_ms: now_ms,
     })
+}
+
+/// Manual-drive tween for the dictation button → recording-bar morph
+/// (openbot `.voice-morph`: 600ms elastic open on `--voice-morph-ease`,
+/// 360ms `--openbot-ease-out` close). `from` is the progress at flip time so
+/// mid-flight reversals hand off without a jump; reduced motion never arms
+/// (the flip helpers snap `voice_bar_t` instead).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct VoiceMorph {
+    from: f32,
+    start: Instant,
+    opening: bool,
+}
+
+impl VoiceMorph {
+    /// Progress 0..1 toward the target (1 = open, 0 = closed); may overshoot
+    /// past 1.0 while opening (the elastic settle). `None` once finished.
+    fn progress(&self, now: Instant) -> Option<f32> {
+        let (duration, ease): (Duration, fn(f32) -> f32) = if self.opening {
+            (
+                Duration::from_millis(motion::VOICE_MORPH_MS),
+                motion::voice_morph_ease,
+            )
+        } else {
+            (Duration::from_millis(motion::VOICE_MORPH_EXIT_MS), |x| {
+                motion::EASE_OPENBOT.eval(x)
+            })
+        };
+        let raw = (now.saturating_duration_since(self.start).as_secs_f32()
+            / duration.as_secs_f32())
+        .clamp(0.0, 1.0);
+        if raw >= 1.0 {
+            return None;
+        }
+        let eased = ease(raw);
+        Some(if self.opening {
+            self.from + (1.0 - self.from) * eased
+        } else {
+            self.from * (1.0 - eased)
+        })
+    }
+
+    fn value(&self, now: Instant) -> f32 {
+        self.progress(now)
+            .unwrap_or(if self.opening { 1.0 } else { 0.0 })
+    }
+
+    fn done(&self, now: Instant) -> bool {
+        self.progress(now).is_none()
+    }
 }
 
 /// What the send button is right now.
@@ -4307,6 +4357,18 @@ pub struct Composer {
     voice_capture: Option<crate::voice::VoiceCapture>,
     voice_target_key: Option<String>,
     voice_transcribing: bool,
+    /// Waveform history for the recording bar (openbot `levels`).
+    voice_levels: crate::voice::VoiceLevels,
+    /// Take start — drives the remaining-time countdown.
+    voice_started_at: Option<Instant>,
+    /// Incremented on every start/cancel so a stale transcriber task can
+    /// never insert or clean up a newer session's state.
+    voice_session: u64,
+    /// In-flight button → bar morph (one per flip; manual drive like
+    /// [`FlipMorph`], frames requested while active).
+    voice_morph: Option<VoiceMorph>,
+    /// Morph progress actually rendered last frame — a flip morphs from here.
+    voice_bar_t: f32,
     /// Last user prompt sent as a full turn (steers excluded): the error
     /// chip's Réessayer action resubmits it verbatim.
     last_sent: Option<String>,
@@ -4483,13 +4545,60 @@ impl Composer {
         cx.notify();
     }
 
+    fn voice_morph_flip(&mut self, opening: bool, cx: &mut Context<Self>) {
+        if motion::reduced_motion(cx) {
+            self.voice_morph = None;
+            self.voice_bar_t = if opening { 1.0 } else { 0.0 };
+            return;
+        }
+        self.voice_morph = Some(VoiceMorph {
+            from: self.voice_bar_t,
+            start: Instant::now(),
+            opening,
+        });
+    }
+
+    fn voice_elapsed_seconds(&self) -> u32 {
+        self.voice_started_at.map_or(0, |started| {
+            started.elapsed().as_secs().min(u32::MAX as u64) as u32
+        })
+    }
+
+    /// Stop the take and let the transcriber drain the tail (openbot
+    /// `onFinish`): the bar morphs shut while `voice_transcribing` shows.
+    fn finish_dictation(&mut self, cx: &mut Context<Self>) {
+        let Some(capture) = self.voice_capture.take() else {
+            return;
+        };
+        self.voice_transcribing = true;
+        self.voice_started_at = None;
+        self.voice_levels.clear();
+        self.voice_morph_flip(false, cx);
+        if let Err(err) = capture.stop() {
+            self.failure = Some(err.to_string().into());
+        }
+        cx.notify();
+    }
+
+    /// Abandon the take without transcribing (openbot `onCancel`): dropping
+    /// the capture stops the stream; bumping `voice_session` makes the
+    /// transcriber task discard the drained tail instead of inserting it.
+    fn cancel_dictation(&mut self, cx: &mut Context<Self>) {
+        if self.voice_capture.is_none() {
+            return;
+        }
+        self.voice_session += 1;
+        self.voice_capture = None;
+        self.voice_transcribing = false;
+        self.voice_started_at = None;
+        self.voice_levels.clear();
+        self.voice_morph_flip(false, cx);
+        cx.notify();
+    }
+
     fn toggle_dictation(&mut self, cx: &mut Context<Self>) {
-        if let Some(capture) = self.voice_capture.take() {
-            self.voice_transcribing = true;
-            if let Err(err) = capture.stop() {
-                self.failure = Some(err.to_string().into());
-            }
-            cx.notify();
+        if self.voice_capture.is_some() {
+            self.finish_dictation(cx);
             return;
         }
 
@@ -4527,35 +4636,46 @@ impl Composer {
         let target_key = self.current_key.clone();
         self.voice_capture = Some(capture);
         self.voice_target_key = Some(target_key.clone());
+        self.voice_started_at = Some(Instant::now());
+        self.voice_levels.clear();
+        self.voice_session += 1;
+        let session = self.voice_session;
         self.failure = None;
+        self.voice_morph_flip(true, cx);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let mut transcript_rx = transcript_rx;
             while let Some(transcript) = transcript_rx.recv().await {
                 let target_key = target_key.clone();
-                let update = this.update(cx, |this, cx| match transcript {
-                    Ok(recognized) => {
-                        let (draft, cursor, is_current) = if this.current_key == target_key {
-                            let input = this.input.read(cx);
-                            (input.text().to_owned(), input.cursor_offset(), true)
-                        } else {
-                            let draft = this.drafts.get(&target_key).cloned().unwrap_or_default();
-                            let cursor = draft.len();
-                            (draft, cursor, false)
-                        };
-                        let updated = insert_dictation_text(&draft, cursor, &recognized);
-                        this.drafts.insert(target_key, updated.clone());
-                        if is_current {
-                            this.input.update(cx, |input, cx| {
-                                input.set_text(updated, cx);
-                            });
-                        }
-                        this.failure = None;
+                let update = this.update(cx, |this, cx| {
+                    if this.voice_session != session {
+                        return;
                     }
-                    Err(message) => {
-                        this.failure = Some(message.into());
-                        this.voice_capture.take();
-                        this.voice_transcribing = true;
+                    match transcript {
+                        Ok(recognized) => {
+                            let (draft, cursor, is_current) = if this.current_key == target_key {
+                                let input = this.input.read(cx);
+                                (input.text().to_owned(), input.cursor_offset(), true)
+                            } else {
+                                let draft =
+                                    this.drafts.get(&target_key).cloned().unwrap_or_default();
+                                let cursor = draft.len();
+                                (draft, cursor, false)
+                            };
+                            let updated = insert_dictation_text(&draft, cursor, &recognized);
+                            this.drafts.insert(target_key, updated.clone());
+                            if is_current {
+                                this.input.update(cx, |input, cx| {
+                                    input.set_text(updated, cx);
+                                });
+                            }
+                            this.failure = None;
+                        }
+                        Err(message) => {
+                            this.failure = Some(message.into());
+                            this.voice_capture.take();
+                            this.voice_transcribing = true;
+                        }
                     }
                 });
                 if update.is_err() {
@@ -4564,6 +4684,9 @@ impl Composer {
                 }
             }
             let update = this.update(cx, |this, cx| {
+                if this.voice_session != session {
+                    return;
+                }
                 this.voice_capture.take();
                 this.voice_transcribing = false;
                 this.voice_target_key = None;
@@ -4574,49 +4697,241 @@ impl Composer {
             }
         })
         .detach();
+        // Waveform + countdown ticker: 50ms matches the composer pill cadence
+        // and keeps `input_level()` (a 100ms RMS window) smooth. Reaching the
+        // capture limit finishes the take exactly like the finish button.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+                let keep_running = this
+                    .update(cx, |this, cx| {
+                        let Some(level) = this
+                            .voice_capture
+                            .as_ref()
+                            .map(|capture| capture.input_level())
+                        else {
+                            return false;
+                        };
+                        this.voice_levels.push_rms(level);
+                        if this.voice_elapsed_seconds() >= crate::voice::MAX_CAPTURE_SECONDS {
+                            this.finish_dictation(cx);
+                            return false;
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_running {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
-    fn render_voice_button(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render_voice_button(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let theme = Theme::of(cx);
         let recording = self.voice_capture.is_some();
         let transcribing = self.voice_transcribing;
-        let icon_color = if recording {
-            theme.accent
-        } else {
-            theme.text_muted
-        };
-        div()
-            .id("composer-dictation")
-            .aria_label(if recording {
-                "Stop dictation and transcribe"
-            } else if transcribing {
-                "Transcribing locally"
+        // Advance the button → bar morph (manual drive, like FlipMorph): the
+        // elastic 600ms open overshoots slightly, the 360ms close eases out.
+        if let Some(morph) = self.voice_morph {
+            self.voice_bar_t = morph.value(Instant::now());
+            if morph.done(Instant::now()) {
+                self.voice_morph = None;
             } else {
-                "Start local dictation"
-            })
-            .size(px(28.0))
+                window.request_animation_frame();
+            }
+        }
+        let morph_t = self.voice_bar_t;
+        let phase = if recording {
+            crate::voice::DictationPhase::Recording
+        } else if transcribing {
+            crate::voice::DictationPhase::Transcribing
+        } else {
+            crate::voice::DictationPhase::Idle
+        };
+        let bar_active = recording || morph_t > 0.0;
+        if !bar_active {
+            let icon_color = theme.text_muted;
+            return div()
+                .id("composer-dictation")
+                .aria_label(phase.aria_label())
+                .size(px(28.0))
+                .flex_none()
+                .rounded_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .text_color(icon_color)
+                .when(!transcribing, |el| {
+                    el.cursor_pointer()
+                        .hover(|style| style.bg(crate::theme::ink(0.10)))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_dictation(cx)))
+                })
+                .when(transcribing, |el| el.opacity(0.55))
+                .child(
+                    icon(icons::MICROPHONE)
+                        .size(px(15.0))
+                        .text_color(icon_color),
+                )
+                .into_any_element();
+        }
+
+        // Recording bar (openbot `.voice-recording-status`): the 28px slot
+        // grows to 152px — 188px while the last-15s countdown is up — with the
+        // waveform, remaining time and the cancel/finish pair inside.
+        let limit = crate::voice::voice_limit(self.voice_elapsed_seconds());
+        let bar_target = if limit.counting_down { 188.0 } else { 152.0 };
+        let width = motion::lerp(28.0, bar_target, morph_t);
+        let levels = self.voice_levels.padded();
+        let remaining = limit.remaining_seconds;
+        let bar = div()
+            .id("composer-dictation")
+            .aria_label(phase.aria_label())
+            .h(px(28.0))
+            .w(px(width))
             .flex_none()
+            .overflow_hidden()
             .rounded_full()
             .flex()
             .flex_row()
             .items_center()
-            .justify_center()
-            .text_color(icon_color)
             .when(recording, |el| el.bg(theme.accent.opacity(0.14)))
-            .when(!transcribing, |el| {
-                el.cursor_pointer()
-                    .when(!recording, |style| {
-                        style.hover(|style| style.bg(crate::theme::ink(0.10)))
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_dictation(cx)))
-            })
-            .when(transcribing, |el| el.opacity(0.55))
-            .child(
-                icon(icons::MICROPHONE)
-                    .size(px(15.0))
-                    .text_color(icon_color),
-            )
-            .into_any_element()
+            .when(!recording, |el| el.justify_end());
+        if !recording {
+            // Exit morph: the slot collapses back onto the plain mic button.
+            return bar
+                .child(
+                    div()
+                        .size(px(28.0))
+                        .flex_none()
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(transcribing, |el| el.opacity(0.55))
+                        .child(
+                            icon(icons::MICROPHONE)
+                                .size(px(15.0))
+                                .text_color(theme.text_muted),
+                        ),
+                )
+                .into_any_element();
+        }
+        let cancel_color =
+            motion::hover_blend("composer-voice-cancel", theme.text_muted, theme.text);
+        bar.child(
+            div()
+                .w_full()
+                .h_full()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .pl(px(12.0))
+                .pr(px(3.0))
+                .with_animation(
+                    "composer-voice-status-in",
+                    motion::VOICE_CONTENT_IN.animation(),
+                    |el, t| el.opacity(t),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(20.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(3.0))
+                                .children(levels.iter().map(|&level| {
+                                    div()
+                                        .flex_none()
+                                        .w(px(3.0))
+                                        .h(px(3.0 + level * 15.0))
+                                        .rounded_full()
+                                        .bg(theme.text)
+                                })),
+                        ),
+                )
+                .when(limit.counting_down, |el| {
+                    el.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(12.0))
+                            .text_color(if limit.warning {
+                                theme.warning
+                            } else {
+                                theme.text
+                            })
+                            .child(SharedString::from(format!(
+                                "{}:{:02}",
+                                remaining / 60,
+                                remaining % 60
+                            ))),
+                    )
+                })
+                .child(
+                    div()
+                        .id("composer-voice-cancel")
+                        .size(px(22.0))
+                        .flex_none()
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .text_color(cancel_color)
+                        .on_hover(motion::hover_listener(
+                            "composer-voice-cancel",
+                            cx.entity_id(),
+                        ))
+                        .hover(|style| style.bg(crate::theme::ink(0.10)))
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_dictation(cx)))
+                        .child(
+                            icon(icons::WINDOW_CLOSE)
+                                .size(px(13.0))
+                                .text_color(cancel_color),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("composer-voice-finish")
+                        .size(px(22.0))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(theme.accent)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|style| style.opacity(0.85))
+                        .on_click(cx.listener(|this, _, _, cx| this.finish_dictation(cx)))
+                        .child(
+                            icon(icons::CHECK)
+                                .size(px(14.0))
+                                .text_color(theme.on_accent),
+                        ),
+                ),
+        )
+        .into_any_element()
     }
 
     /// Permission selector shared by the compact and expanded composer bars.
@@ -4933,6 +5248,11 @@ impl Composer {
             voice_capture: None,
             voice_target_key: None,
             voice_transcribing: false,
+            voice_levels: crate::voice::VoiceLevels::default(),
+            voice_started_at: None,
+            voice_session: 0,
+            voice_morph: None,
+            voice_bar_t: 0.0,
             last_sent: None,
             attachments: HashMap::new(),
             elements: HashMap::new(),
@@ -8347,68 +8667,102 @@ impl Composer {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .gap(px(8.0))
-            .p(px(14.0))
-            .rounded(px(12.0))
+            .rounded(px(26.0))
             .border_1()
             .border_color(theme.border)
-            .bg(theme.input_glass_bg());
+            .bg(theme.input_glass_bg())
+            .when(!theme.is_glass(), |el| el.shadow_lg());
 
-        // Header: a contextual icon + the one human summary. Previously a
-        // separate "kind name" badge sat next to the summary text — but ACP
-        // only ever gives us ONE descriptive string (`toolCall.title`), so
-        // that badge and the summary were the same text nearly every time
-        // (the "git push" / "git push" duplicate this replaces). An icon
-        // carries the category without ever competing with the summary for
-        // the same words.
         let kind_icon = match &kind {
             komet_proto::PermissionKind::Command { .. } => icons::TERMINAL,
             komet_proto::PermissionKind::FileWrite { .. } => icons::PEN,
             komet_proto::PermissionKind::Tool { .. } => icons::WIDGET,
         };
-        card = card.child(
-            div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    icon(kind_icon)
-                        .size(px(14.0))
-                        .text_color(theme.text_muted)
-                        .flex_shrink_0(),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .truncate()
-                        .text_size(px(12.0))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .child(SharedString::from(summary)),
-                ),
-        );
+        let mut body = div()
+            .w_full()
+            .min_w_0()
+            .px(px(16.0))
+            .pt(px(16.0))
+            .pb(px(12.0))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            // Eyebrow: matches `question-dock` tracked-uppercase header + chip.
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                icon(kind_icon)
+                                    .size(px(13.0))
+                                    .text_color(theme.text_muted.opacity(0.65))
+                                    .flex_shrink_0(),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.text_muted.opacity(0.6))
+                                    .child(SharedString::from(crate::popover::tracked_upper(
+                                        "Permission",
+                                    ))),
+                            ),
+                    )
+                    .when_some(countdown, |el, label| {
+                        el.child(
+                            div()
+                                .h(px(20.0))
+                                .px(px(7.0))
+                                .flex()
+                                .items_center()
+                                .rounded(px(6.0))
+                                .bg(crate::theme::ink(0.06))
+                                .text_size(px(10.0))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.text_muted.opacity(0.7))
+                                .child(label),
+                        )
+                    }),
+            )
+            // Summary headline.
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_size(px(14.0))
+                    .line_height(px(20.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme.text)
+                    .child(SharedString::from(summary)),
+            );
 
-        // Detail (command / path) — the tool-call details analog.
-        // Monospace: this is code/a path, not prose. Each line is a fixed-
-        // height truncated row so a multi-line argv cannot blow the card.
+        // Monospace detail (command / path): each line is fixed-height & truncated.
         if let Some(detail) = &detail_line {
             let (lines, truncated_by) = permission_detail_lines(detail);
-            card = card.child(
+            body = body.child(
                 div()
                     .w_full()
                     .min_w_0()
                     .overflow_hidden()
-                    .px(px(10.0))
+                    .px(px(12.0))
                     .py(px(8.0))
-                    .rounded(px(8.0))
-                    .bg(theme.bg.opacity(0.5))
+                    .rounded(px(10.0))
+                    .bg(crate::theme::ink(0.035))
                     .border_1()
-                    .border_color(theme.border.opacity(0.6))
+                    .border_color(crate::theme::hairline(0.06))
                     .font_family(theme.font_mono.clone())
-                    .text_size(px(11.0))
+                    .text_size(px(11.5))
                     .text_color(theme.text_muted)
                     .children(
                         lines.into_iter().map(|line| {
@@ -8427,125 +8781,120 @@ impl Composer {
             );
         }
 
-        // Question label + action row (desktop: horizontal wrap). The warning
-        // glyph gives the line weight without borrowing `theme.danger` — that
-        // stays reserved for the Deny action itself, so "needs your
-        // attention" and "this specific choice is destructive" never look
-        // like the same signal.
-        card = card
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        icon(icons::DANGER_TRIANGLE)
-                            .size(px(12.0))
-                            .text_color(theme.warning)
-                            .flex_shrink_0(),
+        // Footer separated by the same subtle hairline as `question-dock`.
+        let cursor = self.permission_cursor;
+        let action_buttons = resolved_actions.into_iter().enumerate().map(
+            |(index, (action_id, label, is_allow))| {
+                let req = request_id.clone();
+                let decision: komet_proto::PermissionChoice =
+                    if action_id == "allow-always" || label == "Allow always" {
+                        komet_proto::PermissionChoice::AllowAlways {
+                            scope: komet_proto::Scope::Chat,
+                        }
+                    } else if is_allow {
+                        komet_proto::PermissionChoice::Allow
+                    } else {
+                        komet_proto::PermissionChoice::Deny
+                    };
+                let is_always = matches!(
+                    decision,
+                    komet_proto::PermissionChoice::AllowAlways { .. }
+                );
+                let element_id = format!("perm-action-{}-{action_id}", req);
+                let btn = if is_allow && !is_always {
+                    crate::popover::btn_primary(&theme, &label)
+                        .id(SharedString::from(element_id))
+                        .px(px(14.0))
+                        .gap(px(5.0))
+                } else {
+                    crate::popover::btn_ghost(
+                        &theme,
+                        &label,
+                        &element_id,
+                        cx.entity_id(),
                     )
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(theme.text_muted)
-                            .child("This agent wants to proceed"),
-                    ),
-            )
-            .when_some(countdown, |card, label| {
-                card.child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(theme.text_faint)
-                        .child(label),
-                )
-            })
-            .child({
-                // Tab/Shift-Tab highlight: the same list Enter applies to.
-                let cursor = self.permission_cursor;
-                div().flex().flex_row().flex_wrap().gap(px(8.0)).children(
-                    resolved_actions.into_iter().enumerate().map(
-                        |(index, (action_id, label, is_allow))| {
-                            let req = request_id.clone();
-                            let decision: komet_proto::PermissionChoice =
-                                if action_id == "allow-always" || label == "Allow always" {
-                                    komet_proto::PermissionChoice::AllowAlways {
-                                        scope: komet_proto::Scope::Chat,
-                                    }
-                                } else if is_allow {
-                                    komet_proto::PermissionChoice::Allow
+                    .id(SharedString::from(element_id))
+                    .px(px(12.0))
+                    .gap(px(5.0))
+                    .when(!is_allow, |el| {
+                        el.text_color(theme.danger)
+                            .hover(|s| s.bg(theme.danger.opacity(0.10)))
+                    })
+                };
+                btn.when(cursor == Some(index), |el| {
+                    el.border_1().border_color(theme.text.opacity(0.45))
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let updated = match &decision {
+                        komet_proto::PermissionChoice::AllowAlways { .. } => {
+                            let mut opts = komet_proto::SandboxOptions::from_level(
+                                this.state.read(cx).access_mode,
+                            );
+                            if let Some(perms) = &mut opts.opencode {
+                                if let Some(pos) =
+                                    perms.bash.patterns.iter().position(|(p, _)| p == "*")
+                                {
+                                    perms.bash.patterns[pos] =
+                                        ("*".into(), komet_proto::Perm::Allow);
                                 } else {
-                                    komet_proto::PermissionChoice::Deny
-                                };
-                            let element_id = format!("perm-action-{}-{action_id}", req);
-                            // Primary = first allow; deny renders danger-tinted.
-                            let (icon, bg, fg, border) = if is_allow {
-                                ("✓", theme.text, theme.bg, theme.border)
-                            } else {
-                                (
-                                    "✕",
-                                    gpui::transparent_black(),
-                                    theme.danger,
-                                    theme.danger.opacity(0.4),
-                                )
-                            };
+                                    perms
+                                        .bash
+                                        .patterns
+                                        .push(("*".into(), komet_proto::Perm::Allow));
+                                }
+                            }
+                            Some(opts)
+                        }
+                        _ => None,
+                    };
+                    send_decision(this, req.clone(), decision.clone(), updated, cx);
+                }))
+            },
+        );
+
+        card = card.child(body).child(
+            div()
+                .w_full()
+                .min_w_0()
+                .border_t_1()
+                .border_color(crate::theme::hairline(0.06))
+                .px(px(16.0))
+                .py(px(12.0))
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            icon(icons::DANGER_TRIANGLE)
+                                .size(px(12.0))
+                                .text_color(theme.warning)
+                                .flex_shrink_0(),
+                        )
+                        .child(
                             div()
-                                .id(SharedString::from(element_id))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .px(px(12.0))
-                                .py(px(7.0))
-                                .rounded(px(8.0))
-                                .border_1()
-                                .border_color(border)
-                                .bg(bg)
-                                .text_color(fg)
-                                .text_size(px(11.0))
-                                .cursor_pointer()
-                                .hover(|s| s.opacity(0.85))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    // AllowAlways(Pattern/Chat) must MUTATE the
-                                    // sandbox table (updatedPermissions),
-                                    // not just answer once. Chat-scope always-
-                                    // allow lifts the session's bash fallback to
-                                    // allow for OpenCode and auto-approves Codex.
-                                    let updated = match &decision {
-                                        komet_proto::PermissionChoice::AllowAlways { .. } => {
-                                            let mut opts = komet_proto::SandboxOptions::from_level(
-                                                this.state.read(cx).access_mode,
-                                            );
-                                            if let Some(perms) = &mut opts.opencode {
-                                                // Update the existing "*" pattern to Allow (replacing, not prepending)
-                                                if let Some(pos) = perms
-                                                    .bash
-                                                    .patterns
-                                                    .iter()
-                                                    .position(|(p, _)| p == "*")
-                                                {
-                                                    perms.bash.patterns[pos] =
-                                                        ("*".into(), komet_proto::Perm::Allow);
-                                                } else {
-                                                    perms.bash.patterns.push((
-                                                        "*".into(),
-                                                        komet_proto::Perm::Allow,
-                                                    ));
-                                                }
-                                            }
-                                            Some(opts)
-                                        }
-                                        _ => None,
-                                    };
-                                    send_decision(this, req.clone(), decision.clone(), updated, cx);
-                                }))
-                                .child(icon)
-                                .child(label)
-                                .when(cursor == Some(index), |el| el.border_color(theme.text))
-                        },
-                    ),
+                                .text_size(px(11.5))
+                                .text_color(theme.text_muted.opacity(0.75))
+                                .child("This agent wants to proceed"),
+                        ),
                 )
-            });
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0))
+                        .children(action_buttons),
+                ),
+        );
         card.into_any_element()
     }
 
@@ -8963,7 +9312,7 @@ impl Render for Composer {
         self.last_rendered_height = pill_height;
 
         let send_button = self.render_send_button(mode, cx);
-        let voice_button = self.render_voice_button(cx);
+        let voice_button = self.render_voice_button(window, cx);
         // The plus button offers separate image and generic-file pickers.
         let mut attach = div()
             .id("composer-attach")

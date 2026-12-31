@@ -4027,6 +4027,7 @@ dependencies = [
  "notify",
  "portable-pty",
  "reqwest",
+ "ring",
  "rusqlite",
  "semver",
  "serde",

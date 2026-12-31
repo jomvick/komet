@@ -33,6 +33,17 @@ pub struct FindPageResult {
     pub index: i64,
 }
 
+/// Résultat de `login_probe_script` : formulaire de connexion détecté dans
+/// la page, avec les sélecteurs pour l'autofill Vault.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginProbe {
+    pub origin: String,
+    pub url: String,
+    pub user: Option<String>,
+    pub pass: String,
+}
+
 pub fn make_request(id: u64, method: &str, params: Value) -> String {
     json!({
         "id": id,
@@ -376,6 +387,68 @@ pub fn fill_element_script(selector: &str, text: &str) -> String {
          el.focus(); el.value = {text}; \
          el.dispatchEvent(new Event('input', {{ bubbles: true }})); \
          el.dispatchEvent(new Event('change', {{ bubbles: true }})); return true; }})()"
+    )
+}
+
+/// Sonde formulaire de connexion pour l'autofill Vault : `null` quand aucun
+/// champ password visible, sinon origine + sélecteurs des champs login/mdp.
+/// Les sélecteurs viennent de `__selectorOf` (helpers partagés avec
+/// l'extraction d'éléments).
+pub fn login_probe_script() -> String {
+    LOGIN_PROBE_TEMPLATE.replace("/*__SELECTOR_HELPER__*/", SELECTOR_HELPER_JS)
+}
+
+const LOGIN_PROBE_TEMPLATE: &str = r#"
+(() => {
+/*__SELECTOR_HELPER__*/
+    const pw = Array.from(document.querySelectorAll('input[type="password"]')).find(el => {
+        const r = el.getBoundingClientRect();
+        const s = getComputedStyle(el);
+        return r.width > 0 && r.height > 0 && s.visibility !== 'hidden';
+    });
+    if (!pw) return null;
+    const scope = pw.form || pw.closest('form') || document;
+    const userSel = 'input[autocomplete="username"],input[autocomplete*="username" i],input[type="email"],input[name*="user" i],input[name*="email" i],input[id*="user" i],input[id*="email" i],input[placeholder*="mail" i],input[placeholder*="user" i],input[placeholder*="identifiant" i]';
+    const user = scope.querySelector(userSel) || document.querySelector(userSel);
+    return {
+        origin: location.origin,
+        url: location.href,
+        user: user ? __selectorOf(user) : null,
+        pass: __selectorOf(pw)
+    };
+})()
+"#;
+
+/// Remplit les deux champs d'un formulaire de connexion. Le setter natif
+/// `HTMLInputElement.prototype.value` est requis : les frameworks (React & co)
+/// ignorent une assignation `el.value` directe malgré l'event `input`.
+pub fn fill_login_script(
+    user_selector: Option<&str>,
+    pass_selector: &str,
+    username: &str,
+    password: &str,
+) -> String {
+    let user = user_selector
+        .map(|sel| serde_json::to_string(sel).unwrap_or_else(|_| "null".into()))
+        .unwrap_or_else(|| "null".into());
+    let pass = serde_json::to_string(pass_selector).unwrap_or_else(|_| "\"\"".into());
+    let username = serde_json::to_string(username).unwrap_or_else(|_| "\"\"".into());
+    let password = serde_json::to_string(password).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        "(() => {{ \
+         const set = (sel, val) => {{ \
+           const el = sel ? document.querySelector(sel) : null; \
+           if (!el) return false; \
+           el.focus(); \
+           const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; \
+           setter.call(el, val); \
+           el.dispatchEvent(new Event('input', {{ bubbles: true }})); \
+           el.dispatchEvent(new Event('change', {{ bubbles: true }})); \
+           return true; \
+         }}; \
+         set({user}, {username}); \
+         return set({pass}, {password}); \
+        }})()"
     )
 }
 

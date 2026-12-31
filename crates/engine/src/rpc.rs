@@ -2365,6 +2365,79 @@ impl EngineRpc {
         }
     }
 
+    /// Credential-vault surface (Settings → Vault, browser autofill lookups).
+    /// Replies carry login metadata only — the password leaves the store
+    /// solely through `VaultRevealLogin`, the explicit user-facing reveal.
+    fn handle_vault(&self, method: &str, params: serde_json::Value) -> Result<RpcReply, RpcError> {
+        use crate::vault::{VaultLoginInput, VaultStatus};
+        let vault = || {
+            self.sessions
+                .vault()
+                .ok_or_else(|| RpcError::Failed("credential vault not wired".into()))
+        };
+        let vault_err = |e: crate::vault::VaultError| RpcError::Failed(e.to_string());
+        match method {
+            // Bare test runtimes report `unavailable` rather than erroring —
+            // the Settings page renders the same banner for both.
+            methods::VAULT_STATUS => {
+                let status = self
+                    .sessions
+                    .vault()
+                    .map(|vault| vault.status())
+                    .unwrap_or(VaultStatus::Unavailable);
+                RpcReply::value(&serde_json::json!({ "status": status }))
+            }
+            methods::VAULT_LIST_LOGINS => {
+                let logins = vault()?.list().map_err(vault_err)?;
+                RpcReply::value(&serde_json::json!({ "logins": logins }))
+            }
+            methods::VAULT_LOGINS_FOR_URL => {
+                let url = params
+                    .get("url")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                let logins = vault()?.logins_for(url).map_err(vault_err)?;
+                RpcReply::value(&serde_json::json!({ "logins": logins }))
+            }
+            methods::VAULT_SAVE_LOGIN => {
+                let input: VaultLoginInput = parse_params(params)?;
+                let meta = vault()?.save_login(input).map_err(vault_err)?;
+                RpcReply::value(&meta)
+            }
+            methods::VAULT_DELETE_LOGIN => {
+                let id = params
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                let deleted = vault()?.delete_login(id).map_err(vault_err)?;
+                RpcReply::value(&serde_json::json!({ "ok": deleted }))
+            }
+            methods::VAULT_REVEAL_LOGIN => {
+                let id = params
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                let secret = vault()?.reveal(id).map_err(vault_err)?;
+                RpcReply::value(&secret)
+            }
+            methods::VAULT_SECRET_FOR => {
+                let id = params
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                let url = params
+                    .get("url")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                // `secret_for` re-verifies the origin itself: a stale or
+                // mismatched page gets `null`, never the password.
+                let secret = vault()?.secret_for(id, url).map_err(vault_err)?;
+                RpcReply::value(&serde_json::json!({ "secret": secret }))
+            }
+            other => Err(RpcError::UnknownMethod(other.to_string())),
+        }
+    }
+
     fn composio_api(&self) -> Result<crate::composio::ComposioApi, RpcError> {
         let api_key = self
             .mcp_secrets()?
@@ -2642,6 +2715,15 @@ fn forwardable(method: &str) -> bool {
             | methods::TEST_MCP_SERVER
             | methods::LIST_MCP_TOOLS
             | methods::WATCH_MCP_STATUS
+            // The credential vault is device-local: its encrypted file and
+            // OS-keyring master key never leave this machine.
+            | methods::VAULT_STATUS
+            | methods::VAULT_LIST_LOGINS
+            | methods::VAULT_LOGINS_FOR_URL
+            | methods::VAULT_SAVE_LOGIN
+            | methods::VAULT_DELETE_LOGIN
+            | methods::VAULT_REVEAL_LOGIN
+            | methods::VAULT_SECRET_FOR
             // Project memory is a device-local SQLite index: its settings,
             // per-project controls and forget operations only make sense on
             // the machine that owns the store.
@@ -3147,6 +3229,20 @@ impl RpcService for EngineRpc {
             }
             let registry = self.mcp_registry()?;
             return self.handle_mcp(registry, method, params).await;
+        }
+        // Credential vault: device-local store reached through sessions (same
+        // back-edge the MCP catalog uses for `vault_*` tools).
+        if matches!(
+            method,
+            methods::VAULT_STATUS
+                | methods::VAULT_LIST_LOGINS
+                | methods::VAULT_LOGINS_FOR_URL
+                | methods::VAULT_SAVE_LOGIN
+                | methods::VAULT_DELETE_LOGIN
+                | methods::VAULT_REVEAL_LOGIN
+                | methods::VAULT_SECRET_FOR
+        ) {
+            return self.handle_vault(method, params);
         }
         let is_composio_method = matches!(
             method,

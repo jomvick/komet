@@ -50,6 +50,8 @@ use crate::icons;
 use crate::motion;
 use crate::popover;
 use crate::settings::BrowserPrefs;
+use komet_engine::vault::{VaultLoginMeta, VaultLoginSecret};
+use komet_rpc::{RpcClient, methods};
 
 const DEFAULT_VIEWPORT: (u32, u32) = (1280, 800);
 
@@ -438,6 +440,22 @@ pub struct BrowserSurface {
     last_scale: Cell<f32>,
     /// Dernier `prefers-color-scheme` envoyé à la page (`true` = sombre).
     sent_dark: Cell<Option<bool>>,
+    /// Client RPC moteur pour le coffre Vault (autofill) — `None` quand
+    /// aucun moteur n'est joint (tests, environnements nus).
+    vault_client: Option<Arc<RpcClient>>,
+    /// Dernière sonde positive : sélecteurs des champs login / mot de passe.
+    vault_probe: Option<cdp::LoginProbe>,
+    /// Logins Vault correspondant à la page (métadonnées seules — le secret
+    /// ne descend qu'au clic, via `VaultSecretFor` revérifié côté moteur).
+    vault_logins: Vec<VaultLoginMeta>,
+    /// `(origine, date)` du dernier `logins_for` : un fetch par origine,
+    /// rafraîchi toutes les 20 s (le coffre peut changer dans Settings).
+    vault_logins_for: Option<(String, Instant)>,
+    /// Remplissage récent : la pastille se tait ~20 s, le temps que la
+    /// soumission du formulaire navigue.
+    vault_filled_at: Option<Instant>,
+    /// Origine dont la suggestion a été fermée par l'utilisateur.
+    vault_dismissed: Option<String>,
 }
 
 impl BrowserSurface {
@@ -446,6 +464,7 @@ impl BrowserSurface {
         profile_key: String,
         data_dir: Option<PathBuf>,
         prefs: BrowserPrefs,
+        vault_client: Option<Arc<RpcClient>>,
         cx: &mut Context<Self>,
     ) -> Self {
         let address = cx.new(|cx| ComposerInput::new("Search or enter URL", cx));
@@ -736,6 +755,12 @@ impl BrowserSurface {
             clear_sel: ClearSelection::DEFAULT,
             last_scale: Cell::new(1.0),
             sent_dark: Cell::new(None),
+            vault_client,
+            vault_probe: None,
+            vault_logins: Vec::new(),
+            vault_logins_for: None,
+            vault_filled_at: None,
+            vault_dismissed: None,
         };
 
         // Preset par défaut : UA/touch/mobile partent au thread CDP dès la
@@ -761,6 +786,34 @@ impl BrowserSurface {
             while wake_rx.next().await.is_some()
                 && this.update(cx, |view, cx| view.receive_events(cx)).is_ok()
             {}
+        })
+        .detach();
+
+        // Sonde Vault : cadence lente, uniquement quand une page http(s) est
+        // visible — le résultat revient en `BrowserEvent::LoginProbe` et
+        // déclenche la suggestion d'autofill. Sans client vault, aucune
+        // commande n'est émise.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(1500))
+                    .await;
+                let alive = this
+                    .update(cx, |view, _| {
+                        if view.vault_client.is_some()
+                            && view.visible
+                            && view.has_page()
+                            && view.panel.is_none()
+                            && !view.select_mode
+                        {
+                            view.commands.send(BrowserCommand::ProbeLogin);
+                        }
+                    })
+                    .is_ok();
+                if !alive {
+                    return;
+                }
+            }
         })
         .detach();
         browser
@@ -1303,7 +1356,7 @@ impl BrowserSurface {
         let generation = self.agent_control_generation;
         cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(500))
+                .timer(Duration::from_millis(1200))
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.agent_control_generation == generation {
@@ -1425,6 +1478,104 @@ impl BrowserSurface {
             modifiers: cdp::cdp_modifiers(false, false, false, false),
         });
         Ok(())
+    }
+
+    /// Résultat de la sonde login : `None` = pas de formulaire → suggestion
+    /// masquée ; `Some` = on mémorise les sélecteurs et on va chercher les
+    /// logins Vault de l'origine (un fetch par origine, rafraîchi 20 s).
+    fn on_login_probe(&mut self, probe: Option<cdp::LoginProbe>, cx: &mut Context<Self>) {
+        let Some(probe) = probe else {
+            if self.vault_probe.take().is_some() {
+                self.vault_logins.clear();
+                self.vault_logins_for = None;
+            }
+            return;
+        };
+        let needs_fetch = self
+            .vault_logins_for
+            .as_ref()
+            .map(|(origin, at)| origin != &probe.origin || at.elapsed() > Duration::from_secs(20))
+            .unwrap_or(true);
+        self.vault_probe = Some(probe.clone());
+        let Some(client) = self.vault_client.clone() else {
+            return;
+        };
+        if !needs_fetch {
+            return;
+        }
+        let url = probe.url.clone();
+        let origin = probe.origin.clone();
+        cx.spawn(async move |this, cx| {
+            let logins = client
+                .call(
+                    methods::VAULT_LOGINS_FOR_URL,
+                    serde_json::json!({ "url": url }),
+                )
+                .await
+                .ok()
+                .and_then(|reply| reply.get("logins").cloned())
+                .and_then(|value| serde_json::from_value::<Vec<VaultLoginMeta>>(value).ok())
+                .unwrap_or_default();
+            let _ = this.update(cx, |view, cx| {
+                view.vault_logins = logins;
+                view.vault_logins_for = Some((origin, Instant::now()));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Logins proposés pour la pastille d'autofill : il faut une sonde
+    /// positive, des correspondances, pas de remplissage récent ni de
+    /// fermeture pour cette origine.
+    fn vault_suggestions(&self) -> Vec<VaultLoginMeta> {
+        let Some(probe) = &self.vault_probe else {
+            return Vec::new();
+        };
+        let cooled_down = self
+            .vault_filled_at
+            .map(|at| at.elapsed() > Duration::from_secs(20))
+            .unwrap_or(true);
+        if !cooled_down || self.vault_dismissed.as_deref() == Some(probe.origin.as_str()) {
+            return Vec::new();
+        }
+        self.vault_logins.clone()
+    }
+
+    /// Clic sur une pastille : le secret ne descend qu'après
+    /// `VaultSecretFor` — le moteur re-vérifie que l'origine de la page
+    /// correspond au site enregistré avant de libérer le mot de passe.
+    fn vault_autofill(&mut self, id: String, cx: &mut Context<Self>) {
+        let (Some(probe), Some(client)) = (self.vault_probe.clone(), self.vault_client.clone())
+        else {
+            return;
+        };
+        self.vault_filled_at = Some(Instant::now());
+        cx.spawn(async move |this, cx| {
+            let secret = client
+                .call(
+                    methods::VAULT_SECRET_FOR,
+                    serde_json::json!({ "id": id, "url": probe.url }),
+                )
+                .await
+                .ok()
+                .and_then(|reply| reply.get("secret").cloned())
+                .and_then(|value| serde_json::from_value::<VaultLoginSecret>(value).ok());
+            let Some(secret) = secret else {
+                return; // origine refusée ou login disparu : rien à remplir
+            };
+            let script = cdp::fill_login_script(
+                probe.user.as_deref(),
+                &probe.pass,
+                &secret.username,
+                &secret.password,
+            );
+            let _ = this.update(cx, |view, cx| {
+                view.commands.send(BrowserCommand::Evaluate(script));
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Journal console filtré (dernier 100, le plus récent en dernier).
@@ -2136,6 +2287,10 @@ impl BrowserSurface {
                 Ok(BrowserEvent::FindResult { count, index }) => {
                     self.find_count = count;
                     self.find_index = index;
+                    changed = true;
+                }
+                Ok(BrowserEvent::LoginProbe(probe)) => {
+                    self.on_login_probe(probe, cx);
                     changed = true;
                 }
                 Ok(BrowserEvent::Screenshot(bytes)) => {
@@ -4044,6 +4199,114 @@ impl Render for BrowserSurface {
             gpui::Empty.into_any_element()
         };
 
+        // Pastille Vault : centrée en haut de la page dès qu'un formulaire
+        // de connexion est détecté et que le coffre a des correspondances
+        // pour l'origine. Chaque puce = un login ; le clic remplit via
+        // `VaultSecretFor` (origine revérifiée côté moteur).
+        let vault_bar = {
+            let logins = self.vault_suggestions();
+            if logins.is_empty() {
+                gpui::Empty.into_any_element()
+            } else {
+                let entity = cx.entity().clone();
+                let chips: Vec<AnyElement> = logins
+                    .iter()
+                    .take(3)
+                    .map(|login| {
+                        let id = login.id.clone();
+                        let entity = entity.clone();
+                        div()
+                            .id(gpui::ElementId::Name(SharedString::from(format!(
+                                "vault-fill-{}",
+                                login.id
+                            ))))
+                            .h(px(24.0))
+                            .px(px(8.0))
+                            .flex()
+                            .items_center()
+                            .rounded(px(6.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(crate::theme::ink(0.08)))
+                            .on_click(move |_, _, cx| {
+                                entity.update(cx, |this, cx| {
+                                    this.vault_autofill(id.clone(), cx);
+                                });
+                            })
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text)
+                                    .child(login.username.clone()),
+                            )
+                            .into_any_element()
+                    })
+                    .collect();
+                let dismiss = cx.entity().clone();
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .pt(px(8.0))
+                    .child(
+                        div()
+                            .id("vault-autofill-bar")
+                            .h(px(32.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .pl(px(10.0))
+                            .pr(px(4.0))
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.surface)
+                            .shadow_md()
+                            .child(
+                                icons::icon(icons::KEY_MINIMALISTIC)
+                                    .size(px(13.0))
+                                    .text_color(theme.accent),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_muted)
+                                    .child("Sign in"),
+                            )
+                            .children(chips)
+                            .child(
+                                div()
+                                    .id("vault-autofill-dismiss")
+                                    .size(px(22.0))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(4.0))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(crate::theme::ink(0.08)))
+                                    .on_click(move |_, _, cx| {
+                                        dismiss.update(cx, |this, cx| {
+                                            this.vault_dismissed = this
+                                                .vault_probe
+                                                .as_ref()
+                                                .map(|probe| probe.origin.clone());
+                                            cx.notify();
+                                        });
+                                    })
+                                    .child(
+                                        icons::icon(icons::CLOSE)
+                                            .size(px(11.0))
+                                            .text_color(theme.text_muted),
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            }
+        };
+
         let annotation_popup = if let Some((context, editing)) = self.annotation_popup.clone() {
             let left = (context.x * view.div).clamp(0.0, (view.fw - 316.0).max(0.0));
             let top = (context.y * view.div + context.height * view.div + 8.0)
@@ -4503,17 +4766,79 @@ impl Render for BrowserSurface {
                         .child(overlay_elements)
                         .child(hover_badge)
                         .child(find_bar)
+                        .child(vault_bar)
                         .child(annotation_popup)
                         .child(annotation_draft_list)
                         .when(self.agent_control_active, |el| {
+                            let halo_blue = gpui::hsla(214.0 / 360.0, 0.90, 0.60, 1.0);
                             el.child(
                                 div()
                                     .id("browser-agent-control-tint")
                                     .absolute()
                                     .inset_0()
                                     .border_2()
-                                    .border_color(theme.accent.opacity(0.42))
-                                    .bg(theme.accent.opacity(0.10)),
+                                    .border_color(halo_blue.opacity(0.75))
+                                    .bg(halo_blue.opacity(0.06))
+                                    .shadow(vec![
+                                        gpui::BoxShadow {
+                                            color: halo_blue.opacity(0.55),
+                                            offset: gpui::point(px(0.0), px(0.0)),
+                                            blur_radius: px(18.0),
+                                            spread_radius: px(2.0),
+                                            inset: true,
+                                        },
+                                        gpui::BoxShadow {
+                                            color: halo_blue.opacity(0.28),
+                                            offset: gpui::point(px(0.0), px(0.0)),
+                                            blur_radius: px(42.0),
+                                            spread_radius: px(8.0),
+                                            inset: true,
+                                        },
+                                    ])
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .top(px(10.0))
+                                            .left_0()
+                                            .right_0()
+                                            .flex()
+                                            .justify_center()
+                                            .child(
+                                                div()
+                                                    .h(px(26.0))
+                                                    .px(px(10.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .rounded(px(999.0))
+                                                    .border_1()
+                                                    .border_color(halo_blue.opacity(0.55))
+                                                    .bg(gpui::hsla(
+                                                        214.0 / 360.0,
+                                                        0.45,
+                                                        0.12,
+                                                        0.88,
+                                                    ))
+                                                    .shadow_md()
+                                                    .child(
+                                                        div()
+                                                            .size(px(7.0))
+                                                            .rounded(px(999.0))
+                                                            .bg(halo_blue),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.0))
+                                                            .text_color(gpui::hsla(
+                                                                214.0 / 360.0,
+                                                                0.90,
+                                                                0.92,
+                                                                1.0,
+                                                            ))
+                                                            .child("Agent controlling browser"),
+                                                    ),
+                                            ),
+                                    ),
                             )
                         });
                     if self.emulation.is_some() {

@@ -363,6 +363,80 @@ pub const KOMET_PULSE: MotionSpec = MotionSpec::new(2400, EASE);
 pub const GRADIENT_SPIN: MotionSpec = MotionSpec::new(750, EASE);
 
 // ---------------------------------------------------------------------------
+// Voice dictation (openbot `composer.css` `.voice-morph` tokens)
+// ---------------------------------------------------------------------------
+
+/// openbot `--openbot-ease-out`: `cubic-bezier(0.23, 1, 0.32, 1)` — the curve
+/// behind every voice control transition (hover, press, morph exit).
+pub const EASE_OPENBOT: CubicBezier = CubicBezier::new(0.23, 1.0, 0.32, 1.0);
+/// openbot `--openbot-duration-fast`.
+pub const VOICE_FAST: MotionSpec = MotionSpec::new(120, EASE_OPENBOT);
+/// openbot `--openbot-duration-normal`.
+pub const VOICE_NORMAL: MotionSpec = MotionSpec::new(160, EASE_OPENBOT);
+/// openbot `--openbot-duration-slow`.
+pub const VOICE_SLOW: MotionSpec = MotionSpec::new(200, EASE_OPENBOT);
+/// openbot `--openbot-duration-overlay`.
+pub const VOICE_OVERLAY: MotionSpec = MotionSpec::new(240, EASE_OPENBOT);
+/// Recording-bar content fade-in: 200ms ease-out delayed by 120ms
+/// (`voice-morph-content-in` on `.voice-recording-status`/`-finish`).
+pub const VOICE_CONTENT_IN: MotionSpec = MotionSpec::new(200, EASE_OPENBOT).with_delay(120);
+/// openbot `--voice-morph-duration`: 600ms elastic slot width morph.
+pub const VOICE_MORPH_MS: u64 = 600;
+/// openbot `--voice-morph-exit-duration`: 360ms ease-out collapse.
+pub const VOICE_MORPH_EXIT_MS: u64 = 360;
+
+/// openbot `--voice-morph-ease`: a CSS `linear()` stop list whose output
+/// overshoots to 1.183 at 33.3% — the "gooey" settle of the recording bar.
+/// Evaluated by linear interpolation between stops (x = input progress).
+const VOICE_MORPH_STOPS: &[(f32, f32)] = &[
+    (0.0, 0.0),
+    (0.033, 0.057),
+    (0.067, 0.199),
+    (0.10, 0.386),
+    (0.133, 0.587),
+    (0.167, 0.773),
+    (0.20, 0.93),
+    (0.233, 1.049),
+    (0.267, 1.128),
+    (0.30, 1.171),
+    (0.333, 1.183),
+    (0.367, 1.172),
+    (0.40, 1.146),
+    (0.433, 1.111),
+    (0.467, 1.075),
+    (0.50, 1.041),
+    (0.533, 1.012),
+    (0.567, 0.991),
+    (0.60, 0.976),
+    (0.667, 0.967),
+    (0.733, 0.974),
+    (0.80, 0.987),
+    (0.867, 0.998),
+    (0.933, 1.004),
+    (1.0, 1.0),
+];
+
+/// Eased morph progress for input `x ∈ [0,1]` (clamped). Output may exceed 1.0
+/// (the overshoot is the point); callers interpolating geometry should let the
+/// value pass through unclamped.
+pub fn voice_morph_ease(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    let stops = VOICE_MORPH_STOPS;
+    if x <= stops[0].0 {
+        return stops[0].1;
+    }
+    for pair in stops.windows(2) {
+        let (x0, y0) = pair[0];
+        let (x1, y1) = pair[1];
+        if x <= x1 {
+            let span = (x1 - x0).max(f32::EPSILON);
+            return y0 + (y1 - y0) * ((x - x0) / span);
+        }
+    }
+    stops[stops.len() - 1].1
+}
+
+// ---------------------------------------------------------------------------
 // Element helpers (paint-layer entrances/exits)
 // ---------------------------------------------------------------------------
 
@@ -883,6 +957,32 @@ mod tests {
         assert_eq!(KOMET_PULSE.duration_ms, 2400);
         assert_eq!(GRADIENT_SPIN.duration_ms, 750);
         assert_eq!(EASE_OUT_EXPO, CubicBezier::new(0.16, 1.0, 0.3, 1.0));
+    }
+
+    #[test]
+    fn voice_tokens_match_openbot() {
+        assert_eq!(EASE_OPENBOT, CubicBezier::new(0.23, 1.0, 0.32, 1.0));
+        assert_eq!(VOICE_FAST.duration_ms, 120);
+        assert_eq!(VOICE_NORMAL.duration_ms, 160);
+        assert_eq!(VOICE_SLOW.duration_ms, 200);
+        assert_eq!(VOICE_OVERLAY.duration_ms, 240);
+        assert_eq!(VOICE_MORPH_MS, 600);
+        assert_eq!(VOICE_MORPH_EXIT_MS, 360);
+        assert_eq!(VOICE_CONTENT_IN.duration_ms, 200);
+        assert_eq!(VOICE_CONTENT_IN.delay_ms, 120);
+    }
+
+    #[test]
+    fn voice_morph_ease_hits_overshoot_and_settles() {
+        assert_eq!(voice_morph_ease(0.0), 0.0);
+        assert_eq!(voice_morph_ease(1.0), 1.0);
+        assert_eq!(voice_morph_ease(-1.0), 0.0);
+        assert_eq!(voice_morph_ease(2.0), 1.0);
+        // Peak overshoot 1.183 at the 33.3% stop.
+        assert_close(voice_morph_ease(0.333), 1.183, 0.01, "overshoot peak");
+        // The tail wobbles around 1.0 before landing exactly on it.
+        assert_close(voice_morph_ease(0.867), 0.998, 0.01, "near-end stop");
+        assert_close(voice_morph_ease(0.933), 1.004, 0.01, "last overshoot");
     }
 
     #[test]

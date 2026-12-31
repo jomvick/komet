@@ -196,6 +196,17 @@ impl SidebarUsageState {
 }
 
 impl Shell {
+    /// Apply a freshly fetched report from `UsagePage` straight into the
+    /// sidebar rings, cancelling any older in-flight probe so the two views
+    /// never race or drift out of sync.
+    pub(super) fn apply_sidebar_usage_report(&mut self, report: UsageReport, cx: &mut Context<Self>) {
+        self.sidebar_usage.generation += 1;
+        self.sidebar_usage.task = None;
+        self.sidebar_usage.last_loaded_at = Some(Instant::now());
+        self.sidebar_usage.apply_report(report, Instant::now());
+        cx.notify();
+    }
+
     /// Keep the footer's Codex & Antigravity rings aligned with the active
     /// workspace/device, refreshing silently on boot, workspace switch, and
     /// stale intervals.

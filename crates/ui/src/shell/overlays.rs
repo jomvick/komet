@@ -30,6 +30,7 @@ fn settings_search_terms(section: SettingsSection) -> &'static str {
         SettingsSection::Usage => "quota limits tokens",
         SettingsSection::Appearance => "theme font color density",
         SettingsSection::Browser => "search history zoom browser",
+        SettingsSection::Vault => "password login credentials autofill",
         SettingsSection::Notifications => "alerts sounds notifications",
         SettingsSection::Voice => "microphone dictation speech",
         SettingsSection::Shortcuts => "keyboard bindings shortcuts",

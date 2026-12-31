@@ -23,8 +23,16 @@ const HF_REPO: &str = "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parake
 const MODEL_ROOT: &str = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8";
 const MAX_EXTRACTED_BYTES: u64 = 2_000_000_000;
 const MAX_FP32_BYTES: u64 = 3_000_000_000;
-const MAX_CAPTURE_SECONDS: u32 = 5 * 60;
+pub const MAX_CAPTURE_SECONDS: u32 = 5 * 60;
 const MAX_CAPTURE_BYTES: usize = 128 * 1024 * 1024;
+/// openbot `VOICE_LIMIT_COUNTDOWN_SECONDS`: the recording bar swaps to its wide
+/// variant and shows the remaining time during the last 15 s of a take.
+pub const VOICE_LIMIT_COUNTDOWN_SECONDS: u32 = 15;
+/// openbot `VOICE_LIMIT_WARNING_SECONDS`: remaining time turns warning-colored
+/// during the last 10 s.
+pub const VOICE_LIMIT_WARNING_SECONDS: u32 = 10;
+/// openbot `VOICE_LEVEL_COUNT`: one waveform dot per pushed level.
+pub const VOICE_LEVEL_BARS: usize = 24;
 const TARGET_SAMPLE_RATE: u32 = 16_000;
 const LIVE_VAD_FRAME_MS: u32 = 100;
 // How long a pause must last before a phrase is decoded. This is added to
@@ -117,6 +125,153 @@ impl VoiceModel {
             fs::symlink_metadata(dir.join(name))
                 .is_ok_and(|metadata| metadata.file_type().is_file())
         })
+    }
+}
+
+/// Dictation button state (openbot `VoicePhase` for the composer control).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DictationPhase {
+    #[default]
+    Idle,
+    Recording,
+    Transcribing,
+}
+
+impl DictationPhase {
+    pub fn aria_label(self) -> &'static str {
+        match self {
+            Self::Idle => "Start local dictation",
+            Self::Recording => "Stop dictation and transcribe",
+            Self::Transcribing => "Transcribing locally",
+        }
+    }
+}
+
+/// Remaining-time state for the recording bar (openbot `voiceLimit`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VoiceLimit {
+    pub remaining_seconds: u32,
+    pub counting_down: bool,
+    pub warning: bool,
+}
+
+pub fn voice_limit(elapsed_seconds: u32) -> VoiceLimit {
+    let remaining_seconds = MAX_CAPTURE_SECONDS.saturating_sub(elapsed_seconds);
+    VoiceLimit {
+        remaining_seconds,
+        counting_down: remaining_seconds <= VOICE_LIMIT_COUNTDOWN_SECONDS,
+        warning: remaining_seconds <= VOICE_LIMIT_WARNING_SECONDS,
+    }
+}
+
+/// Perceptual loudness tracker mirroring openbot's `createLoudnessTracker`
+/// (`packages/ui/src/voice-recording.ts`): maps raw linear RMS (which sits
+/// around 0.005–0.06 for normal speech) onto a responsive 0..1 display level
+/// against an adaptive noise floor and decaying peak.
+#[derive(Debug, Clone, Copy)]
+struct VoiceLevelMeter {
+    noise_db: f32,
+    peak_db: f32,
+    shown: f32,
+}
+
+const DIGITAL_SILENCE_DB: f32 = -90.0;
+const INITIAL_NOISE_DB: f32 = -60.0;
+const INITIAL_PEAK_DB: f32 = -35.0;
+const BACKGROUND_CEILING_DB: f32 = -35.0;
+const NOISE_RISE_DB: f32 = 0.1;
+const NOISE_FALL_DB: f32 = 2.0;
+const NOISE_MARGIN_DB: f32 = 6.0;
+const PEAK_FALL_DB: f32 = 0.15;
+const MIN_RANGE_DB: f32 = 12.0;
+const METER_ATTACK: f32 = 0.7;
+const METER_RELEASE: f32 = 0.45;
+
+impl Default for VoiceLevelMeter {
+    fn default() -> Self {
+        Self {
+            noise_db: INITIAL_NOISE_DB,
+            peak_db: INITIAL_PEAK_DB,
+            shown: 0.0,
+        }
+    }
+}
+
+impl VoiceLevelMeter {
+    fn push_rms(&mut self, rms: f32) -> f32 {
+        let rms = rms.clamp(0.0, 1.0);
+        let db = if rms <= 0.0 {
+            DIGITAL_SILENCE_DB - 10.0
+        } else {
+            20.0 * rms.log10()
+        };
+        let target = if db <= DIGITAL_SILENCE_DB {
+            0.0
+        } else {
+            if db < self.noise_db {
+                self.noise_db = (self.noise_db - NOISE_FALL_DB)
+                    .max(db)
+                    .max(DIGITAL_SILENCE_DB);
+            } else {
+                self.noise_db = (self.noise_db + NOISE_RISE_DB)
+                    .min(db)
+                    .min(BACKGROUND_CEILING_DB);
+            }
+            self.peak_db = db.max(self.peak_db - PEAK_FALL_DB);
+            let range = (self.peak_db - self.noise_db - NOISE_MARGIN_DB).max(MIN_RANGE_DB);
+            let loudness = ((db - self.noise_db - NOISE_MARGIN_DB) / range).clamp(0.0, 1.0);
+            loudness * loudness
+        };
+        let rate = if target > self.shown {
+            METER_ATTACK
+        } else {
+            METER_RELEASE
+        };
+        self.shown += (target - self.shown) * rate;
+        self.shown.clamp(0.0, 1.0)
+    }
+}
+
+/// Sliding window of recent microphone levels for the dictation waveform —
+/// one entry per UI tick, newest last (openbot `levels` parity).
+#[derive(Debug, Clone, Default)]
+pub struct VoiceLevels {
+    levels: Vec<f32>,
+    meter: VoiceLevelMeter,
+}
+
+impl VoiceLevels {
+    pub fn push(&mut self, level: f32) {
+        if self.levels.len() >= VOICE_LEVEL_BARS {
+            self.levels.remove(0);
+        }
+        self.levels.push(level.clamp(0.0, 1.0));
+    }
+
+    /// Push a raw linear RMS level from [`VoiceCapture::input_level`], scaled
+    /// through the adaptive dB loudness meter so normal speech spans the full
+    /// waveform height.
+    pub fn push_rms(&mut self, rms: f32) {
+        let level = self.meter.push_rms(rms);
+        self.push(level);
+    }
+
+    pub fn levels(&self) -> impl Iterator<Item = f32> + '_ {
+        self.levels.iter().copied()
+    }
+
+    /// Exactly [`VOICE_LEVEL_BARS`] entries, **left-padded** with `0.0` so the
+    /// newest sample always sits on the rightmost bar in a `justify_end` row.
+    pub fn padded(&self) -> Vec<f32> {
+        let pad = VOICE_LEVEL_BARS.saturating_sub(self.levels.len());
+        std::iter::repeat_n(0.0, pad)
+            .chain(self.levels.iter().copied())
+            .collect()
+    }
+
+    pub fn clear(&mut self) {
+        self.levels.clear();
+        self.meter = VoiceLevelMeter::default();
     }
 }
 
@@ -1364,5 +1519,84 @@ mod tests {
         assert_eq!(capture_limit_samples(48_000, 2).unwrap(), 28_800_000);
         assert!(capture_limit_samples(192_000, 2).is_err());
         assert!(capture_limit_samples(u32::MAX, u16::MAX).is_err());
+    }
+
+    #[test]
+    fn voice_levels_slide_and_clamp() {
+        let mut levels = VoiceLevels::default();
+        levels.push(0.5);
+        levels.push(1.7);
+        levels.push(-0.2);
+        assert_eq!(levels.levels().collect::<Vec<_>>(), vec![0.5, 1.0, 0.0]);
+        for i in 0..VOICE_LEVEL_BARS + 4 {
+            levels.push(i as f32 / 100.0);
+        }
+        assert_eq!(levels.levels().count(), VOICE_LEVEL_BARS);
+        levels.clear();
+        assert_eq!(levels.levels().count(), 0);
+    }
+
+    #[test]
+    fn voice_levels_padded_aligns_newest_on_right() {
+        let mut levels = VoiceLevels::default();
+        levels.push(0.4);
+        levels.push(0.8);
+        let padded = levels.padded();
+        assert_eq!(padded.len(), VOICE_LEVEL_BARS);
+        assert!(padded[..VOICE_LEVEL_BARS - 2].iter().all(|&v| v == 0.0));
+        assert_eq!(padded[VOICE_LEVEL_BARS - 2], 0.4);
+        assert_eq!(padded[VOICE_LEVEL_BARS - 1], 0.8);
+    }
+
+    #[test]
+    fn voice_levels_push_rms_reacts_to_normal_speech() {
+        let mut levels = VoiceLevels::default();
+        levels.push_rms(0.0);
+        assert_eq!(levels.levels().last(), Some(0.0));
+        // Typical laptop mic speech RMS (~0.025, -32 dB) should clearly lift
+        // the bar height rather than staying flat near 0.
+        for _ in 0..3 {
+            levels.push_rms(0.025);
+        }
+        let speech = levels.levels().last().unwrap();
+        assert!(speech > 0.4, "expected lively speech level, got {speech}");
+        // Dropping back to digital silence decays smoothly downward.
+        for _ in 0..4 {
+            levels.push_rms(0.0);
+        }
+        assert!(levels.levels().last().unwrap() < speech * 0.2);
+    }
+
+    #[test]
+    fn voice_limit_counts_down_only_in_the_last_seconds() {
+        let early = voice_limit(0);
+        assert_eq!(early.remaining_seconds, MAX_CAPTURE_SECONDS);
+        assert!(!early.counting_down);
+        assert!(!early.warning);
+
+        let countdown = voice_limit(MAX_CAPTURE_SECONDS - VOICE_LIMIT_COUNTDOWN_SECONDS);
+        assert!(countdown.counting_down);
+        assert!(!countdown.warning);
+
+        let warning = voice_limit(MAX_CAPTURE_SECONDS - VOICE_LIMIT_WARNING_SECONDS);
+        assert!(warning.counting_down);
+        assert!(warning.warning);
+
+        let over = voice_limit(MAX_CAPTURE_SECONDS + 10);
+        assert_eq!(over.remaining_seconds, 0);
+        assert!(over.warning);
+    }
+
+    #[test]
+    fn dictation_phase_aria_labels_match_openbot() {
+        assert_eq!(DictationPhase::Idle.aria_label(), "Start local dictation");
+        assert_eq!(
+            DictationPhase::Recording.aria_label(),
+            "Stop dictation and transcribe"
+        );
+        assert_eq!(
+            DictationPhase::Transcribing.aria_label(),
+            "Transcribing locally"
+        );
     }
 }

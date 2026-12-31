@@ -162,8 +162,8 @@ pub fn capabilities(id: HarnessId) -> HarnessCapabilities {
                 source: "Grok CLI auth store".into(),
             },
             usage: UsageCapability {
-                surface: UsageSurface::LocalLogs,
-                source: "Grok CLI local usage log".into(),
+                surface: UsageSurface::ProviderQuota,
+                source: "Grok CLI billing endpoint (cli-chat-proxy.grok.com)".into(),
             },
         },
         HarnessId::Hermes => HarnessCapabilities {
@@ -332,6 +332,9 @@ pub fn supports_dynamic_mcp(id: HarnessId) -> (bool, &'static str) {
         // Qoder's ACP server accepts the same Stdio/SSE/HTTP MCP servers as
         // its CLI (see Qoder CLI docs, "ACP" → MCP Server).
         | HarnessId::Qoder
+        // Devin's native ACP server advertises `mcpCapabilities: { http: true, sse: true }`
+        // (verified live against `devin 3000.18.13` `initialize`).
+        | HarnessId::Devin
         | HarnessId::CustomAcp
         | HarnessId::Mock => (true, ""),
         _ => (

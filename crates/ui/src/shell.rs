@@ -52,6 +52,7 @@ use crate::settings::security::{SecurityDefaults, SecurityEvent, SecurityPage};
 use crate::settings::shortcuts::{ShortcutsEvent, ShortcutsPage};
 use crate::settings::sync::{SyncEvent, SyncPage};
 use crate::settings::usage::UsagePage;
+use crate::settings::vault::VaultPage;
 use crate::settings::voice::{VoiceSettingsEvent, VoiceSettingsPage};
 use crate::settings::wallpaper;
 use crate::settings::{
@@ -369,6 +370,7 @@ pub struct Shell {
     appearance_page: Option<Entity<AppearancePage>>,
     files_settings_page: Option<Entity<FilesSettingsPage>>,
     browser_page: Option<Entity<BrowserPage>>,
+    vault_page: Option<Entity<VaultPage>>,
     notifications_page: Option<Entity<NotificationsPage>>,
     voice_page: Option<Entity<VoiceSettingsPage>>,
     shortcuts_page: Option<Entity<ShortcutsPage>>,
@@ -730,6 +732,7 @@ impl Shell {
             }
             Some("settings/voice") => (Route::Settings(SettingsSection::Voice), None),
             Some("settings/browser") => (Route::Settings(SettingsSection::Browser), None),
+            Some("settings/vault") => (Route::Settings(SettingsSection::Vault), None),
             Some("settings/shortcuts") => (Route::Settings(SettingsSection::Shortcuts), None),
             Some("settings/archived") => (Route::Settings(SettingsSection::Archived), None),
             Some("settings/integrations") => (Route::Settings(SettingsSection::Integrations), None),
@@ -847,6 +850,7 @@ impl Shell {
             appearance_page: None,
             files_settings_page: None,
             browser_page: None,
+            vault_page: None,
             notifications_page: None,
             voice_page: None,
             shortcuts_page: None,

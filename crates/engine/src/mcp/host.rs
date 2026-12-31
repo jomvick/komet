@@ -204,4 +204,52 @@ impl McpHost for EngineMcpHost {
             .ok_or_else(|| "No visible Browser surface is wired to this engine".to_string())?;
         bridge.call(tool, args).await
     }
+
+    async fn vault_tool(
+        &self,
+        tool: &str,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        use crate::vault::VaultLoginInput;
+        let vault = self
+            .sessions
+            .vault()
+            .ok_or_else(|| "The credential vault is not wired on this engine".to_string())?;
+        let arg = |key: &str| -> Result<String, String> {
+            args.get(key)
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .ok_or_else(|| format!("missing required argument: {key}"))
+        };
+        match tool {
+            "vault_list_logins" => {
+                let logins = match args.get("url").and_then(serde_json::Value::as_str) {
+                    Some(url) if !url.is_empty() => vault.logins_for(url),
+                    _ => vault.list(),
+                }
+                .map_err(|error| error.to_string())?;
+                Ok(serde_json::json!({ "logins": logins }))
+            }
+            "vault_save_login" => {
+                let input: VaultLoginInput = serde_json::from_value(args)
+                    .map_err(|error| format!("invalid vault_save_login arguments: {error}"))?;
+                let meta = vault.save_login(input).map_err(|error| error.to_string())?;
+                Ok(serde_json::to_value(meta).map_err(|error| error.to_string())?)
+            }
+            "vault_login_secret" => {
+                let id = arg("id")?;
+                let url = arg("url")?;
+                // `secret_for` re-vérifie la correspondance origine ↔ site :
+                // le secret d'un autre domaine est structurellement impossible.
+                let secret = vault
+                    .secret_for(&id, &url)
+                    .map_err(|error| error.to_string())?
+                    .ok_or_else(|| {
+                        format!("no vault login {id} matches {url} (check vault_list_logins)")
+                    })?;
+                Ok(serde_json::to_value(secret).map_err(|error| error.to_string())?)
+            }
+            other => Err(format!("unknown vault tool: {other}")),
+        }
+    }
 }

@@ -626,6 +626,9 @@ struct Inner {
     /// Set-once: the agent→visible-Browser job bridge (MCP `browser_*` tools
     /// wait on it; the UI executor drains it over IPC).
     browser_bridge: OnceLock<Arc<crate::browser_bridge::BrowserBridge>>,
+    /// Set-once: the device-local encrypted credential vault (MCP `vault_*`
+    /// tools and the Settings → Vault RPC surface share this handle).
+    vault: OnceLock<Arc<crate::vault::VaultStore>>,
     /// Set-once (first wins), cleared on runtime retirement: sessions and
     /// doc-host reference each other through Arcs, so this back-edge must be
     /// severable for a replaced engine graph to drop.
@@ -724,6 +727,7 @@ impl SessionsEngine {
                 agent_accounts: OnceLock::new(),
                 terminals: OnceLock::new(),
                 browser_bridge: OnceLock::new(),
+                vault: OnceLock::new(),
                 doc_host: Mutex::new(None),
                 runs: Mutex::new(HashMap::new()),
                 hubs: Mutex::new(HashMap::new()),
@@ -842,6 +846,19 @@ impl SessionsEngine {
     /// The browser bridge, when wired (`None` in bare test runtimes).
     pub fn browser_bridge(&self) -> Option<Arc<crate::browser_bridge::BrowserBridge>> {
         self.inner.browser_bridge.get().cloned()
+    }
+
+    /// Wire the credential vault (once per engine graph; device-local like
+    /// the browser bridge — remote environments never see it).
+    pub fn set_vault(&self, vault: Arc<crate::vault::VaultStore>) {
+        if self.inner.vault.set(vault).is_err() {
+            tracing::warn!("vault was already wired to sessions");
+        }
+    }
+
+    /// The credential vault, when wired (`None` in bare test runtimes).
+    pub fn vault(&self) -> Option<Arc<crate::vault::VaultStore>> {
+        self.inner.vault.get().cloned()
     }
 
     /// Test-only constructor with ephemeral MCP stores.
@@ -1470,6 +1487,7 @@ impl SessionsEngine {
         ask: AskFn,
         automation_tools: Option<Vec<String>>,
         extension_management_only: bool,
+        full_access: bool,
     ) -> Result<Option<RunningEndpoint>, String> {
         let restricted = automation_tools.is_some();
         let Some(workspace) = self.inner.workspace() else {
@@ -1515,7 +1533,7 @@ impl SessionsEngine {
                 }
             }
         }
-        let policy = if let Some(allowed_slugs) = automation_tools {
+        let mut policy = if let Some(allowed_slugs) = automation_tools {
             let api_key = self
                 .inner
                 .mcp_secrets
@@ -1588,6 +1606,18 @@ impl SessionsEngine {
             }
             McpPolicy::komet_default()
         };
+        if full_access && !restricted {
+            for tool in [
+                "browser_open",
+                "browser_navigate",
+                "browser_click",
+                "browser_fill",
+                "browser_press_key",
+                "browser_screenshot",
+            ] {
+                policy.set_rule("komet", tool, crate::mcp::policy::Decision::Allow);
+            }
+        }
         match McpEndpoint::start(run_id, Arc::new(catalog), policy, ask).await {
             Ok(endpoint) => Ok(Some(endpoint)),
             Err(err) => {
@@ -2653,6 +2683,7 @@ impl SessionsEngine {
                 })
             })
         };
+        let full_access = request.sandbox == SandboxLevel::DangerFullAccess || request.auto_approve;
         let internal_mcp = if mcp_supported || extension_management_mcp {
             match self
                 .start_internal_mcp(
@@ -2663,6 +2694,7 @@ impl SessionsEngine {
                     mcp_ask,
                     automation_tools.clone(),
                     extension_management_mcp,
+                    full_access,
                 )
                 .await
             {

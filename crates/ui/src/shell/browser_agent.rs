@@ -26,15 +26,17 @@ pub(super) fn start_bridge(cx: &mut gpui::Context<Shell>) {
     cx.spawn(async move |this: gpui::WeakEntity<Shell>, cx| {
         loop {
             cx.background_executor().timer(POLL_INTERVAL).await;
-            // Une surface ouverte + un client RPC, sinon zéro trafic.
-            let Ok(target) = this.update(cx, |shell, cx| {
-                let surface = shell.current_browser_surface(cx)?;
+            // Poll dès qu'un moteur est connecté : si un agent appelle un outil
+            // browser_* alors que le panneau droit est fermé, le shell ouvre
+            // automatiquement le panneau Browser et affiche le halo bleu.
+            let Ok(Some(client)) = this.update(cx, |shell, cx| {
                 let engine = shell.state.read(cx).engine().cloned()?;
-                Some((surface, engine.client_arc()))
+                Some(engine.client_arc())
             }) else {
-                return; // shell parti
-            };
-            let Some((surface, client)) = target else {
+                // Shell parti (Err) ou moteur pas encore connecté (Ok(None)).
+                if this.upgrade().is_none() {
+                    return;
+                }
                 continue;
             };
             // Poll asynchrone : jamais de blocage du thread UI.
@@ -50,18 +52,21 @@ pub(super) fn start_bridge(cx: &mut gpui::Context<Shell>) {
                 Err(_) => continue, // moteur joignable plus tard
             };
             for job in jobs {
-                let show_agent_control = surface.update(cx, |surface, cx| {
-                    if surface.agent_is_visible() {
-                        surface.agent_control_started(cx);
-                        true
-                    } else {
-                        false
-                    }
+                // Ouvre automatiquement le panneau droit et bascule sur l'onglet
+                // Browser pour que l'utilisateur voie l'agent piloter la page.
+                let surface = match this.update(cx, |shell, cx| {
+                    shell.ensure_browser_surface_visible(cx)
+                }) {
+                    Ok(Some(surface)) => surface,
+                    Ok(None) => continue,
+                    Err(_) => return,
+                };
+                surface.update(cx, |surface, cx| {
+                    surface.set_visible(true);
+                    surface.agent_control_started(cx);
                 });
                 let result = execute_browser_job(&surface, &job, cx).await;
-                if show_agent_control {
-                    surface.update(cx, |surface, cx| surface.agent_control_finished(cx));
-                }
+                surface.update(cx, |surface, cx| surface.agent_control_finished(cx));
                 let (ok, value) = match result {
                     Ok(value) => (true, value),
                     Err(error) => (false, serde_json::json!({ "error": error })),
@@ -84,14 +89,13 @@ pub(super) fn start_bridge(cx: &mut gpui::Context<Shell>) {
 }
 
 impl Shell {
-    /// La surface qui porte les jobs agent : uniquement celle du panneau
-    /// courant, rendue dans le pane ouvert. Jamais de repli sur une autre
-    /// surface (l'utilisateur pourrait ne pas la voir) — sans surface dans le
-    /// panneau courant, les outils répondent leur erreur explicite.
-    fn current_browser_surface(
+    /// Ouvre le panneau droit et active (ou crée) la surface Browser du chat
+    /// courant afin que l'utilisateur voie immédiatement les actions de l'agent.
+    fn ensure_browser_surface_visible(
         &mut self,
         cx: &mut gpui::Context<Self>,
     ) -> Option<gpui::Entity<crate::browser::BrowserSurface>> {
+        self.add_browser_surface(cx);
         let key = self.panel_key(cx);
         self.browsers.get(&key).cloned()
     }
@@ -104,17 +108,36 @@ async fn execute_browser_job(
     job: &komet_engine::browser_bridge::BrowserJob,
     cx: &mut gpui::AsyncApp,
 ) -> Result<serde_json::Value, String> {
-    // L'utilisateur doit voir le panneau : surface garée (pane fermé ou
-    // autre onglet) → refus explicite, pas d'action à l'insu de l'utilisateur.
-    let visible = surface.update(cx, |surface, _| surface.agent_is_visible());
-    if !visible {
-        return Err(
-            "the Browser surface exists but is not currently visible — ask the user to open it"
-                .into(),
-        );
-    }
     let tool = job.tool.as_str();
     match tool {
+        "browser_open" => {
+            if let Some(url) = job
+                .args
+                .get("url")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|url| !url.is_empty())
+            {
+                let url = url.to_owned();
+                surface.update(cx, |surface, cx| {
+                    surface.agent_navigate(&url, cx).map(|_| {
+                        serde_json::json!({
+                            "open": true,
+                            "url": surface.agent_url(),
+                            "title": surface.agent_title(),
+                        })
+                    })
+                })
+            } else {
+                Ok(surface.update(cx, |surface, _| {
+                    serde_json::json!({
+                        "open": true,
+                        "url": surface.agent_url(),
+                        "title": surface.agent_title(),
+                    })
+                }))
+            }
+        }
         "browser_navigate" => {
             let url = job
                 .args

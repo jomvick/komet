@@ -14,6 +14,8 @@ pub enum SettingsSection {
     Appearance,
     /// Built-in browser settings (search engine, history, zoom, captures…).
     Browser,
+    /// Encrypted credential store for browser autofill + agent sign-ins.
+    Vault,
     Notifications,
     Voice,
     Shortcuts,
@@ -31,6 +33,7 @@ impl SettingsSection {
         SettingsSection::Usage,
         SettingsSection::Appearance,
         SettingsSection::Browser,
+        SettingsSection::Vault,
         SettingsSection::Notifications,
         SettingsSection::Voice,
         SettingsSection::Shortcuts,
@@ -49,6 +52,7 @@ impl SettingsSection {
             SettingsSection::Usage => "Usage",
             SettingsSection::Appearance => "Appearance",
             SettingsSection::Browser => "Browser",
+            SettingsSection::Vault => "Vault",
             SettingsSection::Notifications => "Notifications",
             SettingsSection::Voice => "Voice",
             SettingsSection::Shortcuts => "Shortcuts",
@@ -69,6 +73,7 @@ impl SettingsSection {
             SettingsSection::Usage => "Utilisation",
             SettingsSection::Appearance => "Apparence",
             SettingsSection::Browser => "Navigateur",
+            SettingsSection::Vault => "Coffre",
             SettingsSection::Notifications => "Notifications",
             SettingsSection::Voice => "Voix",
             SettingsSection::Shortcuts => "Raccourcis",
@@ -89,6 +94,7 @@ impl SettingsSection {
             SettingsSection::Usage => icons::SORT_VERTICAL,
             SettingsSection::Appearance => icons::TUNING,
             SettingsSection::Browser => icons::GLOBAL,
+            SettingsSection::Vault => icons::KEY_MINIMALISTIC,
             SettingsSection::Notifications => icons::BELL,
             SettingsSection::Voice => icons::MICROPHONE,
             SettingsSection::Shortcuts => icons::KEYBOARD,
@@ -106,6 +112,7 @@ impl SettingsSection {
             SettingsSection::Providers | SettingsSection::Usage => Some("Agents"),
             SettingsSection::Appearance
             | SettingsSection::Browser
+            | SettingsSection::Vault
             | SettingsSection::Notifications
             | SettingsSection::Voice
             | SettingsSection::Shortcuts => Some("App"),
@@ -124,6 +131,7 @@ impl SettingsSection {
             SettingsSection::Providers | SettingsSection::Usage => Some("Agents"),
             SettingsSection::Appearance
             | SettingsSection::Browser
+            | SettingsSection::Vault
             | SettingsSection::Notifications
             | SettingsSection::Voice
             | SettingsSection::Shortcuts => Some("Application"),
@@ -557,8 +565,10 @@ impl Shell {
         let page = cx.new(|cx| UsagePage::new(state, cx));
         self.usage_sub = Some(cx.subscribe(
             &page,
-            |this: &mut Shell, _, _: &crate::settings::usage::UsageEvent, cx| {
-                this.sync_sidebar_usage(true, cx);
+            |this: &mut Shell, _, event: &crate::settings::usage::UsageEvent, cx| match event {
+                crate::settings::usage::UsageEvent::ReportLoaded(report) => {
+                    this.apply_sidebar_usage_report((**report).clone(), cx);
+                }
             },
         ));
         self.usage_page = Some(page);
@@ -801,6 +811,16 @@ impl Shell {
                     self.browser_page = Some(page);
                 }
                 match &self.browser_page {
+                    Some(page) => page.clone().into_any_element(),
+                    None => Empty.into_any_element(),
+                }
+            }
+            SettingsSection::Vault => {
+                if self.vault_page.is_none() {
+                    let page = cx.new(|cx| VaultPage::new(self.state.clone(), cx));
+                    self.vault_page = Some(page);
+                }
+                match &self.vault_page {
                     Some(page) => page.clone().into_any_element(),
                     None => Empty.into_any_element(),
                 }

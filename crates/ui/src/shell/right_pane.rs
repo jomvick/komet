@@ -227,8 +227,20 @@ impl Shell {
             // blanche. Seule une page d'accueil CHOISIE dans les réglages est
             // chargée automatiquement.
             let initial_url = prefs.home_url.clone().unwrap_or_default();
+            let vault_client = self
+                .state
+                .read(cx)
+                .engine()
+                .map(|engine| engine.client_arc());
             let browser = cx.new(|cx| {
-                crate::browser::BrowserSurface::new(initial_url, profile_key, data_dir, prefs, cx)
+                crate::browser::BrowserSurface::new(
+                    initial_url,
+                    profile_key,
+                    data_dir,
+                    prefs,
+                    vault_client,
+                    cx,
+                )
             });
             let browser_key = key.clone();
             // Événements surface → shell : new tab, settings, indexation

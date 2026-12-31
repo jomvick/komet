@@ -264,6 +264,20 @@ pub mod methods {
     pub const TEST_MCP_SERVER: &str = "TestMcpServer";
     pub const LIST_MCP_TOOLS: &str = "ListMcpTools";
     pub const WATCH_MCP_STATUS: &str = "WatchMcpStatus";
+    // Credential vault (built-in browser + Settings → Vault). Device-local
+    // like the MCP registry: the encrypted store and its OS-keyring master
+    // key live on this machine only. Replies carry login METADATA
+    // (VaultLoginMeta) — the password flows out solely via VaultRevealLogin,
+    // an explicit user action, and via VaultLoginsForUrl secret-free.
+    pub const VAULT_STATUS: &str = "VaultStatus";
+    pub const VAULT_LIST_LOGINS: &str = "VaultListLogins";
+    pub const VAULT_LOGINS_FOR_URL: &str = "VaultLoginsForUrl";
+    pub const VAULT_SAVE_LOGIN: &str = "VaultSaveLogin";
+    pub const VAULT_DELETE_LOGIN: &str = "VaultDeleteLogin";
+    pub const VAULT_REVEAL_LOGIN: &str = "VaultRevealLogin";
+    // Origin-checked secret release for browser autofill: the password only
+    // leaves the store when the page origin matches the saved site.
+    pub const VAULT_SECRET_FOR: &str = "VaultSecretFor";
     // Composio Platform sessions and connected accounts are local to the
     // device. Project API keys are accepted only on SaveComposioApiKey and
     // never returned by the RPC surface.

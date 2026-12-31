@@ -169,10 +169,9 @@ pub fn chip_content(kind: WidgetKind, input: &StripInput) -> ChipContent {
             )
         }
         WidgetKind::Plan => {
-            // An empty plan (never emitted, or cleared by the agent) hides the
-            // chip the same way an unreadable diff hides Changes.
-            let (done, total) = plan_progress(&input.plan_items);
-            if total == 0 {
+            // No plan, or a finished one: the chip is a progress affordance,
+            // not a record — the transcript keeps the done list.
+            if !plan_in_progress(&input.plan_items) {
                 return ChipContent {
                     visible: false,
                     icon: crate::icons::CHECKLIST,
@@ -180,6 +179,7 @@ pub fn chip_content(kind: WidgetKind, input: &StripInput) -> ChipContent {
                     parts: Vec::new(),
                 };
             }
+            let (done, total) = plan_progress(&input.plan_items);
             (
                 true,
                 crate::icons::CHECKLIST,
@@ -199,6 +199,13 @@ pub fn chip_content(kind: WidgetKind, input: &StripInput) -> ChipContent {
 /// How far along the chat's plan is: `(done, total)`.
 pub fn plan_progress(items: &[komet_proto::TodoItem]) -> (usize, usize) {
     (items.iter().filter(|item| item.done).count(), items.len())
+}
+
+/// The chip tracks work left: it disappears once every row is done (or there
+/// is no plan at all) — the transcript keeps the finished list.
+pub fn plan_in_progress(items: &[komet_proto::TodoItem]) -> bool {
+    let (done, total) = plan_progress(items);
+    total > 0 && done < total
 }
 
 /// How many plan rows the popup lists before it points at the rest.
@@ -374,10 +381,10 @@ impl WidgetStrip {
                 false,
                 now,
             ),
-            // The plan chip follows the plan itself: visible whenever the chat
-            // has one, no linger — there is nothing "just finished" about it.
+            // The plan chip follows the plan itself: visible only while work
+            // remains, no linger — a finished plan drops it the same tick.
             self.plan_gate
-                .step(!input.plan_items.is_empty(), false, now),
+                .step(plan_in_progress(&input.plan_items), false, now),
         ]
     }
 
@@ -771,13 +778,9 @@ mod tests {
         assert!(chip.visible);
         assert_eq!(chip.label.as_ref(), "Plan · 1/2");
 
-        // All done still counts as a plan — the chip is how the user sees
-        // the list now that the Overview card is gone.
+        // All done hides the chip — the transcript keeps the finished list.
         input.plan_items = vec![todo("a", true), todo("b", true)];
-        assert_eq!(
-            chip_content(WidgetKind::Plan, &input).label.as_ref(),
-            "Plan · 2/2"
-        );
+        assert!(!chip_content(WidgetKind::Plan, &input).visible);
     }
 
     #[test]
@@ -811,6 +814,13 @@ mod tests {
 
         input.plan_items = vec![todo("a", false)];
         assert!(strip.step(&input, now)[3], "a plan shows the chip at once");
+
+        // Finishing the last row drops the chip the same tick.
+        input.plan_items = vec![todo("a", true)];
+        assert!(
+            !strip.step(&input, now)[3],
+            "a finished plan hides the chip"
+        );
 
         // No linger window: clearing the plan drops the chip the same tick.
         input.plan_items.clear();
