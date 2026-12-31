@@ -742,6 +742,61 @@ async fn parent_chip_is_written_once_at_terminal() {
     );
 }
 
+/// A run ending (turn completed/errored, not parked) takes its children with
+/// it: a chip still `running` can never receive a child Done, so it must read
+/// failed — with no invented duration or tool count.
+#[tokio::test]
+async fn orphaned_subagent_fails_when_the_run_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let (harness, feed) = FedHarness::new();
+    let core = assemble(dir.path(), harness);
+    queue_run(&core, "cmd-1", "delegate and die mid-flight");
+
+    feed.send(session_started()).await.unwrap();
+    feed.send(spawn("spawn-a", "scan the tree")).await.unwrap();
+    feed.send(child(
+        "spawn-a",
+        AgentEvent::ToolCall {
+            id: "a-bash".into(),
+            call: ToolCall::Exec {
+                command: "ls".into(),
+            },
+        },
+    ))
+    .await
+    .unwrap();
+    wait_for(
+        || {
+            matches!(
+                chip_of(&core, "spawn-a"),
+                Some((Some(komet_doc::SubagentStatus::Running), _, _))
+            )
+        },
+        "the spawn chip to reach Running",
+    )
+    .await;
+
+    feed.send(done()).await.unwrap();
+    drop(feed);
+    wait_for(
+        || {
+            matches!(
+                chip_of(&core, "spawn-a"),
+                Some((Some(komet_doc::SubagentStatus::Failed), _, _))
+            )
+        },
+        "the orphaned chip to fail at run end",
+    )
+    .await;
+    let (status, duration, count) = chip_of(&core, "spawn-a").expect("chip");
+    assert_eq!(status, Some(komet_doc::SubagentStatus::Failed));
+    assert_eq!(
+        (duration, count),
+        (None, None),
+        "the sweep invents no terminal numbers"
+    );
+}
+
 fn chip_of(
     core: &EngineCore,
     id: &str,

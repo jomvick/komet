@@ -5019,6 +5019,12 @@ async fn drive_run(
         .filter(|h| h.run_id == run_id)
         .map(|h| std::mem::take(&mut *lock(&h.routed_steers)).into())
         .unwrap_or_default();
+    // The run truly ended (a parked session `continue`d above): any spawn chip
+    // still `running` can never settle now. Mark it failed without inventing
+    // terminal numbers — same rule as the boot recovery sweep.
+    if let Err(err) = doc.fail_running_subagents(&device_id) {
+        tracing::warn!(chat = %chat_id, error = %err, "subagent end-of-run sweep failed");
+    }
     inner.remove_run(&chat_id, &run_id);
     inner.set_status(&chat_id, final_status, false);
     if !interrupted && !orphans.is_empty() {
