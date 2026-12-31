@@ -139,11 +139,14 @@ case "$turnline" in
   # the parent turn), tagged Done on thread/closed.
   emit "{\"id\":$tid,\"result\":{\"turn\":{\"id\":\"t-1\"}}}"
   emit '{"method":"turn/started","params":{"threadId":"th-1","turn":{"id":"t-1"}}}'
-  # Parent spawn item registers the child (call id = the parent chip).
+  # Parent spawn item registers the child (the child thread IS the parent chip).
   emit '{"method":"item/started","params":{"threadId":"th-1","item":{"id":"call_alpha","type":"subAgentActivity","kind":"started","agentThreadId":"child-1","agentPath":"/root/alpha"}}}'
   # The wire also emits subAgentActivity about the ROOT during collab runs:
   # no chip, no registration.
   emit '{"method":"item/started","params":{"threadId":"th-1","item":{"id":"call_root","type":"subAgentActivity","kind":"interacted","agentThreadId":"th-1","agentPath":"/root"}}}'
+  # A later marker for the same child carries a FRESH item id (live 0.146.x):
+  # it must update the same chip, never mint a second one stuck running.
+  emit '{"method":"item/started","params":{"threadId":"th-1","item":{"id":"call_alpha_2","type":"subAgentActivity","kind":"interacted","agentThreadId":"child-1","agentPath":"/root/alpha"}}}'
   # Child traffic: status is consumed; item lifecycles arrive tagged.
   emit '{"method":"thread/status/changed","params":{"threadId":"child-1","status":{"type":"running"}}}'
   emit '{"method":"item/agentMessage/delta","params":{"threadId":"child-1","itemId":"cm1","delta":"child says hi"}}'
@@ -160,7 +163,7 @@ case "$turnline" in
   emit '{"method":"thread/somethingBrandNew","params":{"threadId":"child-1"}}'
   # Child closes → tagged terminal; the spawn chip resolves on the parent.
   emit '{"method":"thread/closed","params":{"threadId":"child-1"}}'
-  emit '{"method":"item/completed","params":{"threadId":"th-1","item":{"id":"call_alpha","type":"subAgentActivity","kind":"completed","agentThreadId":"child-1","agentPath":"/root/alpha"}}}'
+  emit '{"method":"item/completed","params":{"threadId":"th-1","item":{"id":"subagent-completed-1","type":"subAgentActivity","kind":"completed","agentThreadId":"child-1","agentPath":"/root/alpha"}}}'
   emit '{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"t-1"}}}'
   ;;
 
