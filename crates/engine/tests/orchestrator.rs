@@ -28,7 +28,6 @@ fn role(harness: HarnessId, model: &str) -> OrchestratorRoleConfig {
 
 fn config(planner: OrchestratorRoleConfig, executor: OrchestratorRoleConfig) -> OrchestratorConfig {
     OrchestratorConfig {
-        enabled: true,
         mode: if planner.harness == executor.harness {
             OrchestratorMode::SameProvider
         } else {
@@ -48,30 +47,6 @@ fn request(chat_id: &str, config: OrchestratorConfig) -> StartOrchestratorReques
         config,
         active_permission: komet_proto::SandboxLevel::WorkspaceWrite,
     }
-}
-
-#[tokio::test]
-async fn disabled_orchestrator_is_refused() {
-    let dirs = tempfile::tempdir().expect("tempdir");
-    let core = assemble(&dirs.path().join("engine"));
-    let rpc = komet_rpc::memory_client(core.rpc_service());
-    let cfg = config(
-        role(HarnessId::Mock, "mock-1"),
-        role(HarnessId::Mock, "mock-1"),
-    );
-    let mut disabled = cfg.clone();
-    disabled.enabled = false;
-    let error = rpc
-        .call(
-            methods::START_ORCHESTRATOR,
-            serde_json::to_value(request("chat-1", disabled)).unwrap(),
-        )
-        .await
-        .expect_err("disabled config must be refused");
-    assert!(
-        error.to_string().contains("orchestrator is disabled"),
-        "{error}"
-    );
 }
 
 #[tokio::test]
@@ -143,4 +118,70 @@ async fn missing_parent_chat_is_refused() {
         error.to_string().contains("parent chat") || error.to_string().contains("provider"),
         "{error}"
     );
+}
+
+fn plan_task(id: &str, deps: &[&str]) -> komet_proto::OrchestratorTask {
+    komet_proto::OrchestratorTask {
+        id: id.into(),
+        objective: format!("do {id}"),
+        dependencies: deps.iter().map(|d| (*d).to_string()).collect(),
+        context: Vec::new(),
+        requested_permission: komet_proto::SandboxLevel::WorkspaceWrite,
+        acceptance_criteria: vec!["done".into()],
+    }
+}
+
+#[test]
+fn execution_waves_groups_single_parallel_and_phased_plans() {
+    use komet_engine::orchestrator::execution_waves;
+    use komet_proto::OrchestratorPlan;
+
+    // Simple task -> 1 wave, 1 executor.
+    let single = OrchestratorPlan {
+        tasks: vec![plan_task("only", &[])],
+    };
+    let waves = execution_waves(&single).expect("single wave");
+    assert_eq!(waves.len(), 1);
+    assert_eq!(waves[0].len(), 1);
+    assert_eq!(waves[0][0].id, "only");
+
+    // Independent tasks -> 1 parallel wave.
+    let parallel = OrchestratorPlan {
+        tasks: vec![
+            plan_task("a", &[]),
+            plan_task("b", &[]),
+            plan_task("c", &[]),
+        ],
+    };
+    let waves = execution_waves(&parallel).expect("parallel wave");
+    assert_eq!(waves.len(), 1);
+    assert_eq!(
+        waves[0].iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+        vec!["a", "b", "c"]
+    );
+
+    // Out-of-order diamond -> Wave 0 [a, b], Wave 1 [c].
+    let phased = OrchestratorPlan {
+        tasks: vec![
+            plan_task("c", &["a", "b"]),
+            plan_task("a", &[]),
+            plan_task("b", &[]),
+        ],
+    };
+    let waves = execution_waves(&phased).expect("phased waves");
+    assert_eq!(waves.len(), 2);
+    assert_eq!(
+        waves[0].iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+        vec!["a", "b"]
+    );
+    assert_eq!(
+        waves[1].iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+        vec!["c"]
+    );
+
+    // Cycle is rejected.
+    let cycle = OrchestratorPlan {
+        tasks: vec![plan_task("x", &["y"]), plan_task("y", &["x"])],
+    };
+    assert!(execution_waves(&cycle).is_err());
 }

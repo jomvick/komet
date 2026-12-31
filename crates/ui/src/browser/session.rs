@@ -162,6 +162,9 @@ pub enum BrowserCommand {
         dark: bool,
     },
     ToggleOverlay,
+    /// Sonde formulaire de connexion (autofill Vault) : réponse
+    /// `BrowserEvent::LoginProbe`.
+    ProbeLogin,
     Evaluate(String),
     /// Réglage du dossier de téléchargements (Settings → Browser) : le
     /// ré-applique sur la session ouverte.
@@ -204,6 +207,9 @@ pub enum BrowserEvent {
         count: usize,
         index: i64,
     },
+    /// Résultat d'un `ProbeLogin` : `Some` = formulaire de connexion
+    /// détecté, `None` = pas de champ password visible (ou page sans DOM).
+    LoginProbe(Option<cdp::LoginProbe>),
     Screenshot(Vec<u8>),
     AnnotationScreenshot {
         token: u64,
@@ -584,6 +590,7 @@ fn run_session(
     let mut probe_ids = std::collections::HashSet::new();
     let mut describe_id: Option<u64> = None;
     let mut find_id: Option<u64> = None;
+    let mut login_probe_id: Option<u64> = None;
     let mut url_tracker = UrlTracker::default();
     // Progression de téléchargement : au plus un événement par guid toutes
     // les 250 ms (les états terminaux passent toujours).
@@ -988,6 +995,16 @@ fn run_session(
                             next_id += 1;
                         }
                     }
+                }
+                BrowserCommand::ProbeLogin => {
+                    login_probe_id = Some(next_id);
+                    socket
+                        .send(Message::Text(cdp::evaluate(
+                            next_id,
+                            &cdp::login_probe_script(),
+                        )))
+                        .map_err(|e| e.to_string())?;
+                    next_id += 1;
                 }
                 BrowserCommand::Evaluate(expr) => {
                     eval_request_ids.insert(next_id);
@@ -1600,6 +1617,15 @@ fn run_session(
                                     },
                                 );
                             }
+                        } else if login_probe_id == Some(resp_id) {
+                            login_probe_id = None;
+                            // `null` (pas de formulaire) ou un objet
+                            // `{origin,url,user,pass}` ; toute autre forme
+                            // est ignorée — la sonde reste à son état.
+                            let probe = val.pointer("/result/result/value").and_then(|v| {
+                                serde_json::from_value::<cdp::LoginProbe>(v.clone()).ok()
+                            });
+                            push_event(events, wake, BrowserEvent::LoginProbe(probe));
                         } else if eval_request_ids.remove(&resp_id) {
                             let text = if let Some(err) = val.get("error") {
                                 format!("Error: {err}")

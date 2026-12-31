@@ -1452,7 +1452,10 @@ async fn interrupt_unblocks_a_run_awaiting_input() {
             controls: RunControls,
         ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
             let (tx, rx) = tokio::sync::mpsc::channel::<Result<AgentEvent, HarnessError>>(16);
-            if request.prompt == "second run" {
+            // The engine prepends `<komet-environment>` (and possibly a
+            // `<komet-memory>` block) to fresh-run prompts — match the user's
+            // text at the tail, not the whole payload.
+            if request.prompt.ends_with("second run") {
                 // The post-interrupt turn: completes immediately.
                 tokio::spawn(async move {
                     let _ = tx

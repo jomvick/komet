@@ -6,15 +6,15 @@ use crate::settings::RIGHT_PANE_MAX;
 
 /// The conversation column never gets squeezed below this when the window
 /// shrinks: the pane gives way instead of the main chat disappearing.
-const MAIN_COLUMN_MIN: f32 = 360.0;
+const MAIN_COLUMN_MIN: f32 = 280.0;
 
 impl Shell {
-    /// Visible pane width for a docked (non-takeover) pane: the 70% cap from
+    /// Visible pane width for a docked (non-takeover) pane: the 85% cap from
     /// the drag path, and never enough to squeeze the main chat away.
     pub(super) fn fitted_pane_width(viewport: f32, sidebar: f32, stored: f32) -> f32 {
         // `workspace` reserves 8px left + 8px right margin + 2px border (18px).
         let max = RIGHT_PANE_MAX
-            .min(viewport * 0.7)
+            .min(viewport * 0.85)
             .min((viewport - sidebar - MAIN_COLUMN_MIN - 18.0).max(RIGHT_PANE_MIN));
         stored.clamp(RIGHT_PANE_MIN, max.max(RIGHT_PANE_MIN))
     }
@@ -227,8 +227,20 @@ impl Shell {
             // blanche. Seule une page d'accueil CHOISIE dans les réglages est
             // chargée automatiquement.
             let initial_url = prefs.home_url.clone().unwrap_or_default();
+            let vault_client = self
+                .state
+                .read(cx)
+                .engine()
+                .map(|engine| engine.client_arc());
             let browser = cx.new(|cx| {
-                crate::browser::BrowserSurface::new(initial_url, profile_key, data_dir, prefs, cx)
+                crate::browser::BrowserSurface::new(
+                    initial_url,
+                    profile_key,
+                    data_dir,
+                    prefs,
+                    vault_client,
+                    cx,
+                )
             });
             let browser_key = key.clone();
             // Événements surface → shell : new tab, settings, indexation

@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::Serialize;
 
+use crate::compact::CompactionCandidate;
 use crate::facts::{FactKind, FactScope, FactSource, MemoryFact, NewMemoryFact};
 use crate::graph::{GraphNeighbor, MemorySymbol};
 use crate::policy;
@@ -428,7 +429,9 @@ impl MemoryService {
             conn.pragma_update(None, "journal_mode", "WAL")?;
             conn.pragma_update(None, "synchronous", "NORMAL")?;
             conn.pragma_update(None, "foreign_keys", "ON")?;
-            conn.pragma_update(None, "cache_size", -2000)?; // ~2 MB
+            conn.pragma_update(None, "cache_size", -8000)?; // ~8 MB hot page cache
+            conn.pragma_update(None, "mmap_size", 67_108_864)?; // 64 MB mmap reads
+            conn.pragma_update(None, "temp_store", "MEMORY")?;
             conn.pragma_update(None, "journal_size_limit", 64 * 1024 * 1024)?;
             conn.busy_timeout(Duration::from_secs(5))?;
             Ok(conn)
@@ -470,6 +473,11 @@ impl MemoryService {
     /// caller records the gap and catch-up heals it from the journal.
     pub fn try_enqueue(&self, item: MemoryItem) -> bool {
         self.tx.try_send(item).is_ok()
+    }
+
+    /// Queue an automatic coordination claim without blocking event indexing.
+    pub fn try_upsert_claim(&self, claim: &crate::coord::PersistedClaim) -> bool {
+        self.try_enqueue(MemoryItem::UpsertClaim(claim.clone()))
     }
 
     /// Blocking enqueue for catch-up (bounded by the same queue; the writer
@@ -697,6 +705,35 @@ impl MemoryService {
              LIMIT ?3",
         )?;
         let rows = stmt.query_map(params![project_id, since_ms, limit], row_to_event)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// [`Self::recent`] scoped to ONE chat and to tool activity BEFORE the row
+    /// limit: compaction snapshots must not lose this chat's edits to other
+    /// chats' event volume, nor spend the window on session/usage rows that
+    /// can never contribute a modified path or a tool error.
+    pub fn recent_tool_activity_for_chat(
+        &self,
+        project_id: &str,
+        chat_id: &str,
+        limit: usize,
+        since_ms: Option<i64>,
+    ) -> Result<Vec<MemoryEvent>, MemoryError> {
+        let conn = lock(&self.conn);
+        let limit = limit.clamp(1, 1000) as i64;
+        let mut stmt = conn.prepare(
+            "SELECT id, project_id, chat_id, source_seq, agent, model, kind,
+                    occurred_at_ms, tool_name, relative_path, outcome,
+                    input_tokens, cached_input_tokens, output_tokens,
+                    reasoning_tokens, duration_ms
+             FROM memory_events
+             WHERE project_id = ?1 AND chat_id = ?4
+               AND kind IN ('tool_call', 'tool_result')
+               AND (?2 IS NULL OR occurred_at_ms >= ?2)
+             ORDER BY occurred_at_ms DESC, id DESC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![project_id, since_ms, limit, chat_id], row_to_event)?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
@@ -1689,8 +1726,14 @@ impl MemoryService {
     /// Delete every retained record for a whole project. `horizons` maps
     /// each known chat to its journal tail (`u64::MAX` = journal gone, chat
     /// dead) so per-(chat, project) tombstones prevent catch-up AND queued
-    /// records from resurrecting rows; project settings (enable flag,
-    /// exclusions) are kept — forgetting activity is not a settings reset.
+    /// records from resurrecting rows.
+    ///
+    /// This is a full removal, not a settings reset: the `memory_projects`
+    /// row goes too, so the project disappears from Settings → Memory. A
+    /// kept row would leave the project listed forever with zero events —
+    /// `list_projects` seeds from it — which is why "Forget this project"
+    /// looked like it did nothing. Enabling memory for the project again
+    /// later simply re-creates the row at its defaults.
     pub fn forget_project(
         &self,
         project_id: &str,
@@ -1724,6 +1767,28 @@ impl MemoryService {
         )?;
         tx.execute(
             "DELETE FROM memory_metrics WHERE project_id = ?1",
+            params![project_id],
+        )?;
+        // Compaction rollups, live coordination claims and inter-agent
+        // messages all derive from the same activity: leaving them behind
+        // would keep a forgotten project's history in the store. (No
+        // `memory_files` delete needed — those rows reference
+        // `memory_graph_nodes` and foreign keys are ON, so they went with
+        // the nodes above.)
+        tx.execute(
+            "DELETE FROM memory_rollups WHERE project_id = ?1",
+            params![project_id],
+        )?;
+        tx.execute(
+            "DELETE FROM memory_claims WHERE project_id = ?1",
+            params![project_id],
+        )?;
+        tx.execute(
+            "DELETE FROM memory_messages WHERE project_id = ?1",
+            params![project_id],
+        )?;
+        tx.execute(
+            "DELETE FROM memory_projects WHERE project_id = ?1",
             params![project_id],
         )?;
         // Tombstones: jump every known chat's cursor past its journal tail
@@ -2052,6 +2117,698 @@ impl MemoryService {
             chats,
             bytes,
         })
+    }
+
+    // ── compaction (issue #123) ───────────────────────────────────────────
+
+    /// Compact redundant tool activity into `memory_rollups`, remove old
+    /// stale/superseded facts while preserving all essential project knowledge,
+    /// and sweep expired coordination claims/messages.
+    pub fn compact_project(
+        &self,
+        project_id: &str,
+        policy: &crate::compact::CompactionPolicy,
+        now_ms: i64,
+    ) -> Result<crate::compact::CompactionReport, MemoryError> {
+        let started = Instant::now();
+        let rollup_cutoff = now_ms.saturating_sub(policy.rollup_after_ms.max(0));
+        let stale_cutoff = now_ms.saturating_sub(policy.stale_fact_ttl_ms.max(0));
+        let superseded_cutoff = now_ms.saturating_sub(policy.superseded_fact_ttl_ms.max(0));
+        let retention_cutoff = now_ms.saturating_sub(policy.retention_ms.max(0));
+        let keep_latest = policy.keep_latest_per_group as i64;
+
+        let mut report = crate::compact::CompactionReport {
+            project_id: project_id.to_string(),
+            ..Default::default()
+        };
+
+        let conn = lock(&self.write);
+        let tx = conn.unchecked_transaction()?;
+
+        report.events_before = tx.query_row(
+            "SELECT COUNT(*) FROM memory_events WHERE project_id = ?1",
+            params![project_id],
+            |r| r.get::<_, i64>(0),
+        )? as usize;
+
+        // Find repetitive tool_call/tool_result events older than `rollup_cutoff`
+        // (preserving errors and session boundaries, plus the newest `keep_latest`
+        // per group).
+        let candidate_ids: Vec<CompactionCandidate> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, chat_id, agent, kind, tool_name, relative_path,
+                        occurred_at_ms, COALESCE(input_tokens, 0),
+                        COALESCE(output_tokens, 0), COALESCE(duration_ms, 0),
+                        CASE WHEN outcome = 'error' THEN 1 ELSE 0 END,
+                        outcome
+                 FROM (
+                     SELECT id, chat_id, agent, kind, tool_name, relative_path,
+                            occurred_at_ms, input_tokens, output_tokens, duration_ms, outcome,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY chat_id, agent, kind,
+                                             COALESCE(tool_name, ''),
+                                             COALESCE(relative_path, ''),
+                                             occurred_at_ms / 86400000
+                                ORDER BY occurred_at_ms DESC, id DESC
+                            ) AS rn
+                     FROM memory_events
+                     WHERE project_id = ?1
+                       AND occurred_at_ms < ?2
+                       AND kind IN ('tool_call', 'tool_result')
+                       AND COALESCE(outcome, '') != 'error'
+                 )
+                 WHERE rn > ?3 OR occurred_at_ms < ?4
+                 ORDER BY id
+                 LIMIT 10000",
+            )?;
+            stmt.query_map(
+                params![project_id, rollup_cutoff, keep_latest, retention_cutoff],
+                |r| {
+                    Ok(CompactionCandidate {
+                        id: r.get(0)?,
+                        chat_id: r.get(1)?,
+                        agent: r.get(2)?,
+                        kind: r.get(3)?,
+                        tool_name: r.get(4)?,
+                        relative_path: r.get(5)?,
+                        occurred_at_ms: r.get(6)?,
+                        input_tokens: r.get(7)?,
+                        output_tokens: r.get(8)?,
+                        duration_ms: r.get(9)?,
+                        is_error: r.get(10)?,
+                        outcome: r.get(11)?,
+                    })
+                },
+            )?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+
+        if !candidate_ids.is_empty() {
+            let mut upsert = tx.prepare(
+                "INSERT INTO memory_rollups(
+                    project_id, chat_id, agent, kind, tool_name, relative_path,
+                    bucket_day, count, error_count, first_ms, last_ms, last_outcome,
+                    total_input_tokens, total_output_tokens, total_duration_ms
+                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?9, ?9, ?10, ?11, ?12, ?13)
+                 ON CONFLICT(project_id, chat_id, agent, kind, tool_name, relative_path, bucket_day)
+                 DO UPDATE SET
+                    count = count + 1,
+                    error_count = error_count + excluded.error_count,
+                    first_ms = MIN(first_ms, excluded.first_ms),
+                    last_ms = MAX(last_ms, excluded.last_ms),
+                    last_outcome = CASE WHEN excluded.last_ms >= last_ms THEN excluded.last_outcome ELSE last_outcome END,
+                    total_input_tokens = total_input_tokens + excluded.total_input_tokens,
+                    total_output_tokens = total_output_tokens + excluded.total_output_tokens,
+                    total_duration_ms = total_duration_ms + excluded.total_duration_ms",
+            )?;
+            for candidate in &candidate_ids {
+                let bucket_day = candidate.occurred_at_ms.div_euclid(DAY_MS);
+                let tn = candidate.tool_name.as_deref().unwrap_or("");
+                let rp = candidate.relative_path.as_deref().unwrap_or("");
+                upsert.execute(params![
+                    project_id,
+                    candidate.chat_id,
+                    candidate.agent,
+                    candidate.kind,
+                    tn,
+                    rp,
+                    bucket_day,
+                    candidate.is_error,
+                    candidate.occurred_at_ms,
+                    candidate.outcome,
+                    candidate.input_tokens,
+                    candidate.output_tokens,
+                    candidate.duration_ms,
+                ])?;
+            }
+            drop(upsert);
+            report.rollups_upserted = candidate_ids.len();
+
+            if self.fts {
+                let ids: Vec<i64> = candidate_ids.iter().map(|row| row.id).collect();
+                delete_fts_rows(&tx, &ids)?;
+            }
+            let mut del = tx.prepare("DELETE FROM memory_events WHERE id = ?1")?;
+            for row in &candidate_ids {
+                del.execute(params![row.id])?;
+            }
+            drop(del);
+            report.events_compacted = candidate_ids.len();
+        }
+
+        // Prune only stale/superseded facts past their TTL.
+        // Invariant: NEVER remove user_confirmed facts or active (non-stale,
+        // non-replaced) decisions, conventions, bugs, state, todos, or failed_attempts.
+        let removable_facts: Vec<i64> = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM memory_facts
+                 WHERE project_id = ?1
+                   AND user_confirmed = 0
+                   AND (
+                       (replaced_by IS NOT NULL AND valid_from_ms < ?2)
+                       OR (stale_at_ms IS NOT NULL AND stale_at_ms < ?3)
+                   )",
+            )?;
+            stmt.query_map(params![project_id, superseded_cutoff, stale_cutoff], |r| {
+                r.get::<_, i64>(0)
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        if !removable_facts.is_empty() {
+            // `memory_facts_ad` trigger keeps `memory_facts_fts` in sync.
+            let mut del = tx.prepare("DELETE FROM memory_facts WHERE id = ?1")?;
+            for id in &removable_facts {
+                del.execute(params![id])?;
+            }
+            report.facts_removed = removable_facts.len();
+        }
+        report.facts_kept = tx.query_row(
+            "SELECT COUNT(*) FROM memory_facts WHERE project_id = ?1",
+            params![project_id],
+            |r| r.get::<_, i64>(0),
+        )? as usize;
+
+        report.expired_claims_removed = tx.execute(
+            "DELETE FROM memory_claims WHERE project_id = ?1 AND expires_at_ms <= ?2",
+            params![project_id, now_ms],
+        )?;
+        report.expired_messages_removed = tx.execute(
+            "DELETE FROM memory_messages WHERE project_id = ?1 AND expires_at_ms <= ?2",
+            params![project_id, now_ms],
+        )?;
+
+        report.events_after = tx.query_row(
+            "SELECT COUNT(*) FROM memory_events WHERE project_id = ?1",
+            params![project_id],
+            |r| r.get::<_, i64>(0),
+        )? as usize;
+
+        tx.commit()?;
+        if report.events_compacted > 0 || report.facts_removed > 0 {
+            let _ = conn.execute_batch("PRAGMA incremental_vacuum; PRAGMA optimize;");
+        }
+        report.duration_ms = started.elapsed().as_millis() as u64;
+        Ok(report)
+    }
+
+    /// Read compacted event rollups for inspection.
+    pub fn rollups(
+        &self,
+        project_id: &str,
+        limit: usize,
+    ) -> Result<Vec<crate::compact::MemoryRollup>, MemoryError> {
+        let conn = lock(&self.conn);
+        let limit = limit.clamp(1, 500) as i64;
+        let mut stmt = conn.prepare(
+            "SELECT project_id, chat_id, agent, kind, tool_name, relative_path,
+                    bucket_day, count, error_count, first_ms, last_ms, last_outcome,
+                    total_input_tokens, total_output_tokens, total_duration_ms
+             FROM memory_rollups
+             WHERE project_id = ?1
+             ORDER BY last_ms DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![project_id, limit], |r| {
+            let tool: String = r.get(4)?;
+            let path: String = r.get(5)?;
+            Ok(crate::compact::MemoryRollup {
+                project_id: r.get(0)?,
+                chat_id: r.get(1)?,
+                agent: r.get(2)?,
+                kind: r.get(3)?,
+                tool_name: (!tool.is_empty()).then_some(tool),
+                relative_path: (!path.is_empty()).then_some(path),
+                bucket_day: r.get(6)?,
+                count: r.get::<_, i64>(7)?.max(0) as u64,
+                error_count: r.get::<_, i64>(8)?.max(0) as u64,
+                first_ms: r.get(9)?,
+                last_ms: r.get(10)?,
+                last_outcome: r.get(11)?,
+                total_input_tokens: r.get(12)?,
+                total_output_tokens: r.get(13)?,
+                total_duration_ms: r.get(14)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    // ── unified retrieval & project index (issue #124) ────────────────────
+
+    /// Ranked, deduplicated, token-budgeted retrieval across facts, events,
+    /// graph symbols, and active coordination claims.
+    pub fn retrieve(
+        &self,
+        project_id: &str,
+        chat_id: Option<&str>,
+        query: &str,
+        options: &crate::retrieval::RetrievalOptions,
+    ) -> Result<crate::retrieval::RetrievalResult, MemoryError> {
+        let now = now_ms();
+        let max_tokens = crate::retrieval::clamp_budget(Some(options.max_tokens));
+        let limit = options.limit.clamp(1, 50);
+        let fetch_limit = (limit * 2).clamp(12, 60);
+        let mut candidates: Vec<crate::retrieval::MemoryHit> = Vec::new();
+
+        if options.include_facts {
+            let facts = self.search_facts(project_id, chat_id, query, fetch_limit)?;
+            for (rank, fact) in facts.into_iter().enumerate() {
+                let is_decision = fact.kind == FactKind::Decision;
+                let base = 1.0 / (1.0 + rank as f64 * 0.15);
+                let recency = crate::retrieval::recency_boost(fact.valid_from_ms, now);
+                let confirm_boost = if fact.user_confirmed { 0.35 } else { 0.0 };
+                let stale_penalty = if fact.stale_at_ms.is_some() {
+                    0.35
+                } else {
+                    0.0
+                };
+                let path_boost = if crate::retrieval::path_matches_active(
+                    fact.source_path.as_deref(),
+                    &options.active_paths,
+                ) {
+                    0.25
+                } else {
+                    0.0
+                };
+                let score =
+                    (base + 0.35 * recency + 0.30 * fact.confidence + confirm_boost + path_boost
+                        - stale_penalty)
+                        .max(0.05);
+                let title = format!(
+                    "{}: {}",
+                    fact.kind.as_str(),
+                    crate::retrieval::truncate_excerpt(&fact.content, 64)
+                );
+                candidates.push(crate::retrieval::MemoryHit {
+                    kind: if is_decision {
+                        crate::retrieval::HitKind::Decision
+                    } else {
+                        crate::retrieval::HitKind::Fact
+                    },
+                    score,
+                    dedup_key: format!("fact:{}", fact.id),
+                    title,
+                    excerpt: crate::retrieval::truncate_excerpt(&fact.content, 220),
+                    source: fact.source.as_str().to_string(),
+                    agent: fact.source_agent,
+                    path: fact.source_path,
+                    chat_id: fact.chat_id,
+                    fact_id: Some(fact.id),
+                    confidence: Some(fact.confidence),
+                    stale: fact.stale_at_ms.is_some(),
+                    timestamp_ms: fact.valid_from_ms,
+                });
+            }
+        }
+
+        if options.include_events {
+            let events = self.search(project_id, query, fetch_limit)?;
+            for (rank, event) in events.into_iter().enumerate() {
+                let base = 0.65 / (1.0 + rank as f64 * 0.15);
+                let recency = crate::retrieval::recency_boost(event.occurred_at_ms, now);
+                let path_boost = if crate::retrieval::path_matches_active(
+                    event.relative_path.as_deref(),
+                    &options.active_paths,
+                ) {
+                    0.25
+                } else {
+                    0.0
+                };
+                let dedup_key = format!(
+                    "event:{}:{}:{}",
+                    event.agent,
+                    event.tool_name.as_deref().unwrap_or(&event.kind),
+                    event.relative_path.as_deref().unwrap_or(&event.chat_id)
+                );
+                let tool = event.tool_name.as_deref().unwrap_or(&event.kind);
+                let path_label = event.relative_path.as_deref().unwrap_or("-");
+                let outcome = event.outcome.as_deref().unwrap_or("recorded");
+                candidates.push(crate::retrieval::MemoryHit {
+                    kind: crate::retrieval::HitKind::Event,
+                    score: base + 0.25 * recency + path_boost,
+                    dedup_key,
+                    title: format!("{tool} on {path_label}"),
+                    excerpt: format!("{} · {} · {outcome}", event.agent, event.kind),
+                    source: "activity".into(),
+                    agent: Some(event.agent),
+                    path: event.relative_path,
+                    chat_id: Some(event.chat_id),
+                    fact_id: None,
+                    confidence: None,
+                    stale: false,
+                    timestamp_ms: event.occurred_at_ms,
+                });
+            }
+        }
+
+        if options.include_symbols {
+            let neighbors = self.graph_neighbors(project_id, query, 8)?;
+            for n in neighbors {
+                candidates.push(crate::retrieval::MemoryHit {
+                    kind: crate::retrieval::HitKind::Symbol,
+                    score: 0.72,
+                    dedup_key: format!("graph:{}:{}", n.kind, n.key),
+                    title: format!("{} {}", n.kind, n.label),
+                    excerpt: format!("relation: {}", n.relation),
+                    source: "code_graph".into(),
+                    agent: None,
+                    path: (n.kind == "file").then_some(n.key),
+                    chat_id: None,
+                    fact_id: None,
+                    confidence: None,
+                    stale: false,
+                    timestamp_ms: now,
+                });
+            }
+        }
+
+        if options.include_claims {
+            let claims = self.list_claims(project_id, now)?;
+            let q_lower = query.to_lowercase();
+            for claim in claims {
+                let matches = claim.key.to_lowercase().contains(&q_lower)
+                    || claim.intent.to_lowercase().contains(&q_lower)
+                    || claim
+                        .paths
+                        .iter()
+                        .any(|p| p.to_lowercase().contains(&q_lower));
+                if !matches
+                    && !crate::retrieval::path_matches_active(
+                        claim.paths.first().map(String::as_str),
+                        &options.active_paths,
+                    )
+                {
+                    continue;
+                }
+                candidates.push(crate::retrieval::MemoryHit {
+                    kind: crate::retrieval::HitKind::Claim,
+                    score: 1.25,
+                    dedup_key: format!("claim:{}:{}", claim.run_id, claim.key),
+                    title: format!("active claim by {}: {}", claim.agent, claim.key),
+                    excerpt: format!(
+                        "{} [{}] {}",
+                        claim.mode.as_str(),
+                        claim.paths.join(", "),
+                        claim.intent
+                    ),
+                    source: "live_coordinator".into(),
+                    agent: Some(claim.agent),
+                    path: claim.paths.first().cloned(),
+                    chat_id: Some(claim.chat_id),
+                    fact_id: None,
+                    confidence: Some(1.0),
+                    stale: false,
+                    timestamp_ms: claim.updated_at_ms,
+                });
+            }
+        }
+
+        Ok(crate::retrieval::rank_dedup_and_pack(
+            query, candidates, max_tokens, limit,
+        ))
+    }
+
+    /// Return a concise, structured index of a project in one retrieval call.
+    pub fn project_index(
+        &self,
+        project_id: &str,
+        chat_id: Option<&str>,
+        max_tokens: Option<usize>,
+        active_paths: &[String],
+    ) -> Result<crate::retrieval::ProjectIndex, MemoryError> {
+        let now = now_ms();
+        let max_tokens = crate::retrieval::clamp_budget(max_tokens);
+        let since = now.saturating_sub(BRIEFING_WINDOW_MS);
+
+        let digest = self.briefing_digest(project_id, None, since, None)?;
+        let facts = self.facts(project_id, chat_id, false, 40)?;
+        let claims = self.list_claims(project_id, now)?;
+
+        let mut hot_files: Vec<String> = Vec::new();
+        for agent in &digest.agents {
+            for touch in &agent.modified_paths {
+                if !hot_files.contains(&touch.path) {
+                    hot_files.push(touch.path.clone());
+                }
+            }
+        }
+        hot_files.truncate(12);
+
+        let mut key_symbols: Vec<String> = Vec::new();
+        for path in hot_files.iter().take(4) {
+            if let Ok(neighbors) = self.graph_neighbors(project_id, path, 6) {
+                for n in neighbors {
+                    if n.kind == "symbol" && !key_symbols.contains(&n.label) {
+                        key_symbols.push(n.label);
+                    }
+                }
+            }
+        }
+        key_symbols.truncate(16);
+
+        let mut tokens_used = 32usize; // envelope
+        let mut truncated = false;
+        let mut omitted_count = 0usize;
+
+        let mut active_decisions = Vec::new();
+        let mut conventions = Vec::new();
+        for fact in facts {
+            if fact.stale_at_ms.is_some() || fact.replaced_by.is_some() {
+                continue;
+            }
+            if !matches!(fact.kind, FactKind::Decision | FactKind::Convention) {
+                continue;
+            }
+            let hit = crate::retrieval::MemoryHit {
+                kind: if fact.kind == FactKind::Decision {
+                    crate::retrieval::HitKind::Decision
+                } else {
+                    crate::retrieval::HitKind::Fact
+                },
+                score: fact.confidence
+                    + if fact.user_confirmed { 0.3 } else { 0.0 }
+                    + if crate::retrieval::path_matches_active(
+                        fact.source_path.as_deref(),
+                        active_paths,
+                    ) {
+                        0.2
+                    } else {
+                        0.0
+                    },
+                dedup_key: format!("fact:{}", fact.id),
+                title: fact.kind.as_str().to_string(),
+                excerpt: crate::retrieval::truncate_excerpt(&fact.content, 160),
+                source: fact.source.as_str().to_string(),
+                agent: fact.source_agent,
+                path: fact.source_path,
+                chat_id: fact.chat_id,
+                fact_id: Some(fact.id),
+                confidence: Some(fact.confidence),
+                stale: false,
+                timestamp_ms: fact.valid_from_ms,
+            };
+            let cost = hit.estimated_tokens();
+            if tokens_used + cost > max_tokens {
+                truncated = true;
+                omitted_count += 1;
+                continue;
+            }
+            tokens_used += cost;
+            if fact.kind == FactKind::Decision {
+                active_decisions.push(hit);
+            } else {
+                conventions.push(hit);
+            }
+        }
+
+        let recent_sessions: Vec<crate::retrieval::SessionIndexEntry> = digest
+            .agents
+            .into_iter()
+            .take(8)
+            .map(|a| crate::retrieval::SessionIndexEntry {
+                chat_id: String::new(),
+                agent: a.agent,
+                last_activity_ms: a.last_activity_ms,
+                last_status: a.last_status,
+                modified_count: a.modified_paths.len(),
+            })
+            .collect();
+
+        let active_claims: Vec<crate::retrieval::ClaimIndexEntry> = claims
+            .into_iter()
+            .take(12)
+            .map(|c| crate::retrieval::ClaimIndexEntry {
+                agent: c.agent,
+                run_id: c.run_id,
+                key: c.key,
+                paths: c.paths,
+                mode: c.mode.as_str().to_string(),
+                intent: crate::retrieval::truncate_excerpt(&c.intent, 120),
+            })
+            .collect();
+
+        Ok(crate::retrieval::ProjectIndex {
+            project_id: project_id.to_string(),
+            tokens_used: tokens_used.min(max_tokens),
+            max_tokens,
+            truncated,
+            omitted_count,
+            hot_files,
+            key_symbols,
+            active_decisions,
+            conventions,
+            recent_sessions,
+            active_claims,
+        })
+    }
+
+    // ── durable multi-agent coordination (claims + messages) ──────────────
+
+    /// Persist (insert or refresh) one active run claim.
+    pub fn upsert_claim(&self, claim: &crate::coord::PersistedClaim) -> Result<(), MemoryError> {
+        let conn = lock(&self.write);
+        conn.execute(
+            "DELETE FROM memory_claims WHERE expires_at_ms <= ?1",
+            params![claim.updated_at_ms],
+        )?;
+        conn.execute(
+            "INSERT INTO memory_claims(
+                project_id, run_id, chat_id, agent, claim_key, paths_json,
+                intent, mode, created_at_ms, updated_at_ms, expires_at_ms
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(project_id, run_id, claim_key) DO UPDATE SET
+                chat_id = excluded.chat_id,
+                agent = excluded.agent,
+                paths_json = excluded.paths_json,
+                intent = excluded.intent,
+                mode = excluded.mode,
+                updated_at_ms = excluded.updated_at_ms,
+                expires_at_ms = excluded.expires_at_ms",
+            params![
+                claim.project_id,
+                claim.run_id,
+                claim.chat_id,
+                claim.agent,
+                claim.key,
+                serde_json::to_string(&claim.paths)?,
+                claim.intent,
+                claim.mode.as_str(),
+                claim.created_at_ms,
+                claim.updated_at_ms,
+                claim.expires_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// List all non-expired claims for a project.
+    pub fn list_claims(
+        &self,
+        project_id: &str,
+        now_ms: i64,
+    ) -> Result<Vec<crate::coord::PersistedClaim>, MemoryError> {
+        let conn = lock(&self.conn);
+        let mut stmt = conn.prepare(
+            "SELECT project_id, run_id, chat_id, agent, claim_key, paths_json,
+                    intent, mode, created_at_ms, updated_at_ms, expires_at_ms
+             FROM memory_claims
+             WHERE project_id = ?1 AND expires_at_ms > ?2
+             ORDER BY updated_at_ms DESC",
+        )?;
+        let rows = stmt.query_map(params![project_id, now_ms], |r| {
+            let paths_json: String = r.get(5)?;
+            let mode_str: String = r.get(7)?;
+            Ok(crate::coord::PersistedClaim {
+                project_id: r.get(0)?,
+                run_id: r.get(1)?,
+                chat_id: r.get(2)?,
+                agent: r.get(3)?,
+                key: r.get(4)?,
+                paths: serde_json::from_str(&paths_json).unwrap_or_default(),
+                intent: r.get(6)?,
+                mode: crate::coord::ClaimMode::parse(&mode_str),
+                created_at_ms: r.get(8)?,
+                updated_at_ms: r.get(9)?,
+                expires_at_ms: r.get(10)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Release all persisted claims owned by a finished run.
+    pub fn release_run_claims(&self, run_id: &str) -> Result<usize, MemoryError> {
+        let conn = lock(&self.write);
+        Ok(conn.execute(
+            "DELETE FROM memory_claims WHERE run_id = ?1",
+            params![run_id],
+        )?)
+    }
+
+    /// Post a direct or broadcast coordination message between parallel agents.
+    pub fn post_agent_message(
+        &self,
+        msg: &crate::coord::NewAgentMessage,
+    ) -> Result<i64, MemoryError> {
+        let conn = lock(&self.write);
+        conn.execute(
+            "DELETE FROM memory_messages WHERE expires_at_ms <= ?1",
+            params![msg.created_at_ms],
+        )?;
+        conn.execute(
+            "INSERT INTO memory_messages(
+                project_id, from_run_id, from_agent, to_agent, to_run_id,
+                kind, paths_json, body, created_at_ms, expires_at_ms
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                msg.project_id,
+                msg.from_run_id,
+                msg.from_agent,
+                msg.to_agent,
+                msg.to_run_id,
+                msg.kind,
+                serde_json::to_string(&msg.paths)?,
+                msg.body,
+                msg.created_at_ms,
+                msg.expires_at_ms,
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// List recent non-expired coordination messages for a project since `since_ms`.
+    pub fn list_agent_messages_since(
+        &self,
+        project_id: &str,
+        since_ms: i64,
+        now_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<crate::coord::AgentMessage>, MemoryError> {
+        let conn = lock(&self.conn);
+        let limit = limit.clamp(1, 100) as i64;
+        let mut stmt = conn.prepare(
+            "SELECT id, project_id, from_run_id, from_agent, to_agent, to_run_id,
+                    kind, paths_json, body, created_at_ms, expires_at_ms
+             FROM memory_messages
+             WHERE project_id = ?1 AND created_at_ms > ?2 AND expires_at_ms > ?3
+             ORDER BY created_at_ms DESC, id DESC
+             LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(params![project_id, since_ms, now_ms, limit], |r| {
+            let paths_json: String = r.get(7)?;
+            Ok(crate::coord::AgentMessage {
+                id: r.get(0)?,
+                project_id: r.get(1)?,
+                from_run_id: r.get(2)?,
+                from_agent: r.get(3)?,
+                to_agent: r.get(4)?,
+                to_run_id: r.get(5)?,
+                kind: r.get(6)?,
+                paths: serde_json::from_str(&paths_json).unwrap_or_default(),
+                body: r.get(8)?,
+                created_at_ms: r.get(9)?,
+                expires_at_ms: r.get(10)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 }
 
@@ -2482,6 +3239,69 @@ fn delete_fts_rows(conn: &Connection, ids: &[i64]) -> Result<(), MemoryError> {
 
 // ── schema ────────────────────────────────────────────────────────────────
 
+/// The v9 schema objects — compaction rollups (#123), composite hot-path
+/// indexes, and the durable coordination tables (claims + messages). Every
+/// statement is `IF NOT EXISTS`, so the v10 heal migration re-runs this
+/// batch verbatim on databases stamped 9 before the tables landed.
+const SCHEMA_V9: &str = "CREATE INDEX IF NOT EXISTS idx_memory_events_project_agent_time
+           ON memory_events(project_id, agent, occurred_at_ms DESC);
+         CREATE INDEX IF NOT EXISTS idx_memory_events_project_kind_time
+           ON memory_events(project_id, kind, occurred_at_ms DESC);
+
+         CREATE TABLE IF NOT EXISTS memory_rollups (
+           project_id TEXT NOT NULL,
+           chat_id TEXT NOT NULL,
+           agent TEXT NOT NULL,
+           kind TEXT NOT NULL,
+           tool_name TEXT NOT NULL DEFAULT '',
+           relative_path TEXT NOT NULL DEFAULT '',
+           bucket_day INTEGER NOT NULL,
+           count INTEGER NOT NULL DEFAULT 0,
+           error_count INTEGER NOT NULL DEFAULT 0,
+           first_ms INTEGER NOT NULL,
+           last_ms INTEGER NOT NULL,
+           last_outcome TEXT,
+           total_input_tokens INTEGER NOT NULL DEFAULT 0,
+           total_output_tokens INTEGER NOT NULL DEFAULT 0,
+           total_duration_ms INTEGER NOT NULL DEFAULT 0,
+           PRIMARY KEY(project_id, chat_id, agent, kind, tool_name, relative_path, bucket_day)
+         );
+         CREATE INDEX IF NOT EXISTS idx_memory_rollups_project_last
+           ON memory_rollups(project_id, last_ms DESC);
+
+         CREATE TABLE IF NOT EXISTS memory_claims (
+           project_id TEXT NOT NULL,
+           run_id TEXT NOT NULL,
+           chat_id TEXT NOT NULL DEFAULT '',
+           agent TEXT NOT NULL,
+           claim_key TEXT NOT NULL,
+           paths_json TEXT NOT NULL DEFAULT '[]',
+           intent TEXT NOT NULL DEFAULT '',
+           mode TEXT NOT NULL DEFAULT 'advisory' CHECK(mode IN ('advisory', 'exclusive')),
+           created_at_ms INTEGER NOT NULL,
+           updated_at_ms INTEGER NOT NULL,
+           expires_at_ms INTEGER NOT NULL,
+           PRIMARY KEY(project_id, run_id, claim_key)
+         );
+         CREATE INDEX IF NOT EXISTS idx_memory_claims_project_expires
+           ON memory_claims(project_id, expires_at_ms);
+
+         CREATE TABLE IF NOT EXISTS memory_messages (
+           id INTEGER PRIMARY KEY,
+           project_id TEXT NOT NULL,
+           from_run_id TEXT NOT NULL,
+           from_agent TEXT NOT NULL,
+           to_agent TEXT,
+           to_run_id TEXT,
+           kind TEXT NOT NULL DEFAULT 'note',
+           paths_json TEXT NOT NULL DEFAULT '[]',
+           body TEXT NOT NULL,
+           created_at_ms INTEGER NOT NULL,
+           expires_at_ms INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_memory_messages_project_time
+           ON memory_messages(project_id, created_at_ms DESC);";
+
 fn migrate(conn: &mut Connection) -> Result<(), MemoryError> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if version < 1 {
@@ -2701,6 +3521,21 @@ fn migrate(conn: &mut Connection) -> Result<(), MemoryError> {
              );
              PRAGMA user_version = 8;",
         )?;
+    }
+    if version < 9 {
+        // v9: memory compaction rollups (#123), composite hot-path indexes,
+        // and durable multi-agent coordination tables (claims + messages).
+        conn.execute_batch(SCHEMA_V9)?;
+        conn.execute_batch("PRAGMA user_version = 9;")?;
+    }
+    if version < 10 {
+        // v10: heal databases stamped `user_version = 9` by a build whose v9
+        // batch predated the rollup/claims/messages tables — `version < 9`
+        // never ran for them and writers hit "no such table: memory_claims".
+        // SCHEMA_V9 is fully idempotent (every statement is IF NOT EXISTS),
+        // so on a complete v9 database this is a no-op.
+        conn.execute_batch(SCHEMA_V9)?;
+        conn.execute_batch("PRAGMA user_version = 10;")?;
     }
     // Databases created while the optional embeddings tier existed may carry
     // triggers that reference its vector table. That module is gone, so such
@@ -2996,6 +3831,39 @@ fn apply_batch(conn: &Connection, items: &[MemoryItem], fts: bool) -> Result<(),
             MemoryItem::Resume { chat_id, seq } => {
                 cursor.execute(params![chat_id, Option::<String>::None, *seq as i64])?;
                 gap_clear.execute(params![chat_id, *seq as i64])?;
+            }
+            MemoryItem::UpsertClaim(claim) => {
+                tx.execute(
+                    "DELETE FROM memory_claims WHERE expires_at_ms <= ?1",
+                    params![claim.updated_at_ms],
+                )?;
+                tx.execute(
+                    "INSERT INTO memory_claims(
+                        project_id, run_id, chat_id, agent, claim_key, paths_json,
+                        intent, mode, created_at_ms, updated_at_ms, expires_at_ms
+                     ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                     ON CONFLICT(project_id, run_id, claim_key) DO UPDATE SET
+                        chat_id = excluded.chat_id,
+                        agent = excluded.agent,
+                        paths_json = excluded.paths_json,
+                        intent = excluded.intent,
+                        mode = excluded.mode,
+                        updated_at_ms = excluded.updated_at_ms,
+                        expires_at_ms = excluded.expires_at_ms",
+                    params![
+                        claim.project_id,
+                        claim.run_id,
+                        claim.chat_id,
+                        claim.agent,
+                        claim.key,
+                        serde_json::to_string(&claim.paths)?,
+                        claim.intent,
+                        claim.mode.as_str(),
+                        claim.created_at_ms,
+                        claim.updated_at_ms,
+                        claim.expires_at_ms,
+                    ],
+                )?;
             }
             // Purges are scoped by the persisted forget horizons, NOT by
             // chat/project alone: a record legitimately committed ABOVE a
@@ -3515,7 +4383,7 @@ mod tests {
     }
 
     #[test]
-    fn forget_project_keeps_settings_and_tombstones_chats() {
+    fn forget_project_removes_the_project_and_tombstones_chats() {
         let (svc, _dir) = svc();
         svc.set_enabled("p_test", false).unwrap();
         svc.enqueue(MemoryItem::Record(Box::new(rec(1, "session_start"))))
@@ -3523,11 +4391,78 @@ mod tests {
         wait_for(|| svc.chat_cursor("chat-1").unwrap().last_seq == 1);
         svc.forget_project("p_test", &[("chat-1".into(), 9)])
             .unwrap();
-        // Forgetting activity is not a settings reset.
-        assert!(!svc.is_enabled("p_test").unwrap());
+        // The project is gone from the store, not merely emptied: its
+        // settings row is what kept it listed in Settings → Memory.
+        assert!(
+            svc.list_projects().unwrap().is_empty(),
+            "forgotten project must disappear from the project list"
+        );
+        // Defaults again — a forgotten project is a fresh project.
+        assert!(svc.is_enabled("p_test").unwrap());
         let cursor = svc.chat_cursor("chat-1").unwrap();
         assert_eq!(cursor.last_seq, 9);
         assert_eq!(cursor.gap_seq, None);
+    }
+
+    #[test]
+    fn forget_project_clears_rollups_claims_and_messages() {
+        let (svc, _dir) = svc();
+        let now = now_ms();
+        // Seed the three compaction/coordination tables through their real
+        // paths so the delete order (FK cascade, triggers) is exercised.
+        let mut event = rec(1, "tool_call");
+        event.tool_name = Some("read_file".into());
+        event.occurred_at_ms = now - 3 * 60 * 60 * 1000;
+        svc.enqueue(MemoryItem::Record(Box::new(event))).unwrap();
+        wait_for(|| svc.stats("p_test").unwrap().events == 1);
+        let policy = crate::compact::CompactionPolicy {
+            rollup_after_ms: 0,
+            keep_latest_per_group: 0,
+            ..Default::default()
+        };
+        svc.compact_project("p_test", &policy, now).unwrap();
+        assert!(
+            svc.try_upsert_claim(&crate::coord::PersistedClaim {
+                project_id: "p_test".into(),
+                run_id: "chat:chat-1".into(),
+                chat_id: "chat-1".into(),
+                agent: "codex".into(),
+                key: "k".into(),
+                paths: vec!["src/lib.rs".into()],
+                intent: "edit".into(),
+                mode: crate::coord::ClaimMode::Advisory,
+                created_at_ms: now,
+                updated_at_ms: now,
+                expires_at_ms: now + 60_000,
+            }),
+            "claim must be queued"
+        );
+        svc.post_agent_message(&crate::coord::NewAgentMessage {
+            project_id: "p_test".into(),
+            from_run_id: "chat:chat-1".into(),
+            from_agent: "codex".into(),
+            to_agent: Some("opencode".into()),
+            to_run_id: None,
+            kind: "note".into(),
+            paths: vec!["src/lib.rs".into()],
+            body: "watch out".into(),
+            created_at_ms: now,
+            expires_at_ms: now + 60_000,
+        })
+        .unwrap();
+        // The claim rides the async writer queue: wait for it to land so the
+        // test proves the DELETE removes a row, not a not-yet-written one.
+        wait_for(|| !svc.list_claims("p_test", now).unwrap().is_empty());
+
+        svc.forget_project("p_test", &[]).unwrap();
+
+        assert!(svc.rollups("p_test", 50).unwrap().is_empty());
+        assert!(svc.list_claims("p_test", now).unwrap().is_empty());
+        assert!(
+            svc.list_agent_messages_since("p_test", now - 1, now + 1, 50)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -4049,11 +4984,11 @@ mod tests {
     #[test]
     fn usage_metrics_aggregate_per_day_and_tool() {
         let (svc, _dir) = svc();
-        // Fresh databases migrate straight to v8 (memory_usage v7 + detail v8).
+        // Fresh databases migrate straight to v10 (v9 objects + heal pass).
         let version: i64 = lock(&svc.conn)
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 8);
+        assert_eq!(version, 10);
 
         let now = now_ms();
         svc.bump_metric("p_test", "claude-code", "call.memory.search", 1, now)
@@ -4083,6 +5018,39 @@ mod tests {
                 ("call.memory.why".to_string(), 1),
             ]
         );
+    }
+
+    #[test]
+    fn v9_stamp_without_coordination_tables_is_healed() {
+        // A dev build stamped user_version=9 before the v9 batch gained the
+        // rollup/claims/messages tables; `version < 9` then never ran for
+        // that database and writers failed with "no such table". v10 replays
+        // the idempotent batch.
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = Connection::open(dir.path().join("heal.sqlite")).unwrap();
+        migrate(&mut conn).unwrap();
+        conn.execute_batch(
+            "DROP TABLE memory_claims;
+             DROP TABLE memory_messages;
+             DROP TABLE memory_rollups;
+             PRAGMA user_version = 9;",
+        )
+        .unwrap();
+        migrate(&mut conn).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 10);
+        for table in ["memory_claims", "memory_messages", "memory_rollups"] {
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    [table],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(exists, 1, "{table} missing after the v10 heal");
+        }
     }
 
     #[test]

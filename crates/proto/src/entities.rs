@@ -6,7 +6,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::{ContextUsageStats, HarnessId, ReasoningLevel, SandboxLevel};
+use crate::{ContextUsageStats, HarnessId, OrchestratorConfig, ReasoningLevel, SandboxLevel};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -86,6 +86,11 @@ pub struct ChatConfig {
     pub sandbox: SandboxLevel,
     #[serde(default)]
     pub mcp_server_ids: Vec<String>,
+    /// Set when this chat runs planner/executor orchestration instead of a
+    /// plain provider run — the provider-like "Orchestrator" pick. `None` =
+    /// normal chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchestrator: Option<OrchestratorConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

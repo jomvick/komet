@@ -12,15 +12,26 @@
 //! idempotently (`UNIQUE(project_id, chat_id, source_seq)`).
 
 mod briefing;
+mod compact;
 pub mod config;
+mod coord;
 mod facts;
 mod graph;
 mod policy;
 mod record;
+mod retrieval;
 mod store;
 
 pub use briefing::{append_predictive_context, build as build_briefing};
+pub use compact::{
+    CompactionPolicy, CompactionReport, DEFAULT_ROLLUP_AFTER_MS, DEFAULT_STALE_FACT_TTL_MS,
+    DEFAULT_SUPERSEDED_FACT_TTL_MS, MemoryRollup,
+};
 pub use config::{MemoryConfig, RETENTION_DAYS};
+pub use coord::{
+    AgentMessage, ClaimConflict, ClaimMode, NewAgentMessage, PersistedClaim, normalize_scope_path,
+    overlapping_paths, paths_overlap,
+};
 pub use facts::{FactKind, FactScope, FactSource, MemoryFact, NewMemoryFact};
 pub use graph::{GraphNeighbor, MemorySymbol};
 pub use policy::{
@@ -30,6 +41,11 @@ pub use policy::{
 pub use record::{
     AgentDigest, BriefingDigest, ChatCursor, FactDigest, FailureDigest, FileTouch, MemoryEvent,
     MemoryItem, MemoryRecord,
+};
+pub use retrieval::{
+    CHARS_PER_TOKEN, ClaimIndexEntry, DEFAULT_MAX_TOKENS, HARD_MAX_TOKENS, HitKind, MemoryHit,
+    ProjectIndex, RetrievalOptions, RetrievalResult, SessionIndexEntry, clamp_budget,
+    estimate_tokens, path_matches_active, rank_dedup_and_pack, recency_boost, truncate_excerpt,
 };
 pub use store::{
     BRIEFING_WINDOW_MS, MemoryError, MemoryService, MemoryStats, MemoryUsageStats,

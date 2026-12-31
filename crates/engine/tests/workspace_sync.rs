@@ -524,6 +524,7 @@ async fn chat_config_selects_the_run_harness() {
                 model_options: Default::default(),
                 sandbox: SandboxLevel::WorkspaceWrite,
                 mcp_server_ids: Vec::new(),
+                orchestrator: None,
             }),
             None,
         )

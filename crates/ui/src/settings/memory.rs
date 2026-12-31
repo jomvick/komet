@@ -724,11 +724,11 @@ impl MemoryPage {
         let (message, danger_id, action_label) = match &confirm {
             Confirm::ForgetProject(project_id) => (
                 SharedString::from(format!(
-                    "Forget every retained activity record for {}? This cannot be undone.",
+                    "Remove {} from memory? Its facts, graph, rollups and activity will be deleted from this device. This cannot be undone.",
                     self.project_display_name(project_id)
                 )),
                 "memory-forget-project-confirm",
-                "Forget",
+                "Remove",
             ),
             Confirm::ForgetAll => (
                 SharedString::from(
@@ -948,7 +948,9 @@ impl MemoryPage {
                             vec![SharedString::from(if count == 0 {
                                 "No projects indexed yet — memory appears here after the first agent session.".to_string()
                             } else {
-                                format!("{count} project(s) — expand a row for facts, graph, timeline and export.")
+                                format!(
+                                    "{count} project(s) — expand a row for facts, graph, timeline and export, or use the bin to remove one."
+                                )
                             })
                             .into_any_element()],
                         )),
@@ -1020,12 +1022,50 @@ impl MemoryPage {
                     )),
             )
             .child(
-                widgets::toggle_switch(theme, enabled)
-                    .id(toggle_id)
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_project(toggle_project_id.clone(), !enabled, cx)
-                    })),
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        widgets::toggle_switch(theme, enabled)
+                            .id(toggle_id)
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_project(toggle_project_id.clone(), !enabled, cx)
+                            })),
+                    )
+                    .child(
+                        // The row itself expands on click, so the delete
+                        // guard stops the click from bubbling up and opening
+                        // the detail panel underneath the confirm.
+                        div()
+                            .id(SharedString::from(format!(
+                                "memory-project-delete-{}",
+                                project.project_id
+                            )))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(26.0))
+                            .rounded(px(7.0))
+                            .cursor_pointer()
+                            .text_color(theme.text_muted)
+                            .hover(|s| s.bg(theme.danger.opacity(0.14)).text_color(theme.danger))
+                            .on_click(cx.listener({
+                                let delete_project_id = project.project_id.clone();
+                                move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.ask_forget_project(delete_project_id.clone(), cx)
+                                }
+                            }))
+                            .child(
+                                crate::icons::icon(crate::icons::TRASH_BIN_MINIMALISTIC)
+                                    .size(px(14.0)),
+                            ),
+                    ),
             )
             .into_any_element()
     }
@@ -1119,7 +1159,7 @@ impl MemoryPage {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.ask_forget_project(forget_project_id.clone(), cx)
                     }))
-                    .child(SharedString::from("Forget this project")),
+                    .child(SharedString::from("Remove this project from memory")),
             ),
         );
         detail.into_any_element()

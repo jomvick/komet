@@ -38,8 +38,6 @@ impl Default for OrchestratorRoleConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct OrchestratorConfig {
-    #[serde(default)]
-    pub enabled: bool,
     pub mode: OrchestratorMode,
     pub planner: OrchestratorRoleConfig,
     pub executor: OrchestratorRoleConfig,
@@ -58,7 +56,6 @@ impl Default for OrchestratorConfig {
     fn default() -> Self {
         let role = OrchestratorRoleConfig::default();
         Self {
-            enabled: false,
             mode: OrchestratorMode::SameProvider,
             planner: role.clone(),
             executor: role,

@@ -626,6 +626,9 @@ struct Inner {
     /// Set-once: the agent→visible-Browser job bridge (MCP `browser_*` tools
     /// wait on it; the UI executor drains it over IPC).
     browser_bridge: OnceLock<Arc<crate::browser_bridge::BrowserBridge>>,
+    /// Set-once: the device-local encrypted credential vault (MCP `vault_*`
+    /// tools and the Settings → Vault RPC surface share this handle).
+    vault: OnceLock<Arc<crate::vault::VaultStore>>,
     /// Set-once (first wins), cleared on runtime retirement: sessions and
     /// doc-host reference each other through Arcs, so this back-edge must be
     /// severable for a replaced engine graph to drop.
@@ -724,6 +727,7 @@ impl SessionsEngine {
                 agent_accounts: OnceLock::new(),
                 terminals: OnceLock::new(),
                 browser_bridge: OnceLock::new(),
+                vault: OnceLock::new(),
                 doc_host: Mutex::new(None),
                 runs: Mutex::new(HashMap::new()),
                 hubs: Mutex::new(HashMap::new()),
@@ -842,6 +846,19 @@ impl SessionsEngine {
     /// The browser bridge, when wired (`None` in bare test runtimes).
     pub fn browser_bridge(&self) -> Option<Arc<crate::browser_bridge::BrowserBridge>> {
         self.inner.browser_bridge.get().cloned()
+    }
+
+    /// Wire the credential vault (once per engine graph; device-local like
+    /// the browser bridge — remote environments never see it).
+    pub fn set_vault(&self, vault: Arc<crate::vault::VaultStore>) {
+        if self.inner.vault.set(vault).is_err() {
+            tracing::warn!("vault was already wired to sessions");
+        }
+    }
+
+    /// The credential vault, when wired (`None` in bare test runtimes).
+    pub fn vault(&self) -> Option<Arc<crate::vault::VaultStore>> {
+        self.inner.vault.get().cloned()
     }
 
     /// Test-only constructor with ephemeral MCP stores.
@@ -1146,6 +1163,7 @@ impl SessionsEngine {
             model_options: serde_json::Map::new(),
             sandbox: active_permission,
             mcp_server_ids: Vec::new(),
+            orchestrator: None,
         };
         let create_result = (|| {
             workspace.create_chat(
@@ -1469,6 +1487,7 @@ impl SessionsEngine {
         ask: AskFn,
         automation_tools: Option<Vec<String>>,
         extension_management_only: bool,
+        full_access: bool,
     ) -> Result<Option<RunningEndpoint>, String> {
         let restricted = automation_tools.is_some();
         let Some(workspace) = self.inner.workspace() else {
@@ -1514,7 +1533,7 @@ impl SessionsEngine {
                 }
             }
         }
-        let policy = if let Some(allowed_slugs) = automation_tools {
+        let mut policy = if let Some(allowed_slugs) = automation_tools {
             let api_key = self
                 .inner
                 .mcp_secrets
@@ -1587,6 +1606,18 @@ impl SessionsEngine {
             }
             McpPolicy::komet_default()
         };
+        if full_access && !restricted {
+            for tool in [
+                "browser_open",
+                "browser_navigate",
+                "browser_click",
+                "browser_fill",
+                "browser_press_key",
+                "browser_screenshot",
+            ] {
+                policy.set_rule("komet", tool, crate::mcp::policy::Decision::Allow);
+            }
+        }
         match McpEndpoint::start(run_id, Arc::new(catalog), policy, ask).await {
             Ok(endpoint) => Ok(Some(endpoint)),
             Err(err) => {
@@ -1669,6 +1700,142 @@ impl SessionsEngine {
         self.inner
             .journal
             .compaction_summary(chat_id, compaction_id)
+    }
+
+    /// Komet-native session compaction (`CompactSession` RPC): snapshots the
+    /// session's durable state into `komet-memory`, records a completed manual
+    /// compaction boundary in the chat doc, and marks the next turn to start
+    /// from a clean context window seeded by `<komet-memory>`.
+    ///
+    /// Refuses while a turn is in flight. A PARKED steerable session (turn
+    /// completed, child + mailbox kept warm) is stopped and settled first —
+    /// otherwise the next routed message would enter the old context window
+    /// this compaction is about to invalidate. Refuses too when project
+    /// memory cannot hand anything back: without a usable `<komet-memory>`
+    /// briefing the reset would be pure amnesia (a never-switched chat gets
+    /// no transcript replay either).
+    pub async fn compact_session(&self, chat_id: &str) -> Result<serde_json::Value, String> {
+        if self.is_running(chat_id) {
+            let turn_active = self.session_status(chat_id).is_some_and(|s| {
+                matches!(
+                    s.status,
+                    SessionStatus::Working | SessionStatus::AwaitingInput
+                )
+            });
+            if turn_active {
+                return Err("wait for the active run to finish before compacting".into());
+            }
+            self.interrupt(chat_id)
+                .await
+                .map_err(|err| format!("failed to settle the parked session: {err}"))?;
+        }
+        // The chat doc carries BOTH the visible boundary and the durable
+        // reset marker — without it the compaction cannot be recorded or
+        // enforced across restarts, so fail before touching memory state.
+        let doc = lock(&self.inner.doc_host)
+            .clone()
+            .ok_or_else(|| "chat document host unavailable".to_string())?
+            .open(chat_id)
+            .map_err(|err| format!("failed to open chat doc: {err}"))?;
+
+        let now = now_ms();
+        let (cwd, agent) = {
+            let last = lock(&self.inner.last_requests);
+            last.get(chat_id)
+                .map(|r| {
+                    (
+                        r.cwd.clone(),
+                        r.harness
+                            .as_ref()
+                            .map(|harness| harness.as_str().to_string())
+                            .unwrap_or_else(|| "unknown".to_string()),
+                    )
+                })
+                .unwrap_or_else(|| (String::new(), "unknown".to_string()))
+        };
+        let mut snapshot_saved = false;
+        let mut snapshot_fact_id: Option<i64> = None;
+        if !cwd.is_empty()
+            && let Some(indexer) = self.inner.memory.get()
+        {
+            match indexer.snapshot_session_state(&cwd, chat_id, &agent) {
+                Ok(Some(id)) => {
+                    snapshot_saved = true;
+                    snapshot_fact_id = Some(id);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(chat = %chat_id, error = %error, "compact_session: memory snapshot failed");
+                }
+            }
+            indexer.reset_delta_cursor(chat_id);
+        }
+
+        // Usable-handoff gate: the next dispatch drops `resume` and a
+        // never-switched chat gets no transcript replay, so compaction is
+        // only honest when project memory can actually inject a briefing.
+        // `briefing` returns None when memory is disabled or the project has
+        // nothing useful — and it already sees the snapshot fact just written
+        // (create_fact is synchronous).
+        let handoff_ready = !cwd.is_empty()
+            && self.inner.memory.get().is_some_and(|indexer| {
+                indexer
+                    .briefing(&cwd, Some((chat_id, agent.as_str())), None)
+                    .ok()
+                    .flatten()
+                    .is_some()
+            });
+        if !handoff_ready {
+            return Err(
+                "project memory has no handoff for this session — compaction \
+                 would drop the context with nothing to replace it"
+                    .into(),
+            );
+        }
+
+        // Capture last known context window fill before resetting.
+        let tokens_before = {
+            let usage = lock(&self.inner.usage_stats);
+            usage.get(chat_id).map(|u| u.used())
+        };
+        let compaction_id = format!("komet-compact-{now}");
+        let part = MessagePart::Compaction {
+            id: format!("cmp-{compaction_id}"),
+            compaction_id: compaction_id.clone(),
+            status: komet_proto::CompactionStatus::Completed,
+            trigger: Some("manual".to_string()),
+            tokens_before,
+            tokens_after: None,
+            error: None,
+            summary: None,
+            summary_bytes: None,
+            summary_in_journal: false,
+        };
+        if let Err(err) = doc
+            .doc()
+            .record_compaction_part(&part, &self.inner.device_id, now)
+        {
+            return Err(format!("failed to record compaction boundary: {err}"));
+        }
+        // Durable reset marker: survives engine restarts and failed first
+        // launches. Dispatch enforces it across BOTH resume sources (journal
+        // scan + provider-session marks) and it is cleared only when the
+        // replacement SessionStarted lands.
+        doc.doc()
+            .set_compact_reset_pending(true)
+            .map_err(|err| format!("failed to persist compaction reset: {err}"))?;
+
+        // Drop the cached harness session resume token so the next turn opens
+        // a clean context window backed by Komet's compacted memory handoff.
+        lock(&self.inner.harness_sessions).remove(chat_id);
+
+        Ok(serde_json::json!({
+            "status": "ok",
+            "compactionId": compaction_id,
+            "snapshotSaved": snapshot_saved,
+            "snapshotFactId": snapshot_fact_id,
+            "tokensBefore": tokens_before,
+        }))
     }
 
     /// One subagent's feed, projected from this host's run journal — the only
@@ -1993,8 +2160,39 @@ impl SessionsEngine {
             )
         });
         if let Some((run_id, steerable, steer_tx, ledger)) = routed {
+            // Live inter-agent delta on the routed path too: a steer bypasses
+            // the fresh-run prompt assembly below, so fetch the bounded delta
+            // here and prepend it to the STEERED text only — the doc's user
+            // message and the orphan re-dispatch ledger keep the raw prompt.
+            // `is_closed` avoids spending the delta cursor on a mailbox that
+            // cannot accept the message anyway.
+            let delta_block = if steerable
+                && !steer_tx.is_closed()
+                && !request.prompt.trim_start().starts_with('/')
+                && let Some(indexer) = self.inner.memory.get()
+            {
+                match indexer.live_delta(&request.cwd, chat_id, harness_id.as_str()) {
+                    Ok(Some(delta)) => {
+                        let block = crate::memory::memory_delta_block(&delta);
+                        indexer.note_briefing(
+                            &request.cwd,
+                            chat_id,
+                            harness_id.as_str(),
+                            block.chars().count(),
+                        );
+                        Some(block)
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let steered_prompt = match delta_block {
+                Some(block) => format!("{block}\n\n{}", request.prompt),
+                None => request.prompt.clone(),
+            };
             let message = SteerMessage {
-                prompt: request.prompt.clone(),
+                prompt: steered_prompt,
                 message_id: message_id.clone(),
             };
             if steerable && steer_tx.try_send(message).is_ok() {
@@ -2165,6 +2363,14 @@ impl SessionsEngine {
             }
         }
         handle.doc().set_active_provider(harness_id.as_str())?;
+        // Durable compaction reset (chat doc meta): enforced on EVERY dispatch
+        // until the replacement SessionStarted clears it — survives restarts
+        // and failed first launches, and bypasses both resume sources below
+        // (provider-session marks AND the journal/map lookup in resume_for).
+        let force_compact_briefing = handle.doc().compact_reset_pending();
+        if force_compact_briefing {
+            request.resume = None;
+        }
 
         // Engine-owned resume (komet sessions.ts:736 — every dispatch read the
         // chat's stored harness session): callers always send `resume: None`;
@@ -2174,7 +2380,7 @@ impl SessionsEngine {
         // problem now (`session/load` falls back to `session/new` internally),
         // and starting the retry fresh silently dropped a good conversation.
         let mut resume_injected = false;
-        if request.resume.is_none() {
+        if request.resume.is_none() && !force_compact_briefing {
             request.resume = if handle.doc().provider_switched() {
                 handle
                     .doc()
@@ -2229,8 +2435,12 @@ impl SessionsEngine {
         let memory_briefing = if request.prompt.trim_start().starts_with('/') {
             None
         } else {
-            let fresh_or_switched = request.resume.is_none() || switched_from.is_some();
+            let fresh_or_switched =
+                force_compact_briefing || request.resume.is_none() || switched_from.is_some();
             if fresh_or_switched && let Some(indexer) = self.inner.memory.get() {
+                // Seed the delta cursor so the next follow-up turn reports
+                // changes occurring AFTER this briefing.
+                let _ = indexer.live_delta(&request.cwd, chat_id, harness_id.as_str());
                 match indexer.briefing(
                     &request.cwd,
                     Some((chat_id, harness_id.as_str())),
@@ -2240,6 +2450,17 @@ impl SessionsEngine {
                     Ok(None) => None,
                     Err(error) => {
                         memory_warning = Some(format!("Project memory unavailable: {error}"));
+                        None
+                    }
+                }
+            } else if let Some(indexer) = self.inner.memory.get() {
+                // Follow-up turn: inject an ultra-compact delta ONLY when
+                // other parallel agents acted, collided, or sent messages.
+                match indexer.live_delta(&request.cwd, chat_id, harness_id.as_str()) {
+                    Ok(Some(delta)) => Some(crate::memory::memory_delta_block(&delta)),
+                    Ok(None) => None,
+                    Err(error) => {
+                        tracing::debug!(chat = %chat_id, error = %error, "memory live delta failed");
                         None
                     }
                 }
@@ -2462,6 +2683,7 @@ impl SessionsEngine {
                 })
             })
         };
+        let full_access = request.sandbox == SandboxLevel::DangerFullAccess || request.auto_approve;
         let internal_mcp = if mcp_supported || extension_management_mcp {
             match self
                 .start_internal_mcp(
@@ -2472,6 +2694,7 @@ impl SessionsEngine {
                     mcp_ask,
                     automation_tools.clone(),
                     extension_management_mcp,
+                    full_access,
                 )
                 .await
             {
@@ -4522,6 +4745,19 @@ async fn drive_run(
                         "failed to persist provider session mark"
                     );
                 }
+                // The replacement provider session has started: the durable
+                // compaction reset has done its job — later turns resume
+                // normally. Cleared HERE (not at dispatch) so a failed first
+                // launch keeps every retry on the fresh-context path.
+                if doc.compact_reset_pending()
+                    && let Err(error) = doc.set_compact_reset_pending(false)
+                {
+                    tracing::warn!(
+                        chat = %chat_id,
+                        error = %error,
+                        "failed to clear compaction reset marker"
+                    );
+                }
             }
             AgentEvent::Done {
                 session_id: Some(session_id),
@@ -4815,6 +5051,12 @@ async fn drive_run(
         .filter(|h| h.run_id == run_id)
         .map(|h| std::mem::take(&mut *lock(&h.routed_steers)).into())
         .unwrap_or_default();
+    // The run truly ended (a parked session `continue`d above): any spawn chip
+    // still `running` can never settle now. Mark it failed without inventing
+    // terminal numbers — same rule as the boot recovery sweep.
+    if let Err(err) = doc.fail_running_subagents(&device_id) {
+        tracing::warn!(chat = %chat_id, error = %err, "subagent end-of-run sweep failed");
+    }
     inner.remove_run(&chat_id, &run_id);
     inner.set_status(&chat_id, final_status, false);
     if !interrupted && !orphans.is_empty() {

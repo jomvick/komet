@@ -680,14 +680,23 @@ async fn child_thread_routing_tags_and_never_settles_parent() {
     assert!(late_parent < dones[0]);
 
     // The spawn chip lives on the parent feed, named from the agent path,
-    // and resolves when the activity completes.
-    assert!(events.iter().any(|e| matches!(
-        e,
-        AgentEvent::ToolCall { id, call: ToolCall::Unknown { name, .. } }
-            if id == "call_alpha" && name == "Agent: alpha"
-    )));
+    // keyed by the STABLE child thread across all activity markers, and
+    // resolves when the activity completes.
+    let chip_calls = events
+        .iter()
+        .filter(|e| matches!(e, AgentEvent::ToolCall { id, .. } if id == "child-1"))
+        .count();
+    assert!(chip_calls >= 1, "{events:?}");
+    for marker_id in ["call_alpha", "call_alpha_2", "subagent-completed-1"] {
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::ToolCall { id, .. } if id == marker_id)),
+            "marker {marker_id} must not mint its own chip: {events:?}"
+        );
+    }
     assert!(events.iter().any(
-        |e| matches!(e, AgentEvent::ToolResult { id, is_error: false, .. } if id == "call_alpha")
+        |e| matches!(e, AgentEvent::ToolResult { id, is_error: false, .. } if id == "child-1")
     ));
     // The root's own subAgentActivity produces no chip.
     assert!(
@@ -700,13 +709,13 @@ async fn child_thread_routing_tags_and_never_settles_parent() {
     // Child deltas and items arrive tagged with the spawn call id — never
     // bare (child threads stream deltas on this wire; live-verified 0.146.1).
     assert!(events.contains(&AgentEvent::Subagent {
-        parent_tool_use_id: "call_alpha".into(),
+        parent_tool_use_id: "child-1".into(),
         event: Box::new(AgentEvent::TextDelta {
             text: "child says hi".into()
         }),
     }));
     assert!(events.contains(&AgentEvent::Subagent {
-        parent_tool_use_id: "call_alpha".into(),
+        parent_tool_use_id: "child-1".into(),
         event: Box::new(AgentEvent::ToolCall {
             id: "cs1".into(),
             call: ToolCall::Exec {
@@ -715,7 +724,7 @@ async fn child_thread_routing_tags_and_never_settles_parent() {
         }),
     }));
     assert!(events.contains(&AgentEvent::Subagent {
-        parent_tool_use_id: "call_alpha".into(),
+        parent_tool_use_id: "child-1".into(),
         event: Box::new(AgentEvent::ToolResult {
             id: "cs1".into(),
             is_error: false,
@@ -732,7 +741,7 @@ async fn child_thread_routing_tags_and_never_settles_parent() {
             .filter(|e| matches!(
                 e,
                 AgentEvent::Subagent { parent_tool_use_id, event }
-                    if parent_tool_use_id == "call_alpha"
+                    if parent_tool_use_id == "child-1"
                         && matches!(event.as_ref(), AgentEvent::UserMessage { text } if text == "also check the rebuild")
             ))
             .count(),
@@ -761,7 +770,7 @@ async fn child_thread_routing_tags_and_never_settles_parent() {
             .filter(|e| matches!(
                 e,
                 AgentEvent::Subagent { parent_tool_use_id, event }
-                    if parent_tool_use_id == "call_alpha"
+                    if parent_tool_use_id == "child-1"
                         && matches!(event.as_ref(), AgentEvent::Done { status: DoneStatus::Completed, .. })
             ))
             .count()
@@ -776,7 +785,7 @@ async fn child_thread_routing_tags_and_never_settles_parent() {
             matches!(
                 e,
                 AgentEvent::Subagent { parent_tool_use_id, event }
-                    if parent_tool_use_id == "call_alpha"
+                    if parent_tool_use_id == "child-1"
                         && matches!(event.as_ref(), AgentEvent::Done { .. })
             )
         })

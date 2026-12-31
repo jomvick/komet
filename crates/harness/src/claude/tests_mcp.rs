@@ -157,6 +157,8 @@ fn capability_matrix_reports_codex_status() {
     assert_eq!(supports_dynamic_mcp(HarnessId::Cline), (true, ""));
     // Qoder's ACP server exposes the CLI's MCP servers at `session/new`.
     assert_eq!(supports_dynamic_mcp(HarnessId::Qoder), (true, ""));
+    // Devin's ACP server advertises HTTP/SSE MCP support at `initialize`.
+    assert_eq!(supports_dynamic_mcp(HarnessId::Devin), (true, ""));
     assert_eq!(supports_dynamic_mcp(HarnessId::Mock), (true, ""));
     assert_eq!(
         supports_dynamic_mcp(HarnessId::Codex),
@@ -179,7 +181,7 @@ fn capability_matrix_reports_codex_status() {
             "Ce provider ne supporte pas l'injection MCP dynamique"
         )
     );
-    for harness in [HarnessId::Devin, HarnessId::Copilot, HarnessId::Muse] {
+    for harness in [HarnessId::Copilot, HarnessId::Muse] {
         assert_eq!(
             supports_dynamic_mcp(harness),
             (

@@ -76,36 +76,6 @@ fn update_detection_is_once_per_version_and_resets_for_newer_release() {
 }
 
 #[test]
-fn persistent_plan_card_shows_unfinished_work() {
-    // One open task is enough: the card stays above the composer however
-    // long the transcript gets, because it is derived from the doc, not
-    // from what happens to be on screen.
-    assert_eq!(plan_card_layout(1, 0), Some((1, 0)));
-    // Past the display cap the extra tasks are announced, never silently cut.
-    assert_eq!(plan_card_layout(9, 2), Some((6, 3)));
-    assert_eq!(
-        plan_card_layout(PLAN_CARD_MAX_ROWS, 0),
-        Some((6, 0)),
-        "exactly at the cap there is nothing to announce"
-    );
-}
-
-#[test]
-fn persistent_plan_card_leaves_when_the_plan_is_done() {
-    assert_eq!(
-        plan_card_layout(3, 3),
-        None,
-        "everything done: the chips carry the record"
-    );
-    assert_eq!(
-        plan_card_layout(4, 3),
-        Some((4, 0)),
-        "one open task keeps the card"
-    );
-    assert_eq!(plan_card_layout(0, 0), None, "an empty plan never renders");
-}
-
-#[test]
 fn update_modal_dismissal_is_version_scoped() {
     let status = update_status("1.1.0", true);
     assert!(!update_modal_should_show("1.1.0", Some("1.1.0"), &status));

@@ -63,7 +63,7 @@ pub(super) fn status_dot_color(status: ChatIndicator, theme: &Theme) -> gpui::Hs
         // strength: at full alpha the colored words shouted across the
         // whole sidebar (user request) — only Done keeps its pop.
         ChatIndicator::Working => {
-            theme.busy.opacity(0.55) // pink-400, muted
+            theme.busy.opacity(0.9) // pink-400 — matches Completed's visibility on spinner-only rows
         }
         // Blue: "asking you a question" must read differently from "busy
         // working" at a glance.

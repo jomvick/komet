@@ -60,6 +60,10 @@ pub struct ComposerDefaults {
     pub no_project: bool,
     /// Starred models (the picker's favorites rail), in starring order.
     pub favorites: Vec<FavoriteModel>,
+    /// Last orchestrator pick on the new-chat canvas (planner/executor
+    /// roles); cleared when a plain provider/model is picked instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchestrator: Option<komet_proto::OrchestratorConfig>,
 }
 
 impl ComposerDefaults {

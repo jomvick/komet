@@ -106,7 +106,10 @@ impl Harness for PermitHarness {
         controls: RunControls,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<AgentEvent, HarnessError>>(16);
-        let serve_main = request.prompt == MAIN_PROMPT;
+        // The engine prepends `<komet-environment>` (and possibly a
+        // `<komet-memory>` block) to fresh-run prompts — the user's text is
+        // always the tail.
+        let serve_main = request.prompt.ends_with(MAIN_PROMPT);
         let payload = self.payload;
         let kind = PermissionKind::Command {
             cmdline: "ls -la".into(),

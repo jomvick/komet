@@ -101,6 +101,7 @@ pub mod security;
 pub mod shortcuts;
 pub mod sync;
 pub mod usage;
+pub mod vault;
 pub mod voice;
 pub mod wallpaper;
 pub mod widgets;
@@ -120,7 +121,7 @@ pub const SIDEBAR_DEFAULT: f32 = 256.0;
 
 /// Right ("Changes") pane drag-resize bounds (px).
 pub const RIGHT_PANE_MIN: f32 = 360.0;
-pub const RIGHT_PANE_MAX: f32 = 1000.0;
+pub const RIGHT_PANE_MAX: f32 = 2400.0;
 pub const RIGHT_PANE_DEFAULT: f32 = 520.0;
 
 /// Terminal panel height bounds: 160px … 55% of the viewport (§1.10). The
@@ -444,7 +445,12 @@ pub fn remember_browser_url(urls: &mut Vec<String>, url: &str) {
 }
 
 fn default_usage_agents() -> Vec<String> {
-    vec!["claude-code".into(), "codex".into(), "antigravity".into()]
+    vec![
+        "claude-code".into(),
+        "codex".into(),
+        "antigravity".into(),
+        "grok".into(),
+    ]
 }
 
 impl Default for UiSettings {
@@ -705,10 +711,19 @@ impl UiSettings {
     /// sauvegardé, le fichier reste tel quel.
     pub fn migrate(&mut self) {
         self.browser.migrate();
-        // Antigravity quotas are now available in the sidebar and Usage page.
-        // Expand only the untouched old default; preserve explicit selections.
+        // Antigravity and Grok quotas are now available in the sidebar and Usage page.
+        // Expand only the untouched old defaults; preserve explicit selections.
         if self.usage_agents == ["claude-code".to_string(), "codex".to_string()] {
             self.usage_agents.push("antigravity".into());
+            self.usage_agents.push("grok".into());
+        } else if self.usage_agents
+            == [
+                "claude-code".to_string(),
+                "codex".to_string(),
+                "antigravity".to_string(),
+            ]
+        {
+            self.usage_agents.push("grok".into());
         }
     }
 
@@ -975,7 +990,17 @@ mod tests {
         let loaded = UiSettings::load(dir.path());
         assert_eq!(
             loaded.usage_agents,
-            vec!["claude-code", "codex", "antigravity"]
+            vec!["claude-code", "codex", "antigravity", "grok"]
+        );
+
+        std::fs::write(
+            UiSettings::path(dir.path()),
+            r#"{"usageAgents": ["claude-code", "codex", "antigravity"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            UiSettings::load(dir.path()).usage_agents,
+            vec!["claude-code", "codex", "antigravity", "grok"]
         );
 
         std::fs::write(
@@ -990,7 +1015,7 @@ mod tests {
     fn default_usage_agents_include_antigravity() {
         assert_eq!(
             UiSettings::default().usage_agents,
-            vec!["claude-code", "codex", "antigravity"]
+            vec!["claude-code", "codex", "antigravity", "grok"]
         );
     }
 

@@ -52,6 +52,7 @@ use crate::settings::security::{SecurityDefaults, SecurityEvent, SecurityPage};
 use crate::settings::shortcuts::{ShortcutsEvent, ShortcutsPage};
 use crate::settings::sync::{SyncEvent, SyncPage};
 use crate::settings::usage::UsagePage;
+use crate::settings::vault::VaultPage;
 use crate::settings::voice::{VoiceSettingsEvent, VoiceSettingsPage};
 use crate::settings::wallpaper;
 use crate::settings::{
@@ -369,6 +370,7 @@ pub struct Shell {
     appearance_page: Option<Entity<AppearancePage>>,
     files_settings_page: Option<Entity<FilesSettingsPage>>,
     browser_page: Option<Entity<BrowserPage>>,
+    vault_page: Option<Entity<VaultPage>>,
     notifications_page: Option<Entity<NotificationsPage>>,
     voice_page: Option<Entity<VoiceSettingsPage>>,
     shortcuts_page: Option<Entity<ShortcutsPage>>,
@@ -730,6 +732,7 @@ impl Shell {
             }
             Some("settings/voice") => (Route::Settings(SettingsSection::Voice), None),
             Some("settings/browser") => (Route::Settings(SettingsSection::Browser), None),
+            Some("settings/vault") => (Route::Settings(SettingsSection::Vault), None),
             Some("settings/shortcuts") => (Route::Settings(SettingsSection::Shortcuts), None),
             Some("settings/archived") => (Route::Settings(SettingsSection::Archived), None),
             Some("settings/integrations") => (Route::Settings(SettingsSection::Integrations), None),
@@ -847,6 +850,7 @@ impl Shell {
             appearance_page: None,
             files_settings_page: None,
             browser_page: None,
+            vault_page: None,
             notifications_page: None,
             voice_page: None,
             shortcuts_page: None,
@@ -1734,7 +1738,64 @@ impl Shell {
                 this.transcript.update(cx, |transcript, cx| {
                     transcript.reveal_last_compaction(cx);
                 });
-            }));
+            }))
+            .on_action(
+                cx.listener(|this, _: &crate::context_usage::CompactSession, _, cx| {
+                    let composer = this.composer.clone();
+                    composer.update(cx, |composer, cx| {
+                        let pickers = composer.pickers().clone();
+                        pickers.update(cx, |pickers, cx| pickers.close(cx));
+                    });
+                    let (engine, chat_id, target_device) = {
+                        let st = this.state.read(cx);
+                        let target_device = st
+                            .chats
+                            .iter()
+                            .find(|c| c.id == this.active_chat)
+                            .and_then(|c| st.rpc_target_for_device(&c.device_id));
+                        (
+                            st.engine().cloned(),
+                            this.active_chat.clone(),
+                            target_device,
+                        )
+                    };
+                    if let Some(engine) = engine
+                        && !chat_id.is_empty()
+                    {
+                        cx.spawn(async move |this, cx| {
+                            let mut params = serde_json::json!({ "chatId": chat_id });
+                            // The chat may live on a paired device: the engine
+                            // only answers for its own host unless the RPC is
+                            // relay-forwarded with targetDeviceId.
+                            if let Some(target) = target_device
+                                && let Some(map) = params.as_object_mut()
+                            {
+                                map.insert("targetDeviceId".into(), target.into());
+                            }
+                            let result = crate::attachments::call_with_timeout(
+                                &engine,
+                                cx.background_executor(),
+                                komet_rpc::methods::COMPACT_SESSION,
+                                params,
+                                std::time::Duration::from_secs(20),
+                            )
+                            .await;
+                            // The engine refuses while a run is live (the popover
+                            // state can lag), so a failure has to tell the user
+                            // instead of vanishing into a detached task.
+                            if let Err(err) = result {
+                                this.update(cx, |shell, cx| {
+                                    shell.sidebar_notice =
+                                        Some(format!("Compact failed: {err}").into());
+                                    cx.notify();
+                                })
+                                .ok();
+                            }
+                        })
+                        .detach();
+                    }
+                }),
+            );
         // Whole-window scope paints behind everything; the in-card scopes
         // paint inside the main card instead (see `panel_wallpaper` below).
         let wallpaper_scope = wallpaper::scope(cx);

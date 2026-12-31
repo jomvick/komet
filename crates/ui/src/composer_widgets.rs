@@ -71,6 +71,7 @@ pub enum WidgetKind {
     Changes,
     Subagents,
     Processes,
+    Plan,
 }
 
 /// Everything the strip renders from, gathered once per paint by the shell.
@@ -84,6 +85,9 @@ pub struct StripInput {
     pub subagents_allowed: bool,
     /// The harness streams tool progress at all.
     pub processes_allowed: bool,
+    /// The chat's current plan (latest `ToolCall::Todo` snapshot). Empty when
+    /// the chat never emitted one; the chip stays hidden in that case.
+    pub plan_items: Vec<komet_proto::TodoItem>,
 }
 
 /// Colour intent for one chip-label segment — resolved against the theme at
@@ -164,6 +168,25 @@ pub fn chip_content(kind: WidgetKind, input: &StripInput) -> ChipContent {
                 Vec::new(),
             )
         }
+        WidgetKind::Plan => {
+            // No plan, or a finished one: the chip is a progress affordance,
+            // not a record — the transcript keeps the done list.
+            if !plan_in_progress(&input.plan_items) {
+                return ChipContent {
+                    visible: false,
+                    icon: crate::icons::CHECKLIST,
+                    label: SharedString::default(),
+                    parts: Vec::new(),
+                };
+            }
+            let (done, total) = plan_progress(&input.plan_items);
+            (
+                true,
+                crate::icons::CHECKLIST,
+                format!("Plan · {done}/{total}"),
+                Vec::new(),
+            )
+        }
     };
     ChipContent {
         visible,
@@ -171,6 +194,33 @@ pub fn chip_content(kind: WidgetKind, input: &StripInput) -> ChipContent {
         label: SharedString::from(label),
         parts,
     }
+}
+
+/// How far along the chat's plan is: `(done, total)`.
+pub fn plan_progress(items: &[komet_proto::TodoItem]) -> (usize, usize) {
+    (items.iter().filter(|item| item.done).count(), items.len())
+}
+
+/// The chip tracks work left: it disappears once every row is done (or there
+/// is no plan at all) — the transcript keeps the finished list.
+pub fn plan_in_progress(items: &[komet_proto::TodoItem]) -> bool {
+    let (done, total) = plan_progress(items);
+    total > 0 && done < total
+}
+
+/// How many plan rows the popup lists before it points at the rest.
+/// The full plan lives in the transcript; the popup is a glance, not a pager.
+pub const PLAN_POPUP_MAX_ROWS: usize = 8;
+
+/// The plan rows the popup shows, plus how many it withheld: rows already
+/// done are listed last so the remaining work is what the eye lands on.
+pub fn plan_popup_rows(items: &[komet_proto::TodoItem]) -> (Vec<&komet_proto::TodoItem>, usize) {
+    let mut ordered: Vec<&komet_proto::TodoItem> = items.iter().filter(|i| !i.done).collect();
+    ordered.extend(items.iter().filter(|i| i.done));
+    let shown = ordered.len().min(PLAN_POPUP_MAX_ROWS);
+    let hidden = ordered.len() - shown;
+    ordered.truncate(shown);
+    (ordered, hidden)
 }
 
 /// Entries whose command is still running — the only ones the processes
@@ -246,6 +296,7 @@ pub fn chip_allowed(
         WidgetKind::Changes => true,
         WidgetKind::Subagents => subagents != komet_proto::SubagentSurface::None,
         WidgetKind::Processes => tool_progress != komet_proto::ProgressSurface::None,
+        WidgetKind::Plan => true,
     }
 }
 
@@ -261,6 +312,9 @@ pub struct WidgetStrip {
     pub changes_gate: LingerGate,
     pub subagents_gate: LingerGate,
     pub processes_gate: LingerGate,
+    /// The plan chip is not a transient: it stays up while there is work
+    /// left and leaves when everything is done. No linger.
+    pub plan_gate: LingerGate,
     /// Claims the keyboard while a popup is open (Escape closes it).
     pub focus: Option<gpui::FocusHandle>,
 }
@@ -278,6 +332,7 @@ impl WidgetStrip {
             changes_gate: LingerGate::new(Duration::from_millis(600)),
             subagents_gate: LingerGate::new(Duration::from_secs(6)),
             processes_gate: LingerGate::new(Duration::from_secs(6)),
+            plan_gate: LingerGate::new(Duration::from_millis(0)),
             focus: None,
         }
     }
@@ -292,6 +347,7 @@ impl WidgetStrip {
         self.changes_gate.reset();
         self.subagents_gate.reset();
         self.processes_gate.reset();
+        self.plan_gate.reset();
     }
 
     /// Reset only when the selected chat actually changed.
@@ -301,9 +357,9 @@ impl WidgetStrip {
         }
     }
 
-    /// Advance the three gates; returns visibility in render order
-    /// (Changes, Subagents, Processes).
-    pub fn step(&mut self, input: &StripInput, now: Instant) -> [bool; 3] {
+    /// Advance the four gates; returns visibility in render order
+    /// (Changes, Subagents, Processes, Plan).
+    pub fn step(&mut self, input: &StripInput, now: Instant) -> [bool; 4] {
         // An open popup holds its own chip up, so a command that finishes
         // while the user reads its row does not yank the menu away.
         let open = self.open.get().copied();
@@ -325,6 +381,10 @@ impl WidgetStrip {
                 false,
                 now,
             ),
+            // The plan chip follows the plan itself: visible only while work
+            // remains, no linger — a finished plan drops it the same tick.
+            self.plan_gate
+                .step(plan_in_progress(&input.plan_items), false, now),
         ]
     }
 
@@ -334,6 +394,7 @@ impl WidgetStrip {
             self.changes_gate.wake_in(now),
             self.subagents_gate.wake_in(now),
             self.processes_gate.wake_in(now),
+            self.plan_gate.wake_in(now),
         ]
         .into_iter()
         .flatten()
@@ -530,6 +591,14 @@ mod tests {
             process_entries: Vec::new(),
             subagents_allowed: true,
             processes_allowed: true,
+            plan_items: Vec::new(),
+        }
+    }
+
+    fn todo(text: &str, done: bool) -> komet_proto::TodoItem {
+        komet_proto::TodoItem {
+            text: text.into(),
+            done,
         }
     }
 
@@ -692,6 +761,73 @@ mod tests {
         );
         strip.reset();
         assert!(!strip.step(&input, now)[1]);
+        assert_eq!(strip.wake_in(now), None);
+    }
+
+    #[test]
+    fn plan_chip_counts_progress_and_hides_an_empty_plan() {
+        let mut input = strip_input();
+        // Never emitted, or cleared by the agent: no chip.
+        assert!(!chip_content(WidgetKind::Plan, &input).visible);
+        let empty = chip_content(WidgetKind::Plan, &input);
+        assert!(empty.label.is_empty());
+        assert_eq!(empty.icon, crate::icons::CHECKLIST);
+
+        input.plan_items = vec![todo("read the code", true), todo("write the fix", false)];
+        let chip = chip_content(WidgetKind::Plan, &input);
+        assert!(chip.visible);
+        assert_eq!(chip.label.as_ref(), "Plan · 1/2");
+
+        // All done hides the chip — the transcript keeps the finished list.
+        input.plan_items = vec![todo("a", true), todo("b", true)];
+        assert!(!chip_content(WidgetKind::Plan, &input).visible);
+    }
+
+    #[test]
+    fn plan_popup_puts_open_work_first_and_announces_the_rest() {
+        let items: Vec<komet_proto::TodoItem> = (0..10)
+            .map(|i| todo(&format!("task {i}"), i % 2 == 0))
+            .collect();
+        let (rows, hidden) = plan_popup_rows(&items);
+        assert_eq!(rows.len(), PLAN_POPUP_MAX_ROWS);
+        assert_eq!(hidden, 2);
+        assert!(
+            rows[..5].iter().all(|item| !item.done),
+            "open tasks come first: {:?}",
+            rows.iter()
+                .map(|i| (i.text.as_str(), i.done))
+                .collect::<Vec<_>>()
+        );
+
+        let small = [todo("only", false)];
+        let (all, none) = plan_popup_rows(&small);
+        assert_eq!(all.len(), 1);
+        assert_eq!(none, 0);
+    }
+
+    #[test]
+    fn plan_chip_follows_the_plan_without_a_linger() {
+        let now = Instant::now();
+        let mut strip = WidgetStrip::new();
+        let mut input = strip_input();
+        assert!(!strip.step(&input, now)[3]);
+
+        input.plan_items = vec![todo("a", false)];
+        assert!(strip.step(&input, now)[3], "a plan shows the chip at once");
+
+        // Finishing the last row drops the chip the same tick.
+        input.plan_items = vec![todo("a", true)];
+        assert!(
+            !strip.step(&input, now)[3],
+            "a finished plan hides the chip"
+        );
+
+        // No linger window: clearing the plan drops the chip the same tick.
+        input.plan_items.clear();
+        assert!(
+            !strip.step(&input, now)[3],
+            "the plan chip is not a transient that lingers"
+        );
         assert_eq!(strip.wake_in(now), None);
     }
 

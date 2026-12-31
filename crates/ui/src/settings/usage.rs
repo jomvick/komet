@@ -394,7 +394,7 @@ fn account_breakdown_rows(
 }
 
 pub enum UsageEvent {
-    Refreshed,
+    ReportLoaded(Box<UsageReport>),
 }
 
 impl EventEmitter<UsageEvent> for UsagePage {}
@@ -519,11 +519,11 @@ impl UsagePage {
         }
     }
 
-    /// Manual Refresh: probe fresh quotas and let the shell also refresh the
-    /// sidebar usage band.
+    /// Manual Refresh: probe fresh quotas; once the report arrives, the shell
+    /// receives `UsageEvent::ReportLoaded` and updates the sidebar rings from
+    /// the exact same payload (no racing second probe).
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.load("fresh", cx);
-        cx.emit(UsageEvent::Refreshed);
     }
 
     /// Keep the page moving while it is shown: reset countdowns, the even-burn
@@ -632,7 +632,9 @@ impl UsagePage {
                     if page.generation != generation {
                         return;
                     }
-                    page.apply(result);
+                    if let Some(report) = page.apply(result) {
+                        cx.emit(UsageEvent::ReportLoaded(Box::new(report)));
+                    }
                     cx.notify();
                 })
                 .ok();
@@ -646,7 +648,9 @@ impl UsagePage {
                     return;
                 }
                 page.loading = false;
-                page.apply(result);
+                if let Some(report) = page.apply(result) {
+                    cx.emit(UsageEvent::ReportLoaded(Box::new(report)));
+                }
                 cx.notify();
             })
             .ok();
@@ -654,13 +658,18 @@ impl UsagePage {
         cx.notify();
     }
 
-    fn apply(&mut self, result: Result<serde_json::Value, komet_rpc::RpcError>) {
+    fn apply(
+        &mut self,
+        result: Result<serde_json::Value, komet_rpc::RpcError>,
+    ) -> Option<UsageReport> {
         let previous = self.report.ready().cloned();
+        let mut loaded = None;
         self.report = match result.map_err(|err| err.to_string()).and_then(|value| {
             serde_json::from_value::<UsageReport>(value).map_err(|err| err.to_string())
         }) {
             Ok(report) => {
                 self.error = None;
+                loaded = Some(report.clone());
                 Loadable::Ready(report)
             }
             Err(message) if previous.is_some() => {
@@ -673,6 +682,7 @@ impl UsagePage {
             }
         };
         self.retarget_bars();
+        loaded
     }
 
     fn report_for(&self, harness: HarnessId) -> Option<&AgentUsageReport> {

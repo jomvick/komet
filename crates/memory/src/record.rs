@@ -47,6 +47,9 @@ pub enum MemoryItem {
     /// Catch-up finished replaying through `seq`: like [`Self::Checkpoint`]
     /// but also clears persisted gap markers at or below `seq`.
     Resume { chat_id: String, seq: u64 },
+    /// Persist an automatically observed advisory claim without blocking the
+    /// engine's journal publish path on SQLite.
+    UpsertClaim(crate::coord::PersistedClaim),
     /// Post-forget sweep, enqueued right after a `forget_*` commit: deletes
     /// any rows a straddling writer batch may have committed after the
     /// forget's own delete. Queue-ordered, so it runs after every record

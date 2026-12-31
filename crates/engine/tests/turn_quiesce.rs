@@ -129,7 +129,10 @@ impl Harness for FeedHarness {
         request: RunRequest,
         mut controls: RunControls,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
-        if request.prompt != self.main_prompt {
+        // The engine prepends `<komet-environment>` (and possibly a
+        // `<komet-memory>` block) to fresh-run prompts — the user's text is
+        // always the tail.
+        if !request.prompt.ends_with(self.main_prompt.as_str()) {
             // The auto-titler's side run: complete instantly with nothing.
             let events = vec![Ok(done(DoneStatus::Completed))];
             return Ok(futures::stream::iter(events).boxed());

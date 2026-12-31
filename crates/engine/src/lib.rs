@@ -49,6 +49,7 @@ pub mod usage_local;
 pub mod usage_pricing;
 pub mod usage_readers;
 pub mod usage_sources;
+pub mod vault;
 pub mod workspace_files;
 pub mod workspace_host;
 pub mod workspace_runtime;
@@ -406,6 +407,9 @@ impl EngineCore {
         // Agent → visible-Browser bridge (spec 2026-11-24): the MCP catalog
         // and the RPC surface share this handle.
         sessions.set_browser_bridge(Arc::new(crate::browser_bridge::BrowserBridge::new()));
+        // Encrypted credential vault for the built-in browser + Settings →
+        // Vault. Device-local (`{data_dir}/vault`), key in the OS keyring.
+        sessions.set_vault(Arc::new(crate::vault::VaultStore::open(data_dir)));
         let uploads = Uploads::from_root_with_fallback(
             profile.uploads_root(),
             legacy_uploads_root.as_deref(),

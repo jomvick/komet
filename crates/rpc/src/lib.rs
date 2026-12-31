@@ -117,6 +117,12 @@ pub mod methods {
     /// without it has nothing to offer, and an empty string would read as "the
     /// agent summarized nothing").
     pub const GET_COMPACTION_SUMMARY: &str = "GetCompactionSummary";
+    /// Trigger a Komet-managed session compaction: snapshots durable project
+    /// state into `komet-memory`, records a compaction boundary in the chat
+    /// doc, and resets the active context window for the next turn.
+    /// Params `{chatId}`. Reply `{status, compactionId, snapshotSaved,
+    /// snapshotFactId, tokensBefore}`.
+    pub const COMPACT_SESSION: &str = "CompactSession";
     /// Nudge every open room client to verify liveness NOW (window focus,
     /// app foregrounded). No params; IPC-only. Each room ignores the hint
     /// unless it has been broadcast-quiet ≥30s, so this is cheap to spam.
@@ -258,6 +264,20 @@ pub mod methods {
     pub const TEST_MCP_SERVER: &str = "TestMcpServer";
     pub const LIST_MCP_TOOLS: &str = "ListMcpTools";
     pub const WATCH_MCP_STATUS: &str = "WatchMcpStatus";
+    // Credential vault (built-in browser + Settings → Vault). Device-local
+    // like the MCP registry: the encrypted store and its OS-keyring master
+    // key live on this machine only. Replies carry login METADATA
+    // (VaultLoginMeta) — the password flows out solely via VaultRevealLogin,
+    // an explicit user action, and via VaultLoginsForUrl secret-free.
+    pub const VAULT_STATUS: &str = "VaultStatus";
+    pub const VAULT_LIST_LOGINS: &str = "VaultListLogins";
+    pub const VAULT_LOGINS_FOR_URL: &str = "VaultLoginsForUrl";
+    pub const VAULT_SAVE_LOGIN: &str = "VaultSaveLogin";
+    pub const VAULT_DELETE_LOGIN: &str = "VaultDeleteLogin";
+    pub const VAULT_REVEAL_LOGIN: &str = "VaultRevealLogin";
+    // Origin-checked secret release for browser autofill: the password only
+    // leaves the store when the page origin matches the saved site.
+    pub const VAULT_SECRET_FOR: &str = "VaultSecretFor";
     // Composio Platform sessions and connected accounts are local to the
     // device. Project API keys are accepted only on SaveComposioApiKey and
     // never returned by the RPC surface.

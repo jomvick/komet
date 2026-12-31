@@ -1,12 +1,12 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use gpui::{Context, EventEmitter, SharedString, Window, div, prelude::*, px, relative};
+use gpui::{Context, EventEmitter, SharedString, Window, div, prelude::*, px};
 
 use crate::icons;
 use crate::settings::widgets;
 use crate::theme::Theme;
-use crate::voice::{VoiceInstallProgress, VoiceModel};
+use crate::voice::{VoiceInstallProgress, VoiceLevels, VoiceModel};
 
 #[derive(Debug, Clone)]
 pub enum VoiceSettingsEvent {
@@ -26,7 +26,9 @@ pub struct VoiceSettingsPage {
     error: Option<String>,
     test_capture: Option<crate::voice::VoiceCapture>,
     test_started_at: Option<Instant>,
-    input_level: f32,
+    /// Sliding window of recent input levels — same `VoiceLevels` the
+    /// composer waveform uses, rendered as the settings vu-meter.
+    levels: VoiceLevels,
 }
 
 impl EventEmitter<VoiceSettingsEvent> for VoiceSettingsPage {}
@@ -43,7 +45,7 @@ impl VoiceSettingsPage {
             error: None,
             test_capture: None,
             test_started_at: None,
-            input_level: 0.0,
+            levels: VoiceLevels::default(),
         }
     }
 
@@ -123,7 +125,7 @@ impl VoiceSettingsPage {
             Ok(capture) => {
                 self.test_capture = Some(capture);
                 self.test_started_at = Some(Instant::now());
-                self.input_level = 0.0;
+                self.levels.clear();
                 self.error = None;
                 cx.notify();
                 cx.spawn(async move |this, cx| {
@@ -136,7 +138,7 @@ impl VoiceSettingsPage {
                                 let Some(capture) = this.test_capture.as_ref() else {
                                     return false;
                                 };
-                                this.input_level = capture.input_level();
+                                this.levels.push_rms(capture.input_level());
                                 let timed_out = this.test_started_at.is_some_and(|started| {
                                     started.elapsed() >= Duration::from_secs(10)
                                 });
@@ -165,7 +167,7 @@ impl VoiceSettingsPage {
     fn stop_mic_test(&mut self, cx: &mut Context<Self>) {
         self.test_capture = None;
         self.test_started_at = None;
-        self.input_level = 0.0;
+        self.levels.clear();
         cx.notify();
     }
 
@@ -189,7 +191,7 @@ impl Render for VoiceSettingsPage {
         let progress = self.progress;
         let error = self.error.clone();
         let test_active = self.test_capture.is_some();
-        let input_level = self.input_level;
+        let levels = self.levels.padded();
         let toggle_mic_test = cx.listener(|this, _, _, cx| this.toggle_mic_test(cx));
 
         let profiles =
@@ -462,17 +464,22 @@ impl Render for VoiceSettingsPage {
                                         .child(
                                             div()
                                                 .mt(px(8.0))
-                                                .h(px(5.0))
+                                                .h(px(20.0))
                                                 .w_full()
-                                                .rounded(px(3.0))
-                                                .bg(theme.surface_raised)
-                                                .child(
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_end()
+                                                .gap(px(3.0))
+                                                .overflow_hidden()
+                                                .children(levels.iter().map(|&level| {
                                                     div()
-                                                        .h_full()
-                                                        .rounded(px(3.0))
+                                                        .flex_none()
+                                                        .w(px(3.0))
+                                                        .h(px(3.0 + level * 15.0))
+                                                        .rounded_full()
                                                         .bg(theme.accent)
-                                                        .w(relative((input_level * 8.0).clamp(0.0, 1.0))),
-                                                ),
+                                                })),
                                         ),
                                 )
                                 .child(

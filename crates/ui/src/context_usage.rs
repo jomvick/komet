@@ -14,6 +14,8 @@ use komet_proto::{ContextUsageSource, ContextUsageStats, HarnessId, format_token
 use crate::popover;
 use crate::theme::Theme;
 
+gpui::actions!(context_usage, [CompactSession]);
+
 const RING_DIAMETER: f32 = 20.0;
 const RING_STROKE: f32 = 1.75;
 const ARC_SEGMENTS: u32 = 64;
@@ -242,7 +244,69 @@ pub fn render_context_popover(
                 )),
         )
         .child(usage_track(ratio, threshold, fill_color, theme))
-        .child(plain_row("Compacts at", compact_at, theme));
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .py(px(2.0))
+                .text_size(px(12.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .min_w_0()
+                        .child(div().text_color(theme.text_muted).child("Compacts at"))
+                        .child(
+                            div()
+                                .font_family(theme.font_mono.clone())
+                                .text_color(theme.text)
+                                .child(SharedString::from(compact_at)),
+                        ),
+                )
+                .child({
+                    let disabled = thread.in_progress;
+                    let label = if disabled { "Compacting…" } else { "Compact" };
+                    div()
+                        .id("context-compact-session")
+                        .flex_none()
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded(px(5.0))
+                        .border_1()
+                        .border_color(if disabled {
+                            theme.border
+                        } else {
+                            theme.border_strong
+                        })
+                        .bg(if disabled {
+                            theme.surface
+                        } else {
+                            theme.surface_raised
+                        })
+                        .text_size(px(11.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(if disabled {
+                            theme.text_faint
+                        } else {
+                            theme.text
+                        })
+                        .when(!disabled, |el| {
+                            el.cursor_pointer()
+                                .hover(|s| {
+                                    s.bg(theme.surface_raised_hover).border_color(theme.accent)
+                                })
+                                .on_click(move |_, window: &mut Window, cx: &mut App| {
+                                    window.dispatch_action(Box::new(CompactSession), cx);
+                                })
+                        })
+                        .child(label)
+                }),
+        );
 
     let mut root = div().flex().flex_col().child(header);
 

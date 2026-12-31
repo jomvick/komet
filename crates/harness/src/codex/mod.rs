@@ -66,7 +66,7 @@ use catalog::REASONING_LEVELS;
 use normalize::{
     ChildRoute, Phase, compacted_events, delta_text, item_id, item_type, map_item,
     notification_thread_id, plan_events, progress_events, route_child_notification,
-    turn_error_message, turn_id, usage_events, user_message_text,
+    subagent_activity_id, turn_error_message, turn_id, usage_events, user_message_text,
 };
 
 /// Locate the device's installed Codex CLI: `CODEX_EXECUTABLE`, then our own
@@ -1135,14 +1135,14 @@ async fn run_session(session: Session) {
                                         .get("agentPath")
                                         .and_then(Value::as_str)
                                         .unwrap_or("");
-                                    let call = item.get("id").and_then(Value::as_str).unwrap_or("");
+                                    let call = subagent_activity_id(&item);
                                     if !child.is_empty()
                                         && child != thread_id
                                         && path != "/root"
                                         && path != "/"
                                         && !call.is_empty()
                                     {
-                                        children.insert(child.to_owned(), call.to_owned());
+                                        children.insert(child.to_owned(), call);
                                     } else if child == thread_id || path == "/root" || path == "/" {
                                         // The root's own activity marker: no chip, no
                                         // registration — it is not a subagent.

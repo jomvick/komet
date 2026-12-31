@@ -78,6 +78,20 @@ pub(crate) fn item_id(params: &Value) -> String {
     str_field(params, &["itemId", "item_id"])
 }
 
+/// The parent chip id for a `subAgentActivity` item: the child thread, not the
+/// item's own id. Codex emits one marker per activity with a fresh item id
+/// (`started`, then `interacted`/`completed` markers) for the SAME child
+/// thread; keying the chip on the item id minted a new chip per marker and
+/// left the older ones stuck `running`.
+pub(crate) fn subagent_activity_id(item: &Value) -> String {
+    let thread = str_field(item, &["agentThreadId", "agent_thread_id"]);
+    if thread.is_empty() {
+        str_field(item, &["id"])
+    } else {
+        thread
+    }
+}
+
 /// `params.turn.id` on the turn/* lifecycle notifications.
 pub(crate) fn turn_id(params: &Value) -> String {
     params
@@ -405,7 +419,7 @@ pub(crate) fn map_item(phase: Phase, item: &Value) -> Vec<AgentEvent> {
                 .unwrap_or_else(|| "Agent".to_owned());
             tool_lifecycle(
                 phase,
-                id,
+                subagent_activity_id(item),
                 ToolCall::Unknown {
                     name,
                     input: Some(item.clone()),
@@ -827,16 +841,28 @@ mod tests {
         assert!(matches!(
             &started[0],
             AgentEvent::ToolCall { id, call: ToolCall::Unknown { name, .. } }
-                if id == "call_1" && name == "Agent: alpha"
+                if id == "child-1" && name == "Agent: alpha"
+        ));
+        // Every marker for the same child thread keys the SAME chip, even with
+        // its own fresh item id (real 0.146.x: call_… started, call_… interacted,
+        // subagent-completed-… completed).
+        let interacted = map_item(
+            Phase::Started,
+            &json!({"type": "subAgentActivity", "id": "call_2", "kind": "interacted",
+                    "agentThreadId": "child-1", "agentPath": "/root/alpha"}),
+        );
+        assert!(matches!(
+            &interacted[0],
+            AgentEvent::ToolCall { id, .. } if id == "child-1"
         ));
         let completed = map_item(
             Phase::Completed,
-            &json!({"type": "subAgentActivity", "id": "call_1", "kind": "completed",
+            &json!({"type": "subAgentActivity", "id": "subagent-completed-9", "kind": "completed",
                     "agentThreadId": "child-1", "agentPath": "/root/alpha"}),
         );
         assert!(matches!(
             completed.last(),
-            Some(AgentEvent::ToolResult { id, is_error: false, .. }) if id == "call_1"
+            Some(AgentEvent::ToolResult { id, is_error: false, .. }) if id == "child-1"
         ));
     }
 

@@ -556,6 +556,26 @@ impl SessionDoc {
         Ok(())
     }
 
+    /// Durable "compaction reset pending" marker (Komet-native CompactSession):
+    /// while set, dispatch must not resume ANY stored provider session — the
+    /// chat doc is the only resume source that survives an engine restart, so
+    /// the marker lives here too. Cleared when the replacement session's
+    /// `SessionStarted` lands.
+    pub fn compact_reset_pending(&self) -> bool {
+        matches!(
+            self.doc.get_map("meta").get("compactResetPending"),
+            Some(loro::ValueOrContainer::Value(LoroValue::Bool(true)))
+        )
+    }
+
+    pub fn set_compact_reset_pending(&self, pending: bool) -> Result<(), DocError> {
+        self.doc
+            .get_map("meta")
+            .insert("compactResetPending", pending)?;
+        self.doc.commit();
+        Ok(())
+    }
+
     pub fn active_provider(&self) -> Option<String> {
         match self.doc.get_map("meta").get("activeProvider") {
             Some(loro::ValueOrContainer::Value(LoroValue::String(value))) => {
