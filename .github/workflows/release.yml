@@ -78,6 +78,11 @@ jobs:
       - name: rust toolchain (rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: invalidate stale sherpa-onnx-sys cache
+        run: |
+          if [ ! -d target/release/sherpa-onnx-prebuilt ]; then
+            rm -rf target/release/build/sherpa-onnx-sys-* target/release/.fingerprint/sherpa-onnx-sys-*
+          fi
       - name: generate icons from master logo
         run: python3 scripts/gen-icons.py
       - name: package tarball
@@ -121,6 +126,11 @@ jobs:
       - name: rust toolchain (rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: invalidate stale sherpa-onnx-sys cache
+        run: |
+          if [ ! -d target/release/sherpa-onnx-prebuilt ]; then
+            rm -rf target/release/build/sherpa-onnx-sys-* target/release/.fingerprint/sherpa-onnx-sys-*
+          fi
       - name: generate icons from master logo
         run: |
           python3 -m pip install --quiet --user pillow==12.3.0 2>/dev/null \
@@ -189,6 +199,12 @@ jobs:
       - name: rust toolchain (rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: invalidate stale sherpa-onnx-sys cache
+        shell: bash
+        run: |
+          if [ ! -d target/release/sherpa-onnx-prebuilt ]; then
+            rm -rf target/release/build/sherpa-onnx-sys-* target/release/.fingerprint/sherpa-onnx-sys-*
+          fi
       - name: package windows
         shell: bash
         run: scripts/package-windows.sh

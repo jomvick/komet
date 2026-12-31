@@ -80,6 +80,14 @@ jobs:
       - name: rust toolchain (rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      # sherpa-onnx-sys extracts native libs into target/debug/sherpa-onnx-prebuilt/,
+      # which Swatinem/rust-cache does not preserve. If its build-script output was
+      # restored without those libs, clear its cached artifacts so build.rs re-runs.
+      - name: invalidate stale sherpa-onnx-sys cache
+        run: |
+          if [ ! -d target/debug/sherpa-onnx-prebuilt ]; then
+            rm -rf target/debug/build/sherpa-onnx-sys-* target/debug/.fingerprint/sherpa-onnx-sys-*
+          fi
       # Same list as the unit-tests job: the smoke builds `komet`, which links
       # gpui (fontconfig et al.) even in `headless` mode.
       - name: gpui system deps
