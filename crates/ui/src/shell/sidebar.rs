@@ -16,10 +16,10 @@ pub struct SidebarSessionRow {
     pub branch: Option<String>,
 }
 
-pub(super) fn nest_session_rows<T>(
+pub(super) fn nest_session_rows_tree<T>(
     rows: Vec<T>,
     identity: impl Fn(&T) -> (String, Option<String>),
-) -> Vec<T> {
+) -> Vec<(T, bool, bool)> {
     use std::collections::{HashMap, HashSet};
 
     let known: HashSet<String> = rows.iter().map(|row| identity(row).0).collect();
@@ -36,34 +36,168 @@ pub(super) fn nest_session_rows<T>(
 
     fn append<T>(
         row: T,
+        is_child: bool,
+        is_last_child: bool,
         children: &mut HashMap<String, Vec<T>>,
         identity: &impl Fn(&T) -> (String, Option<String>),
-        output: &mut Vec<T>,
+        output: &mut Vec<(T, bool, bool)>,
     ) {
         let (id, _) = identity(&row);
-        output.push(row);
+        output.push((row, is_child, is_last_child));
         if let Some(nested) = children.remove(&id) {
-            for child in nested {
-                append(child, children, identity, output);
+            let total = nested.len();
+            for (index, child) in nested.into_iter().enumerate() {
+                append(child, true, index + 1 == total, children, identity, output);
             }
         }
     }
 
     let mut output = Vec::with_capacity(known.len());
     for row in roots {
-        append(row, &mut children, &identity, &mut output);
+        append(row, false, false, &mut children, &identity, &mut output);
     }
     // Malformed cycles are not expected from Komet-created chats; keep their
     // rows visible rather than making the sidebar lose them.
     for rows in children.into_values() {
-        output.extend(rows);
+        for row in rows {
+            output.push((row, false, false));
+        }
     }
     output
 }
 
+/// Hide nested child rows whose ancestor is in `collapsed`, preserving the
+/// order and `is_last_child` flags of visible siblings. Reuses the same
+/// double-click `collapsed_subagents` state as virtual subagent rows.
+pub(super) fn hide_collapsed_children<T>(
+    rows: Vec<(T, bool, bool)>,
+    collapsed: &std::collections::HashSet<String>,
+    identity: impl Fn(&T) -> (String, Option<String>),
+) -> Vec<(T, bool, bool)> {
+    if collapsed.is_empty() {
+        return rows;
+    }
+    let mut hidden: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(rows.len());
+    for (row, is_child, is_last_child) in rows {
+        let (id, parent) = identity(&row);
+        let parent_hidden = is_child
+            && parent
+                .as_deref()
+                .is_some_and(|p| collapsed.contains(p) || hidden.contains(p));
+        if parent_hidden {
+            hidden.insert(id);
+            continue;
+        }
+        out.push((row, is_child, is_last_child));
+    }
+    out
+}
+
+#[cfg(test)]
+pub(super) fn nest_session_rows<T>(
+    rows: Vec<T>,
+    identity: impl Fn(&T) -> (String, Option<String>),
+) -> Vec<T> {
+    nest_session_rows_tree(rows, identity)
+        .into_iter()
+        .map(|(row, _, _)| row)
+        .collect()
+}
+
+/// Human-readable session title for sidebar rows. Orchestrator and delegated
+/// child chats keep an internal prefix (`orchestrator:<run_id>:<task_id> ...`
+/// or `Delegated: ...`) in `chat.title` for deduplication; strip that prefix
+/// and any leading `Task <id>` boilerplate so the row displays the session's
+/// description.
+pub(super) fn display_session_title(chat: &komet_proto::Chat) -> String {
+    let raw = chat.title.as_deref().unwrap_or("New session").trim();
+    if chat.parent_chat_id.is_none() {
+        return if raw.is_empty() {
+            "New session".to_string()
+        } else {
+            raw.to_string()
+        };
+    }
+    let stripped = if let Some(rest) = raw.strip_prefix("orchestrator:") {
+        rest.split_once(char::is_whitespace)
+            .map(|(_, body)| body.trim_start())
+            .unwrap_or(raw)
+    } else if let Some(rest) = raw.strip_prefix("Delegated:") {
+        rest.trim_start()
+    } else {
+        raw
+    };
+    let stripped = if let Some(rest) = stripped.strip_prefix("Task ") {
+        rest.split_once(char::is_whitespace)
+            .map(|(_, body)| body.trim_start())
+            .filter(|body| !body.is_empty())
+            .unwrap_or(stripped)
+    } else {
+        stripped
+    };
+    let cleaned = stripped.trim();
+    if cleaned.is_empty() {
+        "Delegated task".to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+/// Drawn tree-branch gutter (`├─` / `└─`) shared by nested orchestrator child
+/// sessions and virtual subagent rows.
+fn branch_gutter(is_last: bool, row_height: f32, color: gpui::Hsla) -> AnyElement {
+    let center_y = row_height / 2.0;
+    let vertical_h = if is_last { center_y } else { row_height };
+    div()
+        .relative()
+        .w(px(16.0))
+        .h_full()
+        .flex_none()
+        .child(
+            div()
+                .absolute()
+                .left(px(5.0))
+                .top(px(0.0))
+                .w(px(1.0))
+                .h(px(vertical_h))
+                .bg(color),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(px(5.0))
+                .top(px(center_y))
+                .w(px(9.0))
+                .h(px(1.0))
+                .bg(color),
+        )
+        .into_any_element()
+}
+
+/// Provider brand icon for nested tree rows, falling back to a status dot if
+/// the harness is unknown.
+fn provider_or_dot(
+    harness: Option<komet_proto::HarnessId>,
+    fallback_tint: gpui::Hsla,
+) -> AnyElement {
+    match harness.map(crate::pickers::harness_brand_icon) {
+        Some((path, tint)) => icon(path)
+            .size(px(12.0))
+            .flex_none()
+            .text_color(tint.unwrap_or(fallback_tint))
+            .into_any_element(),
+        None => div()
+            .flex_none()
+            .size(px(6.0))
+            .rounded_full()
+            .bg(fallback_tint)
+            .into_any_element(),
+    }
+}
+
 /// Estimated height of one virtual subagent row (FLIP list + branch gutter).
 pub(super) const SUBAGENT_ROW_HEIGHT: f32 = 46.0;
-const SUBAGENT_GUTTER_CENTER_Y: f32 = SUBAGENT_ROW_HEIGHT / 2.0;
 
 /// Subagent rows to nest under `chat_id`: only the selected session owns the
 /// loaded transcript, so every other chat gets none. Each entry carries
@@ -257,6 +391,122 @@ mod tests {
         assert_eq!(bg, rest);
         assert_eq!(hover_bg, rest);
     }
+
+    #[test]
+    fn nest_session_rows_tree_marks_children_and_last_child() {
+        let rows = vec![
+            Row {
+                id: "parent",
+                parent: None,
+            },
+            Row {
+                id: "child-1",
+                parent: Some("parent"),
+            },
+            Row {
+                id: "child-2",
+                parent: Some("parent"),
+            },
+            Row {
+                id: "orphan",
+                parent: Some("missing"),
+            },
+        ];
+        let nested = super::nest_session_rows_tree(rows, |row| {
+            (row.id.to_string(), row.parent.map(str::to_string))
+        });
+        assert_eq!(
+            nested
+                .iter()
+                .map(|(row, is_child, is_last)| (row.id, *is_child, *is_last))
+                .collect::<Vec<_>>(),
+            vec![
+                ("parent", false, false),
+                ("child-1", true, false),
+                ("child-2", true, true),
+                ("orphan", false, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn display_session_title_strips_orchestrator_and_delegated_prefixes() {
+        let chat = |title: &str, parent: Option<&str>| komet_proto::Chat {
+            id: "c1".into(),
+            device_id: "d1".into(),
+            title: Some(title.into()),
+            archived: false,
+            pinned: false,
+            cwd: None,
+            branch: None,
+            checkout_id: None,
+            config: None,
+            last_message_preview: None,
+            last_message_at: None,
+            created_at: chrono::Utc::now(),
+            harness_session_id: None,
+            harness_session_cwd: None,
+            space_id: None,
+            last_seen_at: None,
+            room_gen: None,
+            parent_chat_id: parent.map(str::to_string),
+        };
+        assert_eq!(
+            super::display_session_title(&chat(
+                "orchestrator:ff4a8473-cdb5-4c00:t1 Task t1\nImplement sidebar tree view",
+                Some("parent"),
+            )),
+            "Implement sidebar tree view"
+        );
+        assert_eq!(
+            super::display_session_title(&chat(
+                "orchestrator:ff4a8473-cdb5-4c00:t2 Fix auth timeout",
+                Some("parent"),
+            )),
+            "Fix auth timeout"
+        );
+        assert_eq!(
+            super::display_session_title(&chat("Delegated: Audit billing", Some("parent"))),
+            "Audit billing"
+        );
+        assert_eq!(
+            super::display_session_title(&chat("Push All Changes to PR", None)),
+            "Push All Changes to PR"
+        );
+    }
+
+    #[test]
+    fn hide_collapsed_children_hides_collapsed_parent_descendants() {
+        let rows = vec![
+            Row {
+                id: "parent",
+                parent: None,
+            },
+            Row {
+                id: "child-1",
+                parent: Some("parent"),
+            },
+            Row {
+                id: "grandchild",
+                parent: Some("child-1"),
+            },
+            Row {
+                id: "other",
+                parent: None,
+            },
+        ];
+        let nested = super::nest_session_rows_tree(rows, |row| {
+            (row.id.to_string(), row.parent.map(str::to_string))
+        });
+        let collapsed = std::collections::HashSet::from(["parent".to_string()]);
+        let visible = super::hide_collapsed_children(nested, &collapsed, |row| {
+            (row.id.to_string(), row.parent.map(str::to_string))
+        });
+        assert_eq!(
+            visible.iter().map(|(r, _, _)| r.id).collect::<Vec<_>>(),
+            vec!["parent", "other"]
+        );
+    }
 }
 
 impl Shell {
@@ -278,10 +528,11 @@ impl Shell {
     }
 
     /// One virtual subagent row nested under its parent session: a drawn
-    /// branch gutter, status dot, title and live status line.
+    /// branch gutter, provider logo, title and live status line.
     pub(super) fn render_subagent_sidebar_row(
         &self,
         row: &crate::transcript::SubagentRowData,
+        harness: Option<komet_proto::HarnessId>,
         selected: bool,
         is_last: bool,
         theme: &Theme,
@@ -317,11 +568,6 @@ impl Shell {
         };
         let (row_bg, hover_bg) = subagent_row_backgrounds(selected, rest_bg, hover);
         let rest_text = if selected { text } else { text.opacity(0.8) };
-        let vertical_h = if is_last {
-            SUBAGENT_GUTTER_CENTER_Y
-        } else {
-            SUBAGENT_ROW_HEIGHT
-        };
 
         div()
             .id(SharedString::from(format!("sidebar-subagent-{spawn_id}")))
@@ -334,31 +580,7 @@ impl Shell {
                 cx.stop_propagation();
                 this.open_subagent_tab(&click_row, cx);
             }))
-            .child(
-                div()
-                    .relative()
-                    .w(px(16.0))
-                    .h_full()
-                    .flex_none()
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(5.0))
-                            .top(px(0.0))
-                            .w(px(1.0))
-                            .h(px(vertical_h))
-                            .bg(branch_color),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(5.0))
-                            .top(px(SUBAGENT_GUTTER_CENTER_Y))
-                            .w(px(9.0))
-                            .h(px(1.0))
-                            .bg(branch_color),
-                    ),
-            )
+            .child(branch_gutter(is_last, SUBAGENT_ROW_HEIGHT, branch_color))
             .child(
                 div()
                     .flex_1()
@@ -385,7 +607,7 @@ impl Shell {
                             .flex_row()
                             .items_center()
                             .gap(px(6.0))
-                            .child(div().flex_none().size(px(6.0)).rounded_full().bg(tint))
+                            .child(provider_or_dot(harness, theme.text_muted))
                             .child(
                                 div()
                                     .flex_1()
@@ -404,6 +626,172 @@ impl Shell {
                             .line_height(px(13.0))
                             .text_color(tint)
                             .child(SharedString::from(status_label)),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// One nested orchestrator / delegated child session row using the same
+    /// tree-branch architecture as virtual subagent rows: drawn gutter,
+    /// provider logo, session description, spinner-only Working indicator, and
+    /// branch/status subline.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_child_chat_sidebar_row(
+        &self,
+        id: String,
+        title: SharedString,
+        time_ago: SharedString,
+        branch: Option<SharedString>,
+        harness: Option<komet_proto::HarnessId>,
+        status: komet_proto::ChatIndicator,
+        selected: bool,
+        is_last: bool,
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let status_color = spaces::status_dot_color(status, theme);
+        let branch_color = theme.accent.opacity(0.45);
+        let (hover, text) = (theme.glass_hover(), theme.text);
+        let subline = theme.text_muted.opacity(0.5);
+        let rest_bg = if selected {
+            crate::theme::wash(0.085)
+        } else {
+            crate::theme::wash(0.0)
+        };
+        let (row_bg, hover_bg) = subagent_row_backgrounds(selected, rest_bg, hover);
+        let rest_text = if selected { text } else { text.opacity(0.8) };
+        let select_id = id.clone();
+        let menu_id = id.clone();
+
+        let status_glyph: AnyElement = match status {
+            komet_proto::ChatIndicator::Working => {
+                crate::loaders::dot_ring_spinner(10.0, status_color, cx.entity_id(), window, cx)
+            }
+            komet_proto::ChatIndicator::Completed => icon(icons::CHECK)
+                .size(px(11.0))
+                .flex_none()
+                .text_color(status_color)
+                .into_any_element(),
+            komet_proto::ChatIndicator::AwaitingInput | komet_proto::ChatIndicator::Errored => {
+                div()
+                    .size(px(6.0))
+                    .flex_none()
+                    .rounded_full()
+                    .bg(status_color)
+                    .into_any_element()
+            }
+            komet_proto::ChatIndicator::Idle => div()
+                .flex_none()
+                .text_size(px(10.0))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(subline)
+                .child(time_ago.clone())
+                .into_any_element(),
+        };
+
+        let status_subtext: Option<(&'static str, gpui::Hsla)> = match status {
+            komet_proto::ChatIndicator::Completed => Some(("Done", status_color)),
+            komet_proto::ChatIndicator::Errored => Some(("Failed", status_color)),
+            komet_proto::ChatIndicator::AwaitingInput => Some(("Input", status_color)),
+            komet_proto::ChatIndicator::Working | komet_proto::ChatIndicator::Idle => None,
+        };
+
+        div()
+            .id(SharedString::from(format!("sidebar-child-chat-{id}")))
+            .h(px(SUBAGENT_ROW_HEIGHT))
+            .flex()
+            .flex_row()
+            .items_center()
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                cx.stop_propagation();
+                if event.click_count() >= 2 {
+                    this.toggle_subagents_collapsed(select_id.clone(), cx);
+                } else {
+                    this.open_chat(select_id.clone(), cx);
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    this.chat_menu.open((menu_id.clone(), event.position));
+                    cx.notify();
+                }),
+            )
+            .child(branch_gutter(is_last, SUBAGENT_ROW_HEIGHT, branch_color))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(if selected {
+                        crate::theme::hairline(0.16)
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .px(px(Theme::SPACE_SM))
+                    .py(px(6.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .bg(row_bg)
+                    .hover(|s| s.bg(hover_bg))
+                    .text_color(rest_text)
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(provider_or_dot(harness, theme.text_muted))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .line_height(px(16.0))
+                                    .child(title),
+                            )
+                            .child(div().flex_none().flex().items_center().child(status_glyph)),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .when_some(branch, |el, branch| {
+                                el.child(
+                                    icon(icons::GIT_BRANCH)
+                                        .size(px(10.5))
+                                        .flex_none()
+                                        .text_color(subline),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(10.5))
+                                        .line_height(px(13.0))
+                                        .text_color(subline)
+                                        .child(branch),
+                                )
+                            })
+                            .when_some(status_subtext, |el, (label, color)| {
+                                el.child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(10.5))
+                                        .line_height(px(13.0))
+                                        .text_color(color)
+                                        .child(SharedString::from(label)),
+                                )
+                            }),
                     ),
             )
             .into_any_element()
@@ -608,6 +996,7 @@ impl Shell {
         space_name: SharedString,
         branch: Option<SharedString>,
         harness: Option<komet_proto::HarnessId>,
+        orchestrator_planner: Option<komet_proto::HarnessId>,
         status: komet_proto::ChatIndicator,
         selected: bool,
         archived: bool,
@@ -625,7 +1014,7 @@ impl Shell {
         let corner_hovered = self.chat_status_hover.as_deref() == Some(id.as_str());
         let status_color = spaces::status_dot_color(status, theme);
         let status_label: Option<&'static str> = match status {
-            komet_proto::ChatIndicator::Working => Some("Working"),
+            komet_proto::ChatIndicator::Working => None,
             komet_proto::ChatIndicator::AwaitingInput => Some("Input"),
             komet_proto::ChatIndicator::Errored => Some("Failed"),
             komet_proto::ChatIndicator::Completed => Some("Done"),
@@ -671,52 +1060,47 @@ impl Shell {
                 )
                 .into_any_element()
         } else {
-            match status_label {
-                Some(label) => {
-                    // Glyph slot: Working spins a dot ring (Hoplite-style),
-                    // Done wears the check, every other status a dot.
-                    let glyph: AnyElement = if status == komet_proto::ChatIndicator::Working {
-                        crate::loaders::dot_ring_spinner(
-                            10.0,
-                            status_color,
-                            cx.entity_id(),
-                            window,
-                            cx,
-                        )
-                    } else if status == komet_proto::ChatIndicator::Completed {
-                        icon(icons::CHECK)
-                            .size(px(11.0))
-                            .flex_none()
-                            .text_color(status_color)
-                            .into_any_element()
-                    } else {
-                        div()
-                            .size(px(6.0))
-                            .flex_none()
-                            .rounded_full()
-                            .bg(status_color)
-                            .into_any_element()
-                    };
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(4.0))
-                        .child(glyph)
-                        .child(
-                            div()
-                                .text_size(px(10.0))
-                                .font_weight(gpui::FontWeight::MEDIUM)
+            if status == komet_proto::ChatIndicator::Working {
+                // Working shows only the spinning dot-ring animation (no label).
+                crate::loaders::dot_ring_spinner(10.0, status_color, cx.entity_id(), window, cx)
+            } else {
+                match status_label {
+                    Some(label) => {
+                        let glyph: AnyElement = if status == komet_proto::ChatIndicator::Completed {
+                            icon(icons::CHECK)
+                                .size(px(11.0))
+                                .flex_none()
                                 .text_color(status_color)
-                                .child(SharedString::from(label)),
-                        )
-                        .into_any_element()
+                                .into_any_element()
+                        } else {
+                            div()
+                                .size(px(6.0))
+                                .flex_none()
+                                .rounded_full()
+                                .bg(status_color)
+                                .into_any_element()
+                        };
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(glyph)
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(status_color)
+                                    .child(SharedString::from(label)),
+                            )
+                            .into_any_element()
+                    }
+                    None => div()
+                        .text_size(px(10.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .child(time_ago.clone())
+                        .into_any_element(),
                 }
-                None => div()
-                    .text_size(px(10.0))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .child(time_ago.clone())
-                    .into_any_element(),
             }
         };
         // One stable wrapper across both states (identity keeps the hover
@@ -864,7 +1248,9 @@ impl Shell {
                     .items_center()
                     .gap(px(4.0))
                     .when_some(
-                        harness.map(crate::pickers::harness_brand_icon),
+                        orchestrator_planner
+                            .map(crate::pickers::harness_brand_icon)
+                            .or_else(|| harness.map(crate::pickers::harness_brand_icon)),
                         |el, (path, tint)| {
                             el.child(
                                 icon(path)

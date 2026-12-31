@@ -24,12 +24,16 @@ impl Shell {
                 .filter(|(_, chat)| chat.space_id.is_none())
                 .map(|(status, chat)| (status, chat.clone()))
                 .collect::<Vec<_>>();
-            let threads = super::nest_session_rows(threads, |(_, chat)| {
+            let threads = super::nest_session_rows_tree(threads, |(_, chat)| {
                 (chat.id.clone(), chat.parent_chat_id.clone())
             });
             (threads, state.selected_chat.clone())
         };
         let total = threads.len();
+        let threads =
+            super::hide_collapsed_children(threads, &self.collapsed_subagents, |(_, chat)| {
+                (chat.id.clone(), chat.parent_chat_id.clone())
+            });
         let expanded = self.settings.threads_expanded;
         let show_all = self.show_all_sessions.contains("__threads__");
         let visible = if show_all {
@@ -139,37 +143,55 @@ impl Shell {
         let mut rows = div().flex().flex_col().gap(px(2.0)).pb(px(Theme::SPACE_SM));
         let subagents = self.transcript.read(cx).subagent_rows_all(cx);
         let active_subagent = self.active_subagent(cx);
-        for (status, chat) in threads.into_iter().take(visible) {
+        for ((status, chat), is_child, is_last_child) in threads.into_iter().take(visible) {
             let time_ago: SharedString =
                 format_time_ago(chat.last_message_at.unwrap_or(chat.created_at), now).into();
             let harness = chat.config.as_ref().map(|config| config.harness);
-            let title = chat.title.clone().unwrap_or_else(|| "New session".into());
-            let title = if chat.parent_chat_id.is_some() {
-                format!("↳ {title}")
+            let orchestrator_planner = chat
+                .config
+                .as_ref()
+                .and_then(|config| config.orchestrator.as_ref())
+                .map(|orchestrator| orchestrator.planner.harness);
+            let title = super::display_session_title(&chat);
+            let branch = chat
+                .branch
+                .as_deref()
+                .map(str::trim)
+                .filter(|branch| !branch.is_empty())
+                .map(SharedString::from);
+            let is_selected = selected.as_deref() == Some(chat.id.as_str());
+            if is_child {
+                rows = rows.child(self.render_child_chat_sidebar_row(
+                    chat.id.clone(),
+                    transcript::single_line(&title).into(),
+                    time_ago,
+                    branch,
+                    harness,
+                    status,
+                    is_selected,
+                    is_last_child,
+                    theme,
+                    window,
+                    cx,
+                ));
             } else {
-                title
-            };
-            rows = rows.child(
-                self.render_chat_row(
+                rows = rows.child(self.render_chat_row(
                     chat.id.clone(),
                     transcript::single_line(&title).into(),
                     time_ago,
                     "Thread".into(),
-                    chat.branch
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|branch| !branch.is_empty())
-                        .map(SharedString::from),
+                    branch,
                     harness,
+                    orchestrator_planner,
                     status,
-                    selected.as_deref() == Some(chat.id.as_str()),
+                    is_selected,
                     false,
                     chat.pinned,
                     theme,
                     window,
                     cx,
-                ),
-            );
+                ));
+            }
             let chat_id = chat.id.clone();
             if super::sidebar_subagents_shown(
                 status,
@@ -188,6 +210,7 @@ impl Shell {
                             });
                     rows = rows.child(self.render_subagent_sidebar_row(
                         subagent,
+                        harness,
                         is_selected,
                         is_last,
                         theme,
@@ -1100,11 +1123,14 @@ impl Shell {
                 rows
             }
         };
-        let rows = super::nest_session_rows(rows, |row| {
+        let rows = super::nest_session_rows_tree(rows, |row| {
             (row.chat.id.clone(), row.chat.parent_chat_id.clone())
         });
         let selected = self.state.read(cx).selected_chat.clone();
         let total = rows.len();
+        let rows = super::hide_collapsed_children(rows, &self.collapsed_subagents, |row| {
+            (row.chat.id.clone(), row.chat.parent_chat_id.clone())
+        });
         let flat_key = filter.unwrap_or_else(|| "__flat__".to_string());
         let expanded = self.show_all_sessions.contains(&flat_key);
         let visible_limit = if expanded {
@@ -1115,42 +1141,58 @@ impl Shell {
         let subagents = self.transcript.read(cx).subagent_rows_all(cx);
         let active_subagent = self.active_subagent(cx);
         let mut out: Vec<(String, f32, AnyElement)> = Vec::new();
-        for row in rows.into_iter().take(visible_limit) {
+        for (row, is_child, is_last_child) in rows.into_iter().take(visible_limit) {
             let time_ago: SharedString =
                 format_time_ago(row.chat.last_message_at.unwrap_or(row.chat.created_at), now)
                     .into();
             let is_selected = selected.as_deref() == Some(row.chat.id.as_str());
-            let height = super::CHAT_ROW_HEIGHT;
             let harness = row.chat.config.as_ref().map(|c| c.harness);
-            let element = self.render_chat_row(
-                row.chat.id.clone(),
-                transcript::single_line(&if row.chat.parent_chat_id.is_some() {
-                    format!(
-                        "↳ {}",
-                        row.chat
-                            .title
-                            .clone()
-                            .unwrap_or_else(|| "New session".into())
-                    )
-                } else {
-                    row.chat
-                        .title
-                        .clone()
-                        .unwrap_or_else(|| "New session".into())
-                })
-                .into(),
-                time_ago,
-                row.folder.into(),
-                row.branch.map(SharedString::from),
-                harness,
-                row.status,
-                is_selected,
-                false,
-                row.chat.pinned,
-                theme,
-                window,
-                cx,
-            );
+            let orchestrator_planner = row
+                .chat
+                .config
+                .as_ref()
+                .and_then(|c| c.orchestrator.as_ref())
+                .map(|orchestrator| orchestrator.planner.harness);
+            let title: SharedString =
+                transcript::single_line(&super::display_session_title(&row.chat)).into();
+            let (height, element) = if is_child {
+                (
+                    super::SUBAGENT_ROW_HEIGHT,
+                    self.render_child_chat_sidebar_row(
+                        row.chat.id.clone(),
+                        title,
+                        time_ago,
+                        row.branch.map(SharedString::from),
+                        harness,
+                        row.status,
+                        is_selected,
+                        is_last_child,
+                        theme,
+                        window,
+                        cx,
+                    ),
+                )
+            } else {
+                (
+                    super::CHAT_ROW_HEIGHT,
+                    self.render_chat_row(
+                        row.chat.id.clone(),
+                        title,
+                        time_ago,
+                        row.folder.into(),
+                        row.branch.map(SharedString::from),
+                        harness,
+                        orchestrator_planner,
+                        row.status,
+                        is_selected,
+                        false,
+                        row.chat.pinned,
+                        theme,
+                        window,
+                        cx,
+                    ),
+                )
+            };
             out.push((format!("c:{}", row.chat.id), height, element));
             if super::sidebar_subagents_shown(
                 row.status,
@@ -1169,7 +1211,14 @@ impl Shell {
                     out.push((
                         id,
                         super::SUBAGENT_ROW_HEIGHT,
-                        self.render_subagent_sidebar_row(subagent, is_selected, is_last, theme, cx),
+                        self.render_subagent_sidebar_row(
+                            subagent,
+                            harness,
+                            is_selected,
+                            is_last,
+                            theme,
+                            cx,
+                        ),
                     ));
                 }
             }
@@ -1390,12 +1439,12 @@ impl Shell {
         let time_ago: SharedString =
             format_time_ago(chat.last_message_at.unwrap_or(chat.created_at), now).into();
         let harness = chat.config.as_ref().map(|config| config.harness);
-        let title = chat.title.clone().unwrap_or_else(|| "New session".into());
-        let title = if chat.parent_chat_id.is_some() {
-            format!("↳ {title}")
-        } else {
-            title
-        };
+        let orchestrator_planner = chat
+            .config
+            .as_ref()
+            .and_then(|config| config.orchestrator.as_ref())
+            .map(|orchestrator| orchestrator.planner.harness);
+        let title = super::display_session_title(&chat);
         self.render_chat_row(
             chat.id.clone(),
             transcript::single_line(&title).into(),
@@ -1403,6 +1452,7 @@ impl Shell {
             folder.into(),
             branch.map(SharedString::from),
             harness,
+            orchestrator_planner,
             status,
             is_selected,
             false,
@@ -1426,10 +1476,14 @@ impl Shell {
 
         // Collect all needed data from state while holding read lock.
         type SessionEntry = (
-            komet_proto::ChatIndicator,
-            komet_proto::Chat,
-            String,
-            Option<String>,
+            (
+                komet_proto::ChatIndicator,
+                komet_proto::Chat,
+                String,
+                Option<String>,
+            ),
+            bool,
+            bool,
         );
         struct SpaceGroup {
             id: String,
@@ -1478,7 +1532,7 @@ impl Shell {
                             (status, chat, folder, branch)
                         })
                         .collect();
-                    let sessions = super::nest_session_rows(sessions, |(_, chat, _, _)| {
+                    let sessions = super::nest_session_rows_tree(sessions, |(_, chat, _, _)| {
                         (chat.id.clone(), chat.parent_chat_id.clone())
                     });
                     SpaceGroup {
@@ -1501,20 +1555,44 @@ impl Shell {
             let selected_session = groups
                 .into_iter()
                 .flat_map(|group| group.sessions)
-                .find(|(_, chat, _, _)| selected.as_deref() == Some(chat.id.as_str()));
-            if let Some((status, chat, folder, branch)) = selected_session {
+                .find(|((_, chat, _, _), _, _)| selected.as_deref() == Some(chat.id.as_str()));
+            if let Some(((status, chat, folder, branch), is_child, is_last_child)) =
+                selected_session
+            {
                 let selected_id = selected.as_deref().unwrap_or_default();
-                elements.push(self.render_grouped_session_row(
-                    status,
-                    chat,
-                    folder,
-                    branch,
-                    selected.as_deref(),
-                    now,
-                    theme,
-                    window,
-                    cx,
-                ));
+                let harness = chat.config.as_ref().map(|c| c.harness);
+                if is_child {
+                    let time_ago: SharedString =
+                        format_time_ago(chat.last_message_at.unwrap_or(chat.created_at), now)
+                            .into();
+                    let title: SharedString =
+                        transcript::single_line(&super::display_session_title(&chat)).into();
+                    elements.push(self.render_child_chat_sidebar_row(
+                        chat.id.clone(),
+                        title,
+                        time_ago,
+                        branch.map(SharedString::from),
+                        harness,
+                        status,
+                        true,
+                        is_last_child,
+                        theme,
+                        window,
+                        cx,
+                    ));
+                } else {
+                    elements.push(self.render_grouped_session_row(
+                        status,
+                        chat,
+                        folder,
+                        branch,
+                        selected.as_deref(),
+                        now,
+                        theme,
+                        window,
+                        cx,
+                    ));
+                }
                 if super::sidebar_subagents_shown(
                     status,
                     &subagents,
@@ -1530,6 +1608,7 @@ impl Shell {
                             });
                         elements.push(self.render_subagent_sidebar_row(
                             subagent,
+                            harness,
                             is_selected,
                             is_last,
                             theme,
@@ -1581,19 +1660,49 @@ impl Shell {
                     MAX_VISIBLE_SESSIONS
                 };
                 let mut rows_div = div().flex().flex_col().gap(px(2.0)).pb(px(4.0));
-                for (status, chat, folder, branch) in group.sessions.into_iter().take(visible) {
+                let visible_sessions = super::hide_collapsed_children(
+                    group.sessions,
+                    &self.collapsed_subagents,
+                    |(_, chat, _, _)| (chat.id.clone(), chat.parent_chat_id.clone()),
+                );
+                for ((status, chat, folder, branch), is_child, is_last_child) in
+                    visible_sessions.into_iter().take(visible)
+                {
                     let chat_id = chat.id.clone();
-                    let element = self.render_grouped_session_row(
-                        status,
-                        chat,
-                        folder,
-                        branch,
-                        selected.as_deref(),
-                        now,
-                        theme,
-                        window,
-                        cx,
-                    );
+                    let harness = chat.config.as_ref().map(|c| c.harness);
+                    let element = if is_child {
+                        let time_ago: SharedString =
+                            format_time_ago(chat.last_message_at.unwrap_or(chat.created_at), now)
+                                .into();
+                        let title: SharedString =
+                            transcript::single_line(&super::display_session_title(&chat)).into();
+                        let is_selected = selected.as_deref() == Some(chat_id.as_str());
+                        self.render_child_chat_sidebar_row(
+                            chat.id.clone(),
+                            title,
+                            time_ago,
+                            branch.map(SharedString::from),
+                            harness,
+                            status,
+                            is_selected,
+                            is_last_child,
+                            theme,
+                            window,
+                            cx,
+                        )
+                    } else {
+                        self.render_grouped_session_row(
+                            status,
+                            chat,
+                            folder,
+                            branch,
+                            selected.as_deref(),
+                            now,
+                            theme,
+                            window,
+                            cx,
+                        )
+                    };
                     rows_div = rows_div.child(element);
                     if super::sidebar_subagents_shown(
                         status,
@@ -1612,6 +1721,7 @@ impl Shell {
                                     });
                             rows_div = rows_div.child(self.render_subagent_sidebar_row(
                                 subagent,
+                                harness,
                                 is_selected,
                                 is_last,
                                 theme,
