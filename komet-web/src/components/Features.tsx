@@ -73,7 +73,7 @@ export default function Features({ locale }: { locale: Locale }) {
   const [engine, agents, history, keyboard, local, sync] = features;
 
   return (
-    <section className="relative left-1/2 w-screen -translate-x-1/2 px-5 py-20 md:px-10 md:py-28">
+    <section id="features" className="relative left-1/2 w-screen -translate-x-1/2 scroll-mt-16 px-5 py-20 md:px-10 md:py-28">
       <div className="mx-auto max-w-[1280px]">
         <div className="mb-9 max-w-2xl">
           <div className="font-mono text-[11px] tracking-[0.14em] text-muted-foreground/80 uppercase">

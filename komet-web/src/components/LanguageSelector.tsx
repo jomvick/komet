@@ -29,7 +29,7 @@ export default function LanguageSelector({ locale }: { locale: Locale }) {
         aria-label={t(locale, "Your language")}
         value={locale}
         onChange={(event) => selectLanguage(event.target.value as Locale)}
-        className="cursor-pointer rounded-md border border-border bg-background px-2 py-1 text-xs text-muted-foreground hover:text-foreground"
+        className="cursor-pointer rounded-md border border-white/15 bg-black/25 px-2.5 py-1 text-xs text-white/80 backdrop-blur-sm transition-colors hover:border-white/30 hover:text-white"
       >
         <option value="en">{t(locale, "English")}</option>
         <option value="fr">{t(locale, "French")}</option>

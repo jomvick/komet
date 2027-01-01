@@ -60,13 +60,23 @@ function CaretIcon() {
 export default function DownloadButton({
   label = "Download",
   pill = false,
+  variant = "default",
 }: {
   label?: string;
   pill?: boolean;
+  variant?: "default" | "accent";
 }) {
-  const radius = pill ? "rounded-full" : "rounded-lg";
-  const radiusL = pill ? "rounded-l-full" : "rounded-l-lg";
-  const radiusR = pill ? "rounded-r-full" : "rounded-r-lg";
+  const radius = pill ? "rounded-full" : "rounded-md";
+  const radiusL = pill ? "rounded-l-full" : "rounded-l-md";
+  const radiusR = pill ? "rounded-r-full" : "rounded-r-md";
+  const tone =
+    variant === "accent"
+      ? "bg-[#a8c4ff] text-[#090d14] hover:bg-[#bdd2ff]"
+      : "bg-primary text-primary-foreground hover:opacity-85";
+  const divider =
+    variant === "accent"
+      ? "border-[#090d14]/15"
+      : "border-primary-foreground/20";
   const [open, setOpen] = useState(false);
   // navigator only exists on the client — useSyncExternalStore keeps SSR/hydration safe.
   const detectedAsset = useSyncExternalStore(
@@ -159,7 +169,7 @@ export default function DownloadButton({
       <div ref={ref} className="relative inline-flex">
         <a
           href={assetUrl(release.version, autoEntry.fullName)}
-          className={`inline-flex items-center gap-1.5 ${radiusL} bg-primary text-primary-foreground pl-4 pr-3 h-10 text-sm font-medium hover:opacity-80 transition-opacity`}
+          className={`inline-flex items-center gap-2 ${radiusL} ${tone} pl-5 pr-3.5 h-10 text-sm font-medium transition-colors`}
         >
           <DownloadIcon />
           Download for {platformLabel(autoEntry.asset)}
@@ -169,7 +179,7 @@ export default function DownloadButton({
           aria-expanded={open}
           aria-haspopup="menu"
           aria-label="Other platforms"
-          className={`inline-flex items-center justify-center ${radiusR} bg-primary text-primary-foreground px-2.5 h-10 hover:opacity-80 transition-opacity border-l border-primary-foreground/20`}
+          className={`inline-flex items-center justify-center ${radiusR} ${tone} px-2.5 h-10 transition-colors border-l ${divider}`}
         >
           <CaretIcon />
         </button>
@@ -184,7 +194,7 @@ export default function DownloadButton({
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
         aria-haspopup="menu"
-        className={`inline-flex items-center gap-1.5 ${radius} bg-primary text-primary-foreground px-5 h-10 text-sm font-medium hover:opacity-80 transition-opacity`}
+        className={`inline-flex items-center gap-2 ${radius} ${tone} px-5 h-10 text-sm font-medium transition-colors`}
       >
         <DownloadIcon />
         {label}

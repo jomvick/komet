@@ -1,19 +1,23 @@
 @import "tailwindcss";
 
-/* ─── Design tokens — Waku-aligned ─────────────────────────────────────────── */
+/* ─── Design tokens — Entire-inspired atmospheric dark ─────────────────────── */
 :root {
-  --background: #09090b;
-  --foreground: #ececec;
-  --muted-foreground: #9e9e9e;
-  --border: rgba(255, 255, 255, 0.08);
-  --border-strong: rgba(255, 255, 255, 0.14);
-  --primary: #ececec;
-  --primary-foreground: #09090b;
-  --ring: rgba(255, 255, 255, 0.3);
+  --background: #0b0c0e;
+  --foreground: #f2f4f8;
+  --muted-foreground: #969ba6;
+  --border: rgba(255, 255, 255, 0.09);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --primary: #f2f4f8;
+  --primary-foreground: #0b0c0e;
+  --accent-ice: #a8c4ff;
+  --accent-ice-hover: #bdd2ff;
+  --ring: rgba(168, 196, 255, 0.4);
 
-  /* kept for SessionCard (product chrome) — tinted to dmg backdrop */
-  --graphite: #1a1820;
-  --charcoal: #13111a;
+  /* surface tokens for bento cards & product chrome */
+  --surface: #121417;
+  --surface-hover: #171a1e;
+  --graphite: #16181d;
+  --charcoal: #111317;
 }
 
 @theme inline {

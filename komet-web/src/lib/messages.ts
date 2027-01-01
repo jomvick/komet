@@ -1,6 +1,14 @@
 export type Locale = "en" | "fr";
 
 const en = {
+  Features: "Features",
+  "Explore features": "Explore features",
+  "No account. Runs locally.": "No account. Runs locally.",
+  "Works with the agents you already use": "Works with the agents you already use",
+  "Komet at a glance": "Komet at a glance",
+  "One timeline": "One timeline",
+  "Rewind together": "Rewind together",
+  "Local by default": "Local by default",
   Agents: "Agents",
   Download: "Download",
   FAQ: "FAQ",
@@ -58,6 +66,14 @@ const en = {
 } as const;
 
 const fr: Record<keyof typeof en, string> = {
+  Features: "Fonctionnalités",
+  "Explore features": "Découvrir les fonctionnalités",
+  "No account. Runs locally.": "Sans compte. Fonctionne en local.",
+  "Works with the agents you already use": "Compatible avec vos agents habituels",
+  "Komet at a glance": "Komet en bref",
+  "One timeline": "Une seule chronologie",
+  "Rewind together": "Revenir en arrière, ensemble",
+  "Local by default": "Local par défaut",
   Agents: "Agents",
   Download: "Télécharger",
   FAQ: "FAQ",
